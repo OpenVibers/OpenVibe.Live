@@ -10,6 +10,7 @@
  *                             { places: [{ place, name, state, handle, on, words, at_end, at_end_choices, message, connect, last }] }
  *   set(userId, place, b)   PUT /api/v1/live-post/:place { on, words?, at_end? }, then placesOf again
  *   nostr(userId, bunker)   POST /api/v1/live-post/nostr { bunker }, then placesOf again
+ *   remove(userId, place)   DELETE /api/v1/live-post/:place (it forgets the place, and signs out there), then placesOf
  * When that second read fails, the change is there all the same: they answer SAVED (the route says { saved: true }), never
  * the read's "Nothing changed", and the page keeps what the person chose.
  * connect: { url, asks: 'server' | 'handle' } for Mastodon and Bluesky (OpenRestream's own /live-post/<place>/connect, the
@@ -138,4 +139,10 @@ async function nostr(userId, bunker) {
     return await after(userId);
 }
 
-module.exports = { placesOf, set, nostr, LivePostError, PLACES, SAVED };
+async function remove(userId, place) {
+    if (!PLACES.includes(place)) throw new LivePostError(404, 'No such place.');
+    await ask('DELETE', `/api/v1/live-post/${place}`, undefined, await mine(userId));
+    return await after(userId);
+}
+
+module.exports = { placesOf, set, nostr, remove, LivePostError, PLACES, SAVED };

@@ -5,7 +5,10 @@
 // same picture, pixel for pixel, and the same words as without this part at all. With them on: one quiet line until it
 // is opened, then the switch, whether anons count, where it writes, each account connected, "connect again" with why,
 // or a Connect link that comes back to this tab; a place whose key came by itself says so. At 390 and 1280 px, light and
-// dark, no sideways scroll, 44 px rows. And Chat's settings: "Keep mine on OpenVibe" only while Chat has it on.
+// dark, no sideways scroll, 44 px rows. In order: the accounts, One chat, Ban once (only when Chat's answer has the field,
+// its own lane, by keyboard); each Connect asks for what is switched on and no more, a connected account without a right
+// a switch needs says so with "Connect again", and Disconnect asks one question first.
+// And Chat's settings: "Keep mine on OpenVibe" only while Chat has it on.
 // OV_SHOTS=<dir> keeps the pictures. No request leaves this machine.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -55,9 +58,19 @@ const keepRows = section(chatJs, '<label class="csp-row" data-keep-mine', '<p cl
 
     // OpenRestream's accounts (OPENRE_ACCOUNTS) and Chat's one-chat (CHAT_OPENRE_OUT), each switched by the test.
     let accounts = null;
+    const deleted = [];
+    let banOff = false;   // Chat's CHAT_OPENRE_LINES off: Ban once cannot be switched on
     client.request = async (method, p) => {
-        assert.equal(`${method} ${p}`, 'GET /api/v1/accounts');
+        // One title everywhere off there (OPENRE_CHANNEL_INFO): test/one-title-chrome.test.js draws it on.
+        if (`${method} ${p}` === 'GET /api/v1/categories?q=') throw Object.assign(new Error('off'), { status: 404, code: 'openre.not_found' });
         if (!accounts) throw Object.assign(new Error('off'), { status: 404, code: 'openre.not_found' });
+        const gone = /^DELETE \/api\/v1\/accounts\/(\w+)$/.exec(`${method} ${p}`);
+        if (gone) {
+            deleted.push(gone[1]);
+            accounts = accounts.map((a) => (a.platform === gone[1] ? { ...a, state: 'not_connected', login: null, can: [] } : a));
+            return { platform: gone[1], removed: true };
+        }
+        assert.equal(`${method} ${p}`, 'GET /api/v1/accounts');
         return { accounts };
     };
     const chat = { available: false, on: false, anons: true, keep_mine: false };
@@ -71,6 +84,7 @@ const keepRows = section(chatJs, '<label class="csp-row" data-keep-mine', '<p cl
     app.put('/api/chat/one-chat', (req, res) => {
         puts.push({ path: '/one-chat', body: req.body });
         if (req.body.on === true && !chat.available) return res.status(503).json({ error: 'One chat everywhere is not on for OpenVibe yet.', code: 'one_chat.off' });
+        if (req.body.ban_once === true && banOff) return res.status(503).json({ error: 'Ban once is not on for OpenVibe yet.', code: 'one_chat.ban_once_off' });
         Object.assign(chat, req.body);
         res.json({ ...chat });
     });
@@ -84,6 +98,7 @@ window.toasts = [];
 function toast(m, t) { window.toasts.push([m, t]); }
 function _glSyncRestreams() {}
 function _wsConnectPlatform() {}
+function _wsConfirmAction(message, o) { window.asked = [o.title, message, o.okLabel]; return Promise.resolve(window.answer === true); }
 function _glOpenFold(id) { const d = document.getElementById(id); if (d) d.open = true; }
 async function _wsLoadOAuthStatus() { return {}; }
 function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
@@ -204,6 +219,9 @@ window.drawn = _keepMineRow(document.querySelector('.chat-settings-panel')).then
                     const r = n.getBoundingClientRect(); return [n.dataset.platform || 'switch', Math.round(r.height), r.right <= innerWidth]; })`);
                 assert.equal(rows.length, 5);
                 for (const [what, tall, inside] of rows) assert.ok(tall >= 44 && inside, `${width} px: ${what} is ${tall} px and on screen`);
+                assert.equal(await p.evaluate('!!document.getElementById("gl-one-ban")'), false, 'Chat\'s answer without ban_once: no Ban once');
+                assert.deepEqual(await p.evaluate('[...document.querySelector(".gl-one-body").children].map((n) => n.className)'), ['gl-one-accounts', 'gl-one-chat'], 'the accounts first');
+                assert.deepEqual(await p.evaluate('[...document.querySelectorAll(".gl-one-off")].map((b) => b.getAttribute("aria-label"))'), ['Disconnect Twitch']);
                 const links = await p.evaluate('[...document.querySelectorAll(".gl-one-go")].map((a) => [a.textContent, a.getAttribute("href"), a.target])');
                 assert.deepEqual(links.map((l) => l[0]), ['Connect again', 'Connect'], 'nobody connected is asked');
                 const to = new URL(links[1][1]);
@@ -268,6 +286,85 @@ window.drawn = _keepMineRow(document.querySelector('.chat-settings-panel')).then
             assert.deepEqual([chat.on, chat.anons], [false, false]);
             assert.equal(await p.evaluate('!!document.getElementById("gl-one-anons")'), false);
         });
+        // ── Ban once: Chat's answer has the field; off to begin with, its own lane, the rights it needs ──────────────
+        Object.assign(chat, { on: true, anons: true, ban_once: false });
+        accounts = [
+            { platform: 'twitch', state: 'connected', login: 'moved', can: ['chat', 'video'], connect_url: 'https://openre.stream/accounts/twitch/connect' },
+            { platform: 'kick', state: 'connected', login: 'moved', can: ['chat', 'video', 'moderate'], connect_url: 'https://openre.stream/accounts/kick/connect' },
+            { platform: 'youtube', state: 'not_connected', can: [], connect_url: 'https://openre.stream/accounts/youtube/connect' },
+        ];
+        const fors = (p) => p.evaluate('Object.fromEntries([...document.querySelectorAll(".gl-one-acct")].map((li) => { const a = li.querySelector("a.gl-one-go"); return [li.dataset.platform, a && [a.textContent, new URL(a.href).searchParams.get("for")]]; }))');
+        let switched = 0;
+        for (const [width, theme] of views) {
+            chat.ban_once = false;
+            await visit('/?part=1', width, theme, async (p, pic) => {
+                await p.evaluate('document.getElementById("gl-one").open = true');
+                const off = await pic('ban-off');
+                assert.deepEqual(await p.evaluate('[...document.querySelector(".gl-one-body").children].map((n) => n.className)'), ['gl-one-accounts', 'gl-one-chat', 'gl-one-ban'], 'accounts, One chat, Ban once');
+                assert.ok(off.words.includes('Ban once\nA ban or time-out in your chat here also counts on your Twitch and Kick.'), `${width} px, ${theme}: Ban once`);
+                assert.equal(off.sideways, false);
+                assert.deepEqual(await fors(p), { twitch: null, kick: null, youtube: ['Connect', 'video,chat'] }, 'nothing new needed: nobody connected is asked again');
+                if (width !== 390 || theme !== 'vibe') return;
+                // By keyboard: Space on the switch; the focus stays on it after the save.
+                await p.evaluate('document.getElementById("gl-one-ban").focus()');
+                for (const type of ['keyDown', 'keyUp']) await p.send('Input.dispatchKeyEvent', { type, key: ' ', code: 'Space', windowsVirtualKeyCode: 32, ...(type === 'keyDown' ? { text: ' ' } : {}) });
+                await h.eventually(async () => assert.deepEqual(puts.pop(), { path: '/one-chat', body: { ban_once: true } }));
+                await h.eventually(async () => assert.match(await p.evaluate('document.querySelector("#gl-one > summary").innerText'), /Ban once on/));
+                assert.equal(await p.evaluate('document.activeElement && document.activeElement.id'), 'gl-one-ban', 'focus stays on the switch');
+                const on = await pic('ban-on');
+                assert.ok(on.words.includes('Connected as moved, but it may not ban or time out yet.'), 'Twitch lacks the right to moderate');
+                assert.deepEqual(await fors(p), { twitch: ['Connect again', 'video,chat,moderate'], kick: null, youtube: ['Connect', 'video,chat'] },
+                    'the missing right with the ones it has; Kick has it; YouTube has no bans here');
+                const rows = await p.evaluate(`[...document.querySelectorAll('.gl-one-acct')].map((n) => { const r = n.getBoundingClientRect(); return [Math.round(r.height), r.right <= innerWidth]; })`);
+                for (const [tall, inside] of rows) assert.ok(tall >= 44 && inside, `a row is ${tall} px and on screen`);
+                assert.equal(on.sideways, false);
+                switched = chat.ban_once === true ? 1 : 0;
+            });
+        }
+        assert.equal(switched, 1, 'switched on by keyboard');
+        chat.ban_once = true;
+        // Its own lane: a Ban once save held does not hold Anons back.
+        puts.length = 0;
+        await visit('/?part=1', 1280, 'paper', async (p) => {
+            await p.evaluate(`{ const real = window.api;
+                window.api = async (url, opts) => { if (opts && opts.body && 'ban_once' in opts.body) await new Promise((go) => { window.letGo = go; }); return real(url, opts); }; }
+                document.getElementById("gl-one").open = true; document.getElementById("gl-one-ban").click(); document.getElementById("gl-one-anons").click()`);
+            await h.eventually(async () => assert.deepEqual(puts.map((x) => x.body), [{ anons: false }], 'Anons does not wait for Ban once'));
+            assert.deepEqual(await p.evaluate('[document.getElementById("gl-one-ban").checked, document.getElementById("gl-one-ban").disabled]'), [false, true]);
+            await p.evaluate('window.letGo()');
+            await h.eventually(async () => assert.deepEqual(puts.map((x) => x.body), [{ anons: false }, { ban_once: false }]));
+            await h.eventually(async () => assert.equal(await p.evaluate('document.getElementById("gl-one-ban").disabled'), false));
+            assert.deepEqual(await fors(p), { twitch: null, kick: null, youtube: ['Connect', 'video,chat'] }, 'switched off: not asked any more');
+        });
+        // Chat has Ban once off: the switch says why and is not drawn again on this page.
+        banOff = true;
+        await visit('/?part=1', 390, 'paper', async (p) => {
+            await p.evaluate('document.getElementById("gl-one").open = true; document.getElementById("gl-one-ban").click()');
+            await h.eventually(async () => assert.deepEqual(await p.evaluate('window.toasts.pop()'), ['Ban once is not on for OpenVibe yet.', 'error']));
+            await h.eventually(async () => assert.equal(await p.evaluate('!!document.getElementById("gl-one-ban")'), false));
+            assert.equal(await p.evaluate('!!document.getElementById("gl-one-on")'), true, 'One chat stays');
+        });
+        banOff = false;
+
+        // ── Disconnect: one question first that says what stops; No changes nothing ─────────────────────────────
+        await visit('/?part=1', 390, 'vibe', async (p) => {
+            await p.evaluate('document.getElementById("gl-one").open = true; window.answer = false; document.querySelector(".gl-one-off").click()');
+            await h.eventually(async () => assert.ok(await p.evaluate('window.asked')));
+            const [title, words, ok] = await p.evaluate('window.asked');
+            assert.deepEqual([title, ok], ['Disconnect Twitch?', 'Disconnect']);
+            assert.match(words, /Your places on Twitch stop getting their key from it, and your chat, title and bans no longer reach it\./);
+            await p.evaluate('new Promise((r) => setTimeout(r, 50))');
+            assert.deepEqual(deleted, [], 'No: nothing asked of OpenRestream');
+            await p.evaluate('window.answer = true; document.querySelector(".gl-one-off").focus()');
+            for (const type of ['keyDown', 'keyUp']) await p.send('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, ...(type === 'keyDown' ? { text: '\r' } : {}) });
+            await h.eventually(async () => assert.deepEqual(deleted, ['twitch']));
+            await h.eventually(async () => assert.equal(await p.evaluate('document.querySelector(\'.gl-one-acct[data-platform="twitch"] .gl-one-acct-state\').textContent'), 'Not connected'));
+            assert.deepEqual(await p.evaluate('[window.toasts.pop(), document.getElementById("gl-one").open, document.activeElement === document.querySelector("#gl-one > summary")]'),
+                [['Twitch is disconnected.', 'success'], true, true], 'said, still open, the focus in the part');
+            assert.match(await p.evaluate('document.querySelector("#gl-one > summary").innerText'), /1 of 3 connected/);
+        });
+        delete chat.ban_once;
+
         puts.length = 0;
         chat.on = true;
         chat.available = false;

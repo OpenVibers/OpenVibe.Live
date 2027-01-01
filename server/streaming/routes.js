@@ -457,7 +457,7 @@ async function channelPage(req, res) {
             clipsOfStreams = clipsOfStreams.filter((c) => !!c && (staffView || mediaLookups.isPublic(c) || (!!req.user && Number(c.user_id) === Number(req.user.id))));
             // For everyone but the owner and staff, an auto-clip follows its source recording as it is now (private,
             // shared or deleted: not listed), as /moments and the server-drawn channel page decide it.
-            if (!canSeeHidden) aiClips = await require('../media-proxy/recording-shown').aiClipsShown(aiClips, { waitMs: 1500 });
+            if (!canSeeHidden) aiClips = await require('../media-proxy/recording-shown').aiClipsShown(aiClips, { waitMs: 1500, checkStream: true });
             // Media only stores our numeric user ids — resolve clip creator names
             // locally so cards don't render "by Unknown". One query for every clipper (it was one per clip, in turn).
             const inList = (ids) => ids.map(() => '?').join(',');
@@ -786,7 +786,7 @@ router.get('/channel/:username/popular', async (req, res) => {
         const [vodRows, clips, ranges] = await Promise.all([
             media.listVods({ user_id: user.id, order: 'views', limit: 12 }).then((r) => r?.vods || (Array.isArray(r) ? r : [])).catch(() => []),
             media.listClips({ channel_user_id: user.id, order: 'views', limit: 12 }).then((r) => r?.clips || (Array.isArray(r) ? r : [])).catch(() => [])
-                .then((rows) => require('../media-proxy/recording-shown').clipsShown(rows.filter(lookups.isPublic), { waitMs: POPULAR_AI_WAIT_MS, track })).catch(() => []),
+                .then((rows) => require('../media-proxy/recording-shown').clipsShown(rows.filter(lookups.isPublic), { waitMs: POPULAR_AI_WAIT_MS, track, checkStream: true })).catch(() => []),
             Promise.resolve().then(() => lookups.topContentRanges(user, { track })).catch(() => null),
         ]);
         const vods = vodRows.filter((v) => lookups.isPublic(v) && lookups.finished(v));
@@ -2187,7 +2187,8 @@ router.get('/managed', requireAuth, async (req, res) => {
         const limit = await db.getManagedStreamLimit(req.user);
         // An account with no limit answers limit null and unlimited true (JSON has no Infinity).
         // chat_moments_offered: the server's LIVE_CHAT_MOMENTS switch; Go live shows the slot's own switch only with it on.
-        res.json({ managed_streams: managed.map(openreAuthority.serializeSlot), limit: Number.isFinite(limit) ? limit : null, unlimited: !Number.isFinite(limit), chat_moments_offered: require('../ai/chat-moments').serverOn() });
+        res.json({ managed_streams: managed.map(openreAuthority.serializeSlot), limit: Number.isFinite(limit) ? limit : null, unlimited: !Number.isFinite(limit), chat_moments_offered: require('../ai/chat-moments').serverOn(),
+            everybody_plays_offered: require('../polls/routes').on() });
     } catch (err) {
         console.error('[ManagedStreams] List error:', err.message);
         res.status(500).json({ error: 'Failed to list managed streams' });
@@ -2403,6 +2404,8 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
         if (hasOwn(req.body, 'where_from')) fields.where_from = !!cleanBooleanFlag(req.body.where_from);
         // Moments from all chats (migration 0113): clips when several chats jump at once; off to begin with.
         if (hasOwn(req.body, 'chat_moments')) fields.chat_moments = !!cleanBooleanFlag(req.body.chat_moments);
+        // Everybody plays (migration 0116): "Ask everybody" in the live controls; off to begin with.
+        if (hasOwn(req.body, 'everybody_plays')) fields.everybody_plays = !!cleanBooleanFlag(req.body.everybody_plays);
         // An unlisted slot keeps its name, and one with none is named, in the write itself (db.updateManagedStream): a
         // check here would read the slot as it was before a save running beside this one named it.
         if (hasOwn(req.body, 'default_vod_visibility')) fields.default_vod_visibility = slotVisibility(req.body.default_vod_visibility);
@@ -2474,8 +2477,12 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
 
         // A new title goes to Twitch, YouTube and Kick where the slot switched it on, each on its own (server/profiles-elsewhere):
         // the owner's own edit only (by), never staff's, whom the page editor does not let change it there either.
+        // One title everywhere (server/openre/one-title.js) takes the category with it, as the streamer picked it.
+        const picked = hasOwn(req.body, 'category') ? fields.category : undefined;
         if (hasOwn(req.body, 'title') && fields.title) {
-            require('../profiles-elsewhere').keepTitle(updated, fields.title, { by: req.user.id }).catch((err) => console.warn('[PagesElsewhere] title:', err.message));
+            require('../profiles-elsewhere').keepTitle(updated, fields.title, { by: req.user.id, category: picked }).catch((err) => console.warn('[PagesElsewhere] title:', err.message));
+        } else if (picked) {
+            require('../openre/one-title').send(updated, { category: picked }, { by: req.user.id }).catch((err) => console.warn('[OneTitle]', err.message));
         }
 
         res.json({ managed_stream: updated });
@@ -2783,13 +2790,16 @@ router.get('/:id/history', optionalAuth, async (req, res) => {
         const history = require('./stream-history');
         const media = require('../media-client');
         const access = require('../media-proxy/access');
+        const lookups = require('../media-proxy/lookups');
+        const canSeeHidden = !!(req.user && (Number(req.user.id) === Number(stream.user_id) || can(req.user, 'staff.content.view_private')));
         const h = await history.forStream(stream.id);
         let active = null;
         try { active = require('./recorder').getActiveRecording(stream.id)?.vodId || null; } catch { /* */ }
         const parts = await Promise.all(h.parts.map(async (p) => {
             let vod = null;
             try { vod = p.vod_id ? await media.getVod(p.vod_id) : null; } catch { /* Media unreachable: listed without it */ }
-            const seen = vod && await access.canView(req.user, vod).catch(() => false);
+            // History is a listing: an individual view grant does not make a part public.
+            const seen = vod && (canSeeHidden || lookups.isPublic(vod)) && await access.canView(req.user, vod).catch(() => false);
             const recording = !!(active && p.vod_id === active && stream.is_live);
             // A finished part plays from Media's timeline playlist when it has one (one period per shape), else its file.
             if (seen) media.setPlaybackUrls(vod, 'vod');
@@ -3049,6 +3059,9 @@ async function createGoLive(req, managedStream, { title, description, category, 
     );
 
     const stream = await attachBroadcastDevice(await db.getStreamById(streamId));
+    // Going live: the title and category the streamer gave, to Twitch and Kick when One title is on (only what is new).
+    require('../openre/one-title').send(managedStream, { title: title || managedStream.title, category: streamCategory }, { by: req.user.id, again: true })
+        .catch((err) => console.warn('[OneTitle]', err.message));
     chatRelayService.startForStream(stream).catch((relayErr) => {
         console.warn(`[ChatRelay] Failed to start relay for stream ${streamId}:`, relayErr.message);
     });
@@ -3125,6 +3138,10 @@ router.put('/:id', requireAuth, async (req, res) => {
         }
 
         const updated = await db.getStreamById(req.params.id);
+        if ((title || category) && stream.managed_stream_id && require('../openre/openre-client').enabled()) {
+            const slot = await db.getManagedStreamById(stream.managed_stream_id);
+            require('../openre/one-title').send(slot, { title, category }, { by: req.user.id }).catch((err) => console.warn('[OneTitle]', err.message));
+        }
         res.json({ stream: updated });
     } catch (err) {
         console.error('[Streaming]', err.message);
@@ -3168,6 +3185,9 @@ router.delete('/:id', requireAuth, async (req, res) => {
 
         chatRelayService.stopForStream(stream.id);
         try { require('../integrations/ai-chatbot-service').stopForStream(stream.id); } catch { /* non-critical */ }
+        // End is an end: the feed to OpenRestream ends there too, also one it holds while the encoder is away. Not
+        // reached there, a held one stays held (live-feed.js endHeld), so End now in the Restream tab can end it.
+        await require('../openre/live-feed').ended(stream).catch((err) => console.warn(`[Streams] stream ${stream.id}: ending its feed there failed: ${err.message}`));
 
         // Close signaling room and notify viewers
         const broadcastServer = require('./broadcast-server');

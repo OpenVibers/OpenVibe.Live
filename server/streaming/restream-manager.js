@@ -1625,9 +1625,10 @@ class RestreamManager extends EventEmitter {
     }
 
     /**
-     * Stop all restreams for a stream.
+     * Stop all restreams for a stream. `lost`: its source went without an end (an encoder's socket gone without a
+     * goodbye, a stall Live gives up on): the feed to OpenRestream is let go without an end, so it holds (live-feed.js).
      */
-    stopAllForStream(streamId) {
+    stopAllForStream(streamId, { lost = false } = {}) {
         for (const [key, stop] of this._stoppedViewerOutputs) {
             if (Number(stop.streamId) === Number(streamId)) this._stoppedViewerOutputs.delete(key);
         }
@@ -1636,7 +1637,8 @@ class RestreamManager extends EventEmitter {
         if (this._openTickets > 0) this._streamEnds.set(Number(streamId), ++this._actionSeq);
         for (const run of this._streamRuns.get(streamId) || []) run.cancelled = true;
         this._streamRuns.delete(streamId);
-        require('../openre/live-feed').stop(streamId).catch((err) => console.warn(`[Restream] feed stop for stream ${streamId} failed:`, err.message));
+        const feed = require('../openre/live-feed');
+        (lost ? feed.release(streamId) : feed.stop(streamId)).catch((err) => console.warn(`[Restream] feed stop for stream ${streamId} failed:`, err.message));
         let cancelled = 0;
         for (const [key, token] of [...this._startTokens]) {
             if (token.streamId === streamId && this._cancelPendingStart(key)) cancelled++;

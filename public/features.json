@@ -185,6 +185,7 @@
         "/css/chat-shared.css",
         "/css/i18n-star.css",
         "/css/features/channel.css",
+        "/css/features/everybody-plays.css",
         "/shared/kit.css",
         "/css/features/agent-stream.css"
       ],
@@ -207,6 +208,7 @@
         "/js/app-channel.js",
         "/js/viewer-deck.js",
         "/js/bench-stream-watch.js",
+        "/js/everybody-plays.js",
         "/js/agent-cards.js",
         "/js/dvr-chat-replay.js",
         "/js/dvr-recap.js"
@@ -375,6 +377,7 @@
       "css": [
         "/shared/kit.css",
         "/css/features/broadcast.css",
+        "/css/features/everybody-plays.css",
         "/css/broadcast.css",
         "/css/features/page-there.css",
         "/css/features/help-notices.css"
@@ -393,13 +396,14 @@
         "/js/broadcast-media-setup.js",
         "/shared/ov-capture.js",
         "/js/broadcast-devices.js",
-        "/js/call.js", "/js/restream-issue.js", "/js/restream-where.js", "/js/broadcast-workspace.js", "/js/page-there.js", "/js/broadcast-events.js",
+        "/js/call.js", "/js/restream-issue.js", "/js/restream-where.js", "/js/restream-hold.js", "/js/broadcast-workspace.js", "/js/page-there.js", "/js/broadcast-events.js",
         "/js/stream-health-events.js",
         "/js/broadcast.js",
         "/js/broadcast-cam-pip.js",
         "/shared/ov-float.js",
         "/js/live-captions.js",
         "/js/broadcast-studio.js",
+        "/js/everybody-plays.js",
         "/js/dashboard-help-notices.js"
       ]
     },
