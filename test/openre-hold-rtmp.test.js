@@ -332,6 +332,61 @@ let server;
     await graceOver(m.streamId);
     console.info('  ✓ End now on its way when OBS comes back: the come-back goes on in a new session, not the ended one');
 
+    // ── after-grace-second-loss: back after the grace (a new Live stream), lost again before the answer lands ──────
+    // The held session is the slot's: an End of the new stream ends it, before the answer and after it, once.
+    const backAfterGrace = async (leave) => {
+        const x = await obs();
+        await kill(x.c);
+        await graceOver(x.streamId);
+        assert.strictEqual((feed.heldOf(userId, slotId) || {}).sessionId, x.session, 'held over the grace');
+        announceGate = gated();
+        const g = announceGate;
+        const c2 = new NodeRtmpClient(`rtmp://127.0.0.1:${port}/live/${KEY}`);
+        c2.on('error', () => {});
+        c2.startPush();
+        const info = await waitFor(() => rtmp.activeStreams.get(KEY), 'OBS back under a new stream');
+        await waitFor(() => g.waiting, 'the come-back\'s announce on its way');
+        assert.notStrictEqual(info.streamId, x.streamId, 'a new Live stream');
+        await kill(c2);
+        const from = ended.length;
+        await leave(info.streamId, async () => { g.open(); await lastStart; }, from, x);
+        assert.deepStrictEqual([ended.slice(from).map(([id]) => id), feed.heldOf(userId, slotId)], [[x.session], null], 'one end there, nothing held');
+        await graceOver(info.streamId);
+    };
+    await backAfterGrace(async (id, land, from, x) => {
+        await land();
+        const h = feed.heldOf(userId, slotId) || {};
+        assert.deepStrictEqual([h.sessionId, h.streamId, ended.length], [x.session, id, from], 'still held, now under the stream that came back');
+        assert.strictEqual((await api('DELETE', `/streams/${id}`)).status, 200);
+    });
+    await backAfterGrace(async (id, land) => {   // End before the answer: the late answer holds nothing again
+        assert.strictEqual((await api('DELETE', `/streams/${id}`)).status, 200);
+        await land();
+    });
+    console.info('  ✓ lost again under a new stream: still held, and an End of that stream ends it once, before the answer or after');
+
+    // ── end-during-resume: End now while the answer of a come-back that was lost again is still out ──────
+    const q = await obs();
+    await kill(q.c);
+    const n2 = ended.length;
+    await backAndLost(async (c2) => {
+        await kill(c2);
+        assert.strictEqual((await api('POST', '/restream/hold/end', { managed_stream_id: slotId })).body.ended, true);
+    });
+    assert.deepStrictEqual([ended.slice(n2).map(([id]) => id), feed.heldOf(userId, slotId)], [[q.session], null], 'the late answer does not hold an ended session again');
+    assert.strictEqual((await api('POST', '/restream/hold/end', { managed_stream_id: slotId })).body.ended, false, 'pressed again: nothing held');
+    assert.strictEqual(ended.length, n2 + 1, 'and nothing ended twice');
+    await graceOver(q.streamId);
+    // The held one ended before the come-back was announced, so its answer names a new session: End now meant that too.
+    const r = await obs();
+    await kill(r.c);
+    await feed.endHeldFor(userId, slotId);
+    const n3 = ended.length;
+    await backAndLost(async (c2) => { await kill(c2); await feed.endHeldFor(userId, slotId); });
+    assert.deepStrictEqual([ended.length, feed.heldOf(userId, slotId)], [n3 + 1, null], 'a new session answered after End now is ended, not held');
+    await graceOver(r.streamId);
+    console.info('  ✓ End now while a lost come-back waits for its answer: ended once, never held again');
+
     // ── A Live restart is a loss; with the switch off a loss ends it, as before ─────────
     const j = await obs();
     const n1 = ended.length;

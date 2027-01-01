@@ -253,8 +253,16 @@ function fed(feed, what) {
     return 'fed';
 }
 
+// Feeds whose announce waits for its answer: an End pressed meanwhile is meant for that answer's session too (endLost).
+const unanswered = new Set();
+
 /** An RTMP or JSMPEG stream: OpenRestream reads Live's loopback copy; nothing is made on the plane. Throws as announce. */
 async function announceSource(feed) {
+    unanswered.add(feed);
+    try { return await announceNow(feed); } finally { unanswered.delete(feed); }
+}
+
+async function announceNow(feed) {
     const body = { live_slot_id: String(feed.slotId), live_stream_id: String(feed.streamId), source: { kind: feed.source.kind, url: feed.source.url } };
     let r = await client.announceFeed(body, { subject: feed.subject });
     if (r.status === 200 && r.feed && !keeps(feed, r.feed)) {
@@ -353,25 +361,31 @@ function hold(feed, sessionId) {
 }
 
 /**
- * The answer to an announce that came after its feed was let go (current() false). A newer feed of the same slot and
- * kind owns that session now (OpenRestream has one per slot): it is left alone. A feed lost meanwhile (release) keeps
- * the session held, as a loss after the answer would; one whose stop ended that session already ends nothing again;
- * any other is ended, as before.
+ * The answer to an announce that came after its feed was let go (current() false). A session Live is ending or has
+ * ended there is over: it is neither held nor ended again. A newer feed of the same slot and kind owns that session now
+ * (OpenRestream has one per slot): it is left alone. A feed lost meanwhile (release) keeps the session held, as a loss
+ * after the answer would, under its own stream (a session held since the stream before it moves over); any other, also
+ * one lost and then ended by the person (endLost), is ended.
  */
 async function settleLate(feed, sessionId) {
-    if (!sessionId) return;
-    const newer = [...feeds.values()].some((f) => Number(f.userId) === Number(feed.userId) && Number(f.slotId) === Number(feed.slotId) && f.protocol === feed.protocol);
-    if (newer) return;
+    if (!sessionId || await endedByLive(sessionId)) return;
+    const newer = () => [...feeds.values()].some((f) => Number(f.userId) === Number(feed.userId) && Number(f.slotId) === Number(feed.slotId) && f.protocol === feed.protocol);
+    if (newer()) return;
+    let h = heldOf(feed.userId, feed.slotId);
+    if (h && h.sessionId !== sessionId) {
+        await endHeldQuietly(h, 'source_changed');
+        if (newer()) return;
+        h = null;
+    }
+    // Nothing is waited for from here to the hold, so an End or a come-back never falls in between.
     if (feed.lost && holdOn()) {
-        const h = heldOf(feed.userId, feed.slotId);
-        if (h && h.sessionId === sessionId) return;
-        if (h) await endHeldQuietly(h, 'source_changed');
+        if (h) forgetHeld(h);
         hold(feed, sessionId);
         console.log(`[OpenRe.Stream] stream ${feed.streamId} was lost before its answer came: session ${sessionId} is held there`);
         return;
     }
-    if (feed.endedThere === sessionId) return;
-    await endThere(feed, sessionId, 'stream_ended');
+    if (h) await endHeldQuietly(h);
+    else if (feed.endedThere !== sessionId) await endThere(feed, sessionId, 'stream_ended');
 }
 
 /**
@@ -395,14 +409,28 @@ async function release(streamId) {
     return true;
 }
 
-/** End pressed: with the hold on, the feed ends there at once, also one held while the encoder is away. */
-const ended = async (streamId) => (holdOn() || holds.has(Number(streamId)) ? await stop(streamId) : false);
+/** An End while a lost come-back still waits for its answer: that answer's session is then ended, not held (settleLate). */
+function endLost(pick) { for (const f of unanswered) if (f.lost && pick(f)) f.lost = false; }
+
+/**
+ * End pressed on a stream (its row): with the hold on, its feed ends there at once, and so does whatever is held for its
+ * slot while the encoder is away, also since the stream before it.
+ */
+async function ended(stream) {
+    const id = Number(stream.id);
+    const h = heldOf(stream.user_id, stream.managed_stream_id);
+    if (!holdOn() && !h && !holds.has(id)) return false;
+    endLost((f) => f.streamId === id);
+    const did = await stop(id);
+    return h && holds.get(h.streamId) === h ? await endHeld(h) : did;
+}
 
 /** This person's held session for a slot ({ streamId, sessionId, at, … }), or null. */
 const heldOf = (userId, slotId) => [...holds.values()].find((h) => Number(h.userId) === Number(userId) && Number(h.slotId) === Number(slotId)) || null;
 /** End now (the Restream tab) or Stop on one of its places: the held session of this person's slot ends at once. */
 async function endHeldFor(userId, slotId, reason = 'stream_ended') {
     const h = heldOf(userId, slotId);
+    endLost((f) => Number(f.userId) === Number(userId) && Number(f.slotId) === Number(slotId));
     return h ? await endHeld(h, reason) : false;
 }
 
