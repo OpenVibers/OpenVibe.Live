@@ -151,13 +151,16 @@
        cannot drift apart again (they did: the server drew an older board, and every load redrew it in another shape).
        `live` is the browser's: each cell also carries its tooltip, and a cell with a chart is a button that opens it.
        The server leaves those out (they need the page's scripts) and draws the same cells in the same places. */
-    const count = (n) => { n = Number(n) || 0; return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k' : String(n); };
-    /** A number at rest, the same on the server and in every browser (a page in German wrote 1.234 for the server's 1,234). */
-    function fmt(n) {
-        n = Math.max(0, Math.round(Number(n) || 0));
+    /** One formatter for the server, the rolling number and the pills. Pills use less space and keep fractional hours;
+     * the full number is a nonnegative integer, written the same in every browser. Both use the same million scale. */
+    function fmt(n, compact = false) {
+        n = Number(n) || 0;
+        if (!compact) n = Math.max(0, Math.round(n));
         if (n >= 1000000) return (n / 1000000).toFixed(n >= 10000000 ? 0 : 1).replace(/\.0$/, '') + 'M';
-        return n >= 100000 ? Math.round(n / 1000) + 'k' : n.toLocaleString('en-US');
+        if (n >= (compact ? 1000 : 100000)) return (n / 1000).toFixed(compact && n < 10000 ? 1 : 0).replace(/\.0$/, '') + 'k';
+        return compact ? String(n) : n.toLocaleString('en-US');
     }
+    const count = (n) => fmt(n, true);
     /* The pair under a cell: on the left what happened (the 7 days' gain, "7 days", or the 24-hour average), on the
        right how it compares (an arrow and a percentage, "new", "quiet"). The tooltip spells out both numbers. */
     const half = (cls, html) => ({ cls, html });
