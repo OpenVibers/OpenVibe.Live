@@ -31,3 +31,16 @@ html:not([data-ov-motion="off"]) .floating-chat-widget.is-chat-app { animation: 
     .floating-chat-widget.is-chat-app .fcw-header-btns { margin: 0; }
     .floating-chat-widget.is-chat-app .fcw-header-btns button { min-width: 44px; min-height: 44px; }
 }
+/* The Live list is the fallback when the embedded Chat cannot answer. It needs the same room beside the page,
+   but keeps its own heading and composer. A height left by the old frame must not pin this window after fallback. */
+@media (max-height: 500px) and (orientation: landscape) {
+    .floating-chat-widget:not(.is-chat-app) { inset: 0 0 auto auto !important; width: min(440px, 54vw) !important; max-width: none; min-width: 0; min-height: 0; height: 100dvh !important; max-height: none; z-index: 10030;
+        padding-right: env(safe-area-inset-right, 0px); border-width: 0 0 0 1px; border-radius: 16px 0 0 16px; }
+    .floating-chat-widget:not(.is-chat-app) .fcw-body { min-height: 0; }
+    .floating-chat-widget:not(.is-chat-app) .fcw-header { flex-shrink: 0; min-height: 44px; padding: 2px 6px; cursor: default; }
+    .floating-chat-widget:not(.is-chat-app) .fcw-header > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .floating-chat-widget:not(.is-chat-app) .fcw-header-btns button,
+    .floating-chat-widget:not(.is-chat-app) .fcw-input-area .chat-send-btn { min-width: 44px; min-height: 44px; }
+    .floating-chat-widget:not(.is-chat-app) .fcw-input-area { flex-shrink: 0; }
+    .floating-chat-widget:not(.is-chat-app) .fcw-resize-handle { display: none; }
+}
