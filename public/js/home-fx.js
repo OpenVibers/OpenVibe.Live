@@ -189,13 +189,13 @@ self.onmessage = (e) => {
     // A section that skips its rendering while off screen (content-visibility: auto: .home-part, .home-section-lazy) is
     // placed by its own box first: placing anything inside it made the browser render the whole section to answer (1,160
     // elements, 250 ms of a slow laptop's first seconds per sweep, 11-20). Below the screen: nothing in it is shown yet;
-    // above it (passed): all of it is; on screen: each element is looked at again by the reveal's observer, whose first
-    // report shows it if it is on screen or passed. Places come from observers, worked out with the browser's next frame
-    // (12-29): getBoundingClientRect, even window.innerHeight, on a page that had just changed made it restyle and lay out
+    // above it (passed): all of it is; on screen: each element is looked at by the full-viewport observer, whose first
+    // report shows it if it is on screen or passed. The animation's smaller root must not leave visible content hidden.
+    // Places come from observers, worked out with the browser's next frame (12-29): getBoundingClientRect, even window.innerHeight, on a page that had just changed made it restyle and lay out
     // the whole page then and there, on every sweep (the sweep timer was one 515 ms task at 390 px, processor slowed 4x).
     function revealOnScreen() {
         if (!io) return;
-        const parts = new Map(), again = (el) => { io.unobserve(el); io.observe(el); };
+        const parts = new Map(), again = (el) => { io.unobserve(el); lateIo.observe(el); };
         document.querySelectorAll('.hfx-reveal:not(.is-in)').forEach((el) => {
             const part = el.closest('.home-part, .home-section-lazy');
             if (part && part !== el) { if (!parts.has(part)) parts.set(part, []); parts.get(part).push(el); } else again(el);
@@ -233,8 +233,7 @@ self.onmessage = (e) => {
     }
 
     const REVEAL_SEL = '#page-home .section-header, #page-home .stream-card, #page-home .home-cta-banner, #page-home .home-star-section, #page-home .rs-hero-mount, #page-home .pulse-grid > *, #page-home .moments-row > *, #page-home .home-digest';
-    // Elements added after the first pass wait here for their first IntersectionObserver report,
-    // which says whether they are already on screen without forcing a layout to find out.
+    // Late additions and the safety sweep use the full viewport, without forcing a layout to find out.
     let lateIo = null;
     function attachReveal(roots) {
         if (!('IntersectionObserver' in window)) return;
@@ -246,8 +245,9 @@ self.onmessage = (e) => {
                 const el = en.target; lateIo.unobserve(el);
                 // Anything already on screen when it arrives is a card the section refresh rebuilt
                 // underneath the reader — show it as it is. Only off-screen arrivals get the reveal.
-                if (en.isIntersecting) el.classList.add('hfx-reveal', 'is-in');
-                else { el.classList.add('hfx-reveal'); io.observe(el); }
+                if (en.boundingClientRect.bottom <= 0 || (en.isIntersecting && (!en.rootBounds || en.boundingClientRect.top < en.rootBounds.bottom))) {
+                    el.classList.add('hfx-reveal', 'is-in'); io.unobserve(el);
+                } else { el.classList.add('hfx-reveal'); io.observe(el); }
             }
         });
         // First pass reads the page once; after that only the nodes a mutation added are considered.
