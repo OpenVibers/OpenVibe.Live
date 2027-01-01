@@ -33,8 +33,8 @@ WHEP, against both processes on one machine. Live is stopped (SIGTERM, like a de
   127.0.0.1) gets the video from the same relay process, over its one socket and its one producer, with the longest gap
   63 to 67 ms over two runs (the limit is 500 ms). While Live is down the plane lists exactly that relay, `live`, and the token is in
   nothing the plane or Live printed, listed or answered;
-- thumbnails, AI frames and speech go on (step 5): a third run publishes a picture and a tone, starts the stream's
-  speech capture and takes a thumbnail and an AI frame, then restarts Live ten times (SIGTERM and SIGKILL in turn).
+- thumbnails, AI frames and speech go on (step 5, in `test/media-plane-stills-restart.test.js`, which needs ffmpeg): a run publishes a
+  picture and a tone, starts the stream's speech capture and takes a thumbnail and an AI frame, then restarts Live ten times (SIGTERM and SIGKILL in turn).
   While each Live is down the plane holds as many consumers and this machine runs as many ffmpeg as after none (3 and
   1: the viewer, the speech capture and the held still; the speech capture's ffmpeg). The speech capture is the same
   ffmpeg throughout, its 5 s segments are numbered on without a hole, as many as the time says, and the tick after
@@ -625,7 +625,7 @@ the same run took 18 s and 20 s.
   earlier costs those streams one reconnect, onto Live's worker (above). Then
   `sudo systemctl disable --now openvibe-live-media`, and remove the line at the next Live deploy. That deploy, and
   every one while the line says `drain`, cuts the streams on Live's own worker, as with the switch off.
-  `test/media-plane-restart.test.js` runs this with processes: a WHIP stream on the plane, Live restarted with `drain`
+  `test/media-plane-away-drain.test.js` runs this with processes: a WHIP stream on the plane, Live restarted with `drain`
   (the stream goes on, longest gap 92 to 100 ms), a new stream on Live's own worker, the first stream ends
   (`streams.plane` is 0), the plane is stopped, and the new stream goes on (longest gap 81 to 83 ms).
 - **Quick:** remove `LIVE_MEDIA_PLANE=1` (or set it empty) and restart Live when nobody is live
