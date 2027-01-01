@@ -2,10 +2,10 @@
 /**
  * An API token's scopes hold on Live's publishing sockets too (12-24). docs/api-tokens.md says any scope lets a token
  * read and a write needs the scope of its area, and that the retired `control` scope "lets a token read, nothing more".
- * REST kept that (auth.apiTokenAllows), but the two sockets that publish a picture took any hbt_ token of the owner:
- * an old control-only token, or a chat bot's `chat, read` token, could connect to /ws/broadcast as the broadcaster of
- * the owner's live stream (closing the real studio with "Replaced by new broadcaster") and to /ws/robotstreamer-publish.
- * Publishing is a stream write: an API token now needs `stream` for either, and a person's sign-in is unchanged.
+ * REST kept that (auth.apiTokenAllows), but the socket that publishes a picture took any hbt_ token of the owner: an
+ * old control-only token, or a chat bot's `chat, read` token, could connect to /ws/broadcast as the broadcaster of the
+ * owner's live stream (closing the real studio with "Replaced by new broadcaster"). Publishing is a stream write: an
+ * API token now needs `stream` for it, and a person's sign-in is unchanged.
  *
  *   node test/api-token-socket-scopes.test.js
  */
@@ -93,35 +93,6 @@ function fakeSocket() {
         openre.slotById = realSlot;
         openre.refusesLiveIngest = realRefuses;
         server._startIngestHealth = realHealth;
-    }
-
-    // ── 2. /ws/robotstreamer-publish ──────────────────────────────────────────
-    const rs = require('../server/integrations/robotstreamer-service');
-    const realIntegration = rs.getIntegrationForStream;
-    const realProxy = rs.publishProxy;
-    db.getStreamById = async (id) => ({ id, user_id: OWNER, is_live: 1, managed_stream_id: null });
-    let reached = 0;
-    rs.getIntegrationForStream = async () => { reached++; return { enabled: 0 }; };
-    const publishAs = async (token) => {
-        reached = 0;
-        let destroyed = false;
-        const socket = { destroy: () => { destroyed = true; } };
-        const handled = await rs.handleUpgrade({ url: `/ws/robotstreamer-publish?streamId=913199&token=${token}`, headers: {} }, socket, Buffer.alloc(0));
-        assert.strictEqual(handled, true);
-        return { destroyed, reached };
-    };
-    try {
-        for (const [name, token] of [['control only', control.token], ['chat, read', chatBot.token]]) {
-            const out = await publishAs(token);
-            assert.strictEqual(out.destroyed, true, `a ${name} token's publish socket is closed`);
-            assert.strictEqual(out.reached, 0, `a ${name} token never reaches the robot's integration`);
-        }
-        const ok = await publishAs(streamer.token);
-        assert.strictEqual(ok.reached, 1, 'a token with the stream scope still reaches the integration');
-    } finally {
-        db.getStreamById = realGet;
-        rs.getIntegrationForStream = realIntegration;
-        rs.publishProxy = realProxy;
     }
 
     console.log = quiet.log;

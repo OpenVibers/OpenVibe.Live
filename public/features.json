@@ -85,6 +85,7 @@
         "openHomeFeed"
       ]
     },
+    "homeHeroCopy": { "ready": "OVHomeHeroCopy", "js": ["/js/home-hero-copy.js"] },
     "homeFeedGlimpse": {
       "js": ["/shared/ov-home.js", "/js/home-feed-layout.js"]
     },
@@ -348,7 +349,6 @@
         "openCameraSwitcher",
         "openViewerPreview",
         "popoutBroadcastChat",
-        "saveRobotStreamerIntegration",
         "setBroadcastClipLast30",
         "setBroadcastClipMark",
         "showCreateManagedStreamModal",
@@ -368,7 +368,6 @@
         "toggleScreenShareMic",
         "toggleWhipToken",
         "updateBroadcastSetting",
-        "validateRobotStreamerIntegration",
         "wsFirstAppStream",
         "wsFirstBrowserStream"
       ],

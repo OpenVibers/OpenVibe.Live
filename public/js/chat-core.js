@@ -101,7 +101,6 @@ const CHAT_SETTINGS_DEFAULTS = {
     soundsEnabled: true,          // Play chat sound clips (default on)
     // Per-source TTS — which relay platforms contribute to TTS
     ttsSrcNative: true,           // Native OpenVibe.Live chat
-    ttsSrcRS: true,               // RobotStreamer relay
     ttsSrcKick: true,             // Kick relay
     ttsSrcYoutube: true,          // YouTube relay
     ttsSrcTwitch: true,           // Twitch relay
@@ -199,7 +198,7 @@ function _chatSettingsFromPrefs(p) {
 }
 // Text-to-speech and sounds: the user module chat.tts_defaults (v2), through /api/chat/tts-settings.
 // A field at Live's default is sent as null (removed), so the record only holds what the person changed.
-const TTS_MODULE_SOURCES = { native: 'ttsSrcNative', robotstreamer: 'ttsSrcRS', kick: 'ttsSrcKick', youtube: 'ttsSrcYoutube', twitch: 'ttsSrcTwitch' };
+const TTS_MODULE_SOURCES = { native: 'ttsSrcNative', kick: 'ttsSrcKick', youtube: 'ttsSrcYoutube', twitch: 'ttsSrcTwitch' };
 function _ttsModuleFromSettings(s) {
     const sources = {};
     for (const [k, key] of Object.entries(TTS_MODULE_SOURCES)) if (s[key] === false) sources[k] = false;

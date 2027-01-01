@@ -897,13 +897,6 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
     font-size: 0.78rem; color: var(--text-muted);
     display: inline-flex; align-items: center; gap: 5px;
 }
-.ch-rs-badge {
-    font-size: .75rem; font-weight: 600;
-    color: #4fc3f7; background: rgba(79, 195, 247, 0.08);
-    padding: 2px 8px; border-radius: 10px;
-    display: inline-flex; align-items: center; gap: 5px;
-    text-decoration: none; transition: all var(--ov-dur-2, 0.15s);
-}
 .ch-restream-badge {
     font-size: .75rem; font-weight: 600;
     text-decoration: none;

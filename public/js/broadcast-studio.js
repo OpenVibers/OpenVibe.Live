@@ -73,7 +73,7 @@
     const NO_MIC_NOTE_MS = 8000;   // how long "No microphone" shows when a stream starts without one   // how long "Preview mirrored" shows each time the mirror comes on
     /**
      * No microphone in what goes out (11-29: the owner's "irl" slot was "camera only"; the studio showed Mute while
-     * RobotStreamer, Twitch, Kick and Live heard nothing, and chat's TTS, which plays through the same audio, was silent
+     * Twitch, Kick and Live heard nothing, and chat's TTS, which plays through the same audio, was silent
      * too). True when the stream is captured and carries no audio track at all.
      */
     function noMic() {
@@ -498,7 +498,7 @@
         hiddenAt = 0;
     });
 
-    // ── Where people are watching (owner, 2026-10-26): the count adds up OpenVibe, RobotStreamer, Twitch, Kick and
+    // ── Where people are watching (owner, 2026-10-26): the count adds up OpenVibe, Twitch, Kick and
     // YouTube (broadcast.js broadcastViewerPlaces), and a tap on it lists them (viewer-places.js), under the pill.
     function viewerPlaces() { return typeof broadcastViewerPlaces === 'function' ? broadcastViewerPlaces() : []; }
     function toggleViewers() {
@@ -928,9 +928,9 @@
     /** Each restream and its state, read from the page's restream panels: [{ name, state: 'ok'|'warn'|'bad'|'idle', text }]. */
     function restreamRows() {
         const rows = [];
-        const stateOf = (n) => n.querySelector('.bc-restream-status-live, .bc-rs-live') ? ['ok', 'Live']
-            : n.querySelector('.bc-restream-status-starting, .bc-rs-connecting') ? ['warn', 'Connecting']
-                : n.querySelector('.bc-restream-status-error, .bc-restream-status-failed, .bc-rs-error') ? ['bad', 'Failed'] : ['idle', 'Off'];
+        const stateOf = (n) => n.querySelector('.bc-restream-status-live') ? ['ok', 'Live']
+            : n.querySelector('.bc-restream-status-starting') ? ['warn', 'Connecting']
+                : n.querySelector('.bc-restream-status-error, .bc-restream-status-failed') ? ['bad', 'Failed'] : ['idle', 'Off'];
         const panel = $('bc-restream-control');
         if (panel && panel.style.display !== 'none') {
             for (const r of panel.querySelectorAll('.bc-restream-row')) {
@@ -940,20 +940,15 @@
                 rows.push({ name, state, text });
             }
         }
-        const rs = $('bc-rs-control');
-        if (rs && rs.style.display !== 'none' && !rows.some((r) => /robotstreamer/i.test(r.name))) {
-            const [state, text] = stateOf(rs);
-            if (state !== 'idle') rows.push({ name: 'RobotStreamer', state, text });
-        }
         return rows;
     }
     function restreamSummary() {
-        const scope = [$('bc-rs-control'), $('bc-restream-control')].filter((n) => n && n.style.display !== 'none');
+        const scope = [$('bc-restream-control')].filter((n) => n && n.style.display !== 'none');
         let live = 0, starting = 0, failed = 0;
         for (const n of scope) {
-            live += n.querySelectorAll('.bc-rs-live, .bc-restream-status-live').length;
-            starting += n.querySelectorAll('.bc-rs-connecting, .bc-restream-status-starting').length;
-            failed += n.querySelectorAll('.bc-rs-error, .bc-restream-status-error, .bc-restream-status-failed').length;
+            live += n.querySelectorAll('.bc-restream-status-live').length;
+            starting += n.querySelectorAll('.bc-restream-status-starting').length;
+            failed += n.querySelectorAll('.bc-restream-status-error, .bc-restream-status-failed').length;
         }
         if (failed) return { cls: 'is-bad', text: failed === 1 ? 'Restream failed' : `${failed} restreams failed` };
         if (starting) return { cls: 'is-warn', text: 'Restream connecting' };
@@ -1211,7 +1206,7 @@
                 el('button', { type: 'button', class: 'bcs-chip', onclick: () => cancelTTS() }, 'Skip current')));
 
         const restreams = el('div', { class: 'bcs-sec', id: 'bcs-restreams' }, el('h3', { text: 'Restreams' }));
-        for (const id of ['bc-rs-control', 'bc-restream-control']) {
+        for (const id of ['bc-restream-control']) {
             const n = $(id);
             if (!n || n.style.display === 'none' || !n.childElementCount) continue;
             const mark = document.createComment(`bc-studio:${id}`);
