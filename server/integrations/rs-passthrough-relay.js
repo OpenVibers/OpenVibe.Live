@@ -80,8 +80,7 @@ function postJson(host, path, body) {
             hostname: RS_API_TEST ? RS_API_TEST.hostname : host, port: RS_API_TEST ? RS_API_TEST.port : 443, path, method: 'POST',
             headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), 'User-Agent': UA },
             // api.robotstreamer.com has a valid public certificate; this request carries the user's RS
-            // token, so it must not accept an impostor's. (The SFU WebSocket below still connects to
-            // hosts RS hands out at runtime — see SECURITY_AUDIT.md.)
+            // token, so it must not accept an impostor's. (The video server's line below is checked by rs-tls.js.)
             timeout: 15000,
         }, res => {
             let raw = '';
@@ -103,11 +102,14 @@ class ProtooPeer {
         this.url = url; this.robotId = robotId; this.onClose = onClose; this.token = token;
         this.ws = null; this.nextId = Math.floor(Math.random() * 9000000) + 100000; this.pending = new Map();
     }
-    connect() {
+    async connect() {
+        // The line carries the token: only to robotstreamer.com, and its certificate checked (rs-tls.js).
+        const tlsOptions = await require('./rs-tls').prepare(this.url);
+        if (this.closed) throw new Error('RS SFU line closed during its check');   // close() came while it ran
         return new Promise((resolve, reject) => {
             this.ws = new WebSocket(this.url, ['protoo'], {
                 headers: { Origin: 'https://robotstreamer.com', Referer: `https://robotstreamer.com/robot/${this.robotId}`, 'User-Agent': UA },
-                rejectUnauthorized: false, handshakeTimeout: 15000, perMessageDeflate: false,
+                ...tlsOptions, handshakeTimeout: 15000, perMessageDeflate: false,
             });
             const timer = setTimeout(() => reject(new Error('RS SFU ws timeout')), 15000);
             this.ws.on('open', () => { clearTimeout(timer); resolve(); });
@@ -146,6 +148,7 @@ class ProtooPeer {
      * video connection is closed after it, in the order RobotStreamer's own page uses (room.close()).
      */
     close(waitMs = 500) {
+        this.closed = true;
         const ws = this.ws;
         if (!ws || ws.readyState === WebSocket.CLOSED) return Promise.resolve();
         return new Promise((resolve) => {

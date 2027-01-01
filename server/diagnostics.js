@@ -55,6 +55,8 @@ async function snapshot(services = {}) {
             restreamSessions: await safe(() => services.restreamManager.sessions.size),
         },
         jobs: await safe(() => require('./utils/jobs').snapshot(), []),
+        // RobotStreamer video servers whose certificate could not be chained, gone on to anyway (integrations/rs-tls.js).
+        robotstreamerTls: await safe(() => require('./integrations/rs-tls').notices(), []),
         workQueues: await safe(() => require('./utils/limit').snapshot(), []),
         // The newest first, from the table openvibe-sdk/db keeps. (It asked for ./db/migrations, gone with SQLite: always empty until 2026-12-06.)
         migrations: await safe(() => db.all('SELECT id, name, phase, applied_at, duration_ms FROM ov_migrations ORDER BY id DESC LIMIT 20'), []),

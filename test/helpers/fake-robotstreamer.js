@@ -4,7 +4,7 @@
  * test/media-plane-restart.test.js), on 127.0.0.1 only: no test ever opens a connection to RobotStreamer.
  *
  * Its API answers robot_page_load over plain HTTP (the relay goes there under NODE_ENV=test with RS_API_TEST_ORIGIN),
- * and its SFU is a real mediasoup router behind a protoo socket on a self-signed wss://, as RobotStreamer's is. It notes
+ * and its SFU is a real mediasoup router behind a protoo socket on a self-signed wss:// (the test's only root: RS_TLS_TEST_CA). It notes
  * every token it is handed, every socket and producer, and when RTP reaches the producers. `refuse(token)` makes the
  * API answer 401 to that token; `drop()` closes every open socket, as RobotStreamer closing on us would.
  */
@@ -19,8 +19,10 @@ const WebSocket = require('ws');
 async function fakeRobotStreamer(tmp, { minPort = 46300, maxPort = 46399 } = {}) {
     const dir = fs.mkdtempSync(path.join(tmp, 'rs-'));
     const tls = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'key.pem', '-out', 'cert.pem',
-        '-days', '1', '-subj', '/CN=127.0.0.1'], { cwd: dir, encoding: 'utf8' });
+        '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'], { cwd: dir, encoding: 'utf8' });
     if (tls.status !== 0) throw new Error(`openssl: ${tls.stderr}`);
+    // The line to the video server is checked (server/integrations/rs-tls.js): this certificate is the test's only root.
+    process.env.RS_TLS_TEST_CA = path.join(dir, 'cert.pem');
     const worker = await mediasoup.createWorker({ logLevel: 'error', rtcMinPort: minPort, rtcMaxPort: maxPort });
     const router = await worker.createRouter({ mediaCodecs: require('../../server/config').mediasoup.mediaCodecs });
     const tokens = [], refused = new Set(), sockets = new Set(), producers = [], at = [];
