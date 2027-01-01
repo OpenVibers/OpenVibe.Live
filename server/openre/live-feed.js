@@ -261,6 +261,8 @@ async function announceSource(feed) {
         await endThere(feed, r.feed.session_id, 'feed_restarted');
         r = await client.announceFeed(body, { subject: feed.subject });
     }
+    // A feed let go meanwhile announces nothing again: its answer is settled below (settleLate), as before.
+    if (current(feed) && r.feed && await endedByLive(r.feed.session_id) && current(feed)) r = await client.announceFeed(body, { subject: feed.subject });
     feed.sessionId = (r.feed && r.feed.session_id) || null;
     if (!current(feed)) { const sid = feed.sessionId; feed.sessionId = null; await settleLate(feed, sid); return 'busy'; }
     if (!feed.sessionId) throw new Error('OpenRe.Stream gave no session');
@@ -291,7 +293,7 @@ async function stop(streamId, reason = 'stream_ended') {
     return true;
 }
 
-const holds = new Map();   // Live stream id → { streamId, userId, slotId, subject, sessionId, protocol, at, timer }
+const holds = new Map();   // Live stream id → { streamId, userId, slotId, subject, sessionId, protocol, at, timer, ending }
 const holdOn = () => /^(1|true|on|yes)$/i.test(String(process.env.LIVE_OPENRE_HOLD || '').trim());
 function forgetHeld(h) {
     if (holds.get(h.streamId) !== h) return false;
@@ -305,15 +307,35 @@ function forgetHeld(h) {
  */
 async function endHeld(h, reason = 'stream_ended') {
     if (holds.get(h.streamId) !== h) return false;
-    console.log(`[OpenRe.Stream] held session ${h.sessionId} of stream ${h.streamId} ends (${reason})`);
-    try { await client.endSession(h.sessionId, { subject: h.subject, reason }); } catch (err) {
-        if (err.status !== 404 && err.status !== 409) {
-            console.warn(`[OpenRe.Stream] held session ${h.sessionId} of stream ${h.streamId}: ending it failed: ${err.message}`);
-            throw err;
+    // One end at a time: a second press (End now twice, End and End now) waits for the one on its way.
+    if (h.ending) return await h.ending;
+    h.ending = (async () => {
+        console.log(`[OpenRe.Stream] held session ${h.sessionId} of stream ${h.streamId} ends (${reason})`);
+        try { await client.endSession(h.sessionId, { subject: h.subject, reason }); } catch (err) {
+            if (err.status !== 404 && err.status !== 409) {
+                console.warn(`[OpenRe.Stream] held session ${h.sessionId} of stream ${h.streamId}: ending it failed: ${err.message}`);
+                throw err;
+            }
         }
-    }
-    forgetHeld(h);
-    return true;
+        endedHeld.set(h.sessionId, Date.now());
+        for (const [sid, at] of endedHeld) if (Date.now() - at > settings.heldMs) endedHeld.delete(sid);
+        forgetHeld(h);
+        return true;
+    })();
+    try { return await h.ending; } finally { h.ending = null; }
+}
+// Held sessions Live ended there (session id → when): a come-back answered with one of them is announced again.
+const endedHeld = new Map();
+/**
+ * Whether OpenRestream's answer to a come-back names a held session Live is ending or has ended (End now or End while
+ * OBS was away, still on its way there when the come-back was answered): that end is waited for first. Such a session
+ * is over, so the come-back is announced again and gets a new one; an end that failed leaves it held, and it goes on.
+ */
+async function endedByLive(sessionId) {
+    if (!sessionId) return false;
+    const h = [...holds.values()].find((x) => x.sessionId === sessionId && x.ending);
+    if (h) await h.ending.catch(() => {});
+    return endedHeld.has(sessionId);
 }
 const endHeldQuietly = (h, reason) => endHeld(h, reason).catch(() => false);   // kept held: End now ends it later
 

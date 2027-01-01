@@ -294,6 +294,44 @@ let server;
     await graceOver(k.streamId);
     console.info('  ✓ lost again before the come-back\'s answer: still held, nothing ended; a goodbye then ends it once');
 
+    // ── end-vs-comeback: End now still on its way to a slow OpenRestream when OBS comes back ──────
+    // OpenRestream answers the come-back first (the held session, resumed) and then gets the end: the come-back must not
+    // be left fed to the session that end takes down; it is announced again, into a new session.
+    const m = await obs();
+    await kill(m.c);
+    assert.strictEqual((feed.heldOf(userId, slotId) || {}).sessionId, m.session);
+    const endReal2 = client.endSession;
+    const endGate = gated();
+    let endCalls = 0;
+    client.endSession = async (...a) => { endCalls++; endGate.waiting = true; await endGate.p; return endReal2(...a); };
+    const announceReal = client.announceFeed;
+    let announces = 0;
+    client.announceFeed = async (...a) => { const r = await announceReal(...a); announces++; return r; };
+    const pressing = api('POST', '/restream/hold/end', { managed_stream_id: slotId });
+    await waitFor(() => endGate.waiting, 'End now on its way there');
+    const pressingAgain = api('POST', '/restream/hold/end', { managed_stream_id: slotId });   // pressed twice
+    const back = new NodeRtmpClient(`rtmp://127.0.0.1:${port}/live/${KEY}`);
+    back.on('error', () => {});
+    back.startPush();
+    await waitFor(() => rtmp.activeStreams.get(KEY), 'OBS back');
+    const comeBack = lastStart;
+    await waitFor(() => announces > 0, 'the come-back answered there');
+    endGate.open();
+    const [pressed, pressed2] = [await pressing, await pressingAgain];
+    await comeBack;
+    client.endSession = endReal2;
+    client.announceFeed = announceReal;
+    assert.deepStrictEqual([pressed.status, pressed.body.ended, pressed2.status], [200, true, 200], 'End now ended it');
+    const fedTo = feed.sessionOf(m.streamId);
+    assert.ok(fedTo && fedTo !== m.session, `the come-back is not fed to the session End now ended (fed to ${fedTo})`);
+    assert.strictEqual(sessions.find((s) => s.id === fedTo).state, 'live', 'it goes on in a live session there');
+    assert.strictEqual(feed.heldOf(userId, slotId), null);
+    assert.strictEqual(endCalls, 1, 'pressed twice while the first was on its way: one end sent');
+    back.stop();
+    await waitFor(() => ended.some(([id]) => id === fedTo), 'the goodbye ends it');
+    await graceOver(m.streamId);
+    console.info('  ✓ End now on its way when OBS comes back: the come-back goes on in a new session, not the ended one');
+
     // ── A Live restart is a loss; with the switch off a loss ends it, as before ─────────
     const j = await obs();
     const n1 = ended.length;

@@ -168,6 +168,9 @@ stream everywhere. OpenRestream holds a session whose source was lost (its `OPEN
   (`live-feed.js settleLate`) ends nothing; a goodbye then ends it once.
 - **An end that does not reach OpenRestream** (5xx, timeout) keeps the session held: End now answers 502 and can be
   pressed again; a held session is forgotten only once OpenRestream confirmed the end (or has it no more: 404, 409).
+- **An end still on its way when OBS comes back** (OpenRestream slow): a second press waits for the first, and a
+  come-back answered with the session being ended waits for that end and is announced again, into a new session, so it
+  is never left fed to the session the end takes down (`live-feed.js endedByLive`).
 - **Nobody comes back:** OpenRestream ends the session by itself after the person's minutes.
 
 While a session is held, the Restream tab has one line above the places (`public/js/restream-hold.js`):
@@ -350,7 +353,7 @@ never a real site).
 - `test/openre-hold-rtmp.test.js`: the real RTMP server and a real RTMP publisher: killed without a goodbye (held, not
   ended), back within the grace and after it (a new Live stream, the same session), a goodbye, End pressed while OBS
   is away, End now (and its retry after a 503), Stop on a place, the studio after OBS, not back, a come-back during the
-  tab's read, a second loss before the come-back's answer, a Live restart and the switch off.
+  tab's read, a second loss before the come-back's answer, End now still on its way when OBS comes back, a Live restart and the switch off.
 - `test/restream-hold-chrome.test.js`: the held line and End now at 390 and 1280, dark and light; a loss after the
   panel opened (the fold opened, then the poll); End now answered `ended: false`.
 - `test/openre-accounts.test.js`: `/api/restream/accounts` switched off, away, on, Live's own connection,
