@@ -249,6 +249,11 @@ async function recapItem(r) {
     // Taken from the streamer's recordings as Media listed them for the check above (hidden-streams.forUser, kept 60 s and
     // asked once for pages at once), so a card costs no Media read of its own. Only a public recording's; unknown: none.
     const pic = j.vod ? await recapPictureNow(r.user_id, j.vod.id) : null;
+    // The row was read before those waits (and may come from the source's cached page): the card is made only from the
+    // report as it is stored now. The AI's write-up removed meanwhile (recap.js dropAiWriteup sets ai = 0), a rebuild or an
+    // erase that changed it, or a report gone: no card from the old words (2026-12-31 review, remove-during-feed-clips).
+    const now = await db.get('SELECT user_id, json, ai FROM stream_recaps WHERE stream_id = ?', [r.stream_id]);
+    if (!now || Number(now.ai) !== 1 || String(now.json) !== String(r.json) || Number(now.user_id) !== Number(r.user_id)) return null;
     return {
         kind: 'recap', id: Number(r.stream_id), href: `/recap/${Number(r.stream_id)}`,
         title: clean(j.write.headline || j.stream.title, 140) || 'After-show report',

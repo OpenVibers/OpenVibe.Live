@@ -9,6 +9,7 @@
  *   - an AI tag that named the gone clip is left out, and a one-letter title is looked for too (review of 6108536d);
  *   - the readers of the stored headline do the same: the crawler head and its Markdown twin, the report page's "more
  *     nights like this", the channel's list and the home's Discover list (a silent Media there: no title, not kept);
+ *   - the Moments card is made from the report as stored after its waits: the AI's words removed meanwhile, no card;
  *   - a report stored before clips were kept, and a gone clip whose title a shown one shares, are left as they are.
  *
  *   node --import ./test/helpers/pg-preload.mjs test/recap-clip-titles.test.js
@@ -201,6 +202,41 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
         await recap.buildRecap(sidA, { ai: true });
         assert.deepStrictEqual(sentFacts[sentFacts.length - 1].clips, [], 'Media silent: no titles are sent');
         atRecheck = null;
+
+        // ── remove-during-feed-clips: the AI's words removed while the Moments card waits on Media's clip list ──
+        const feedItems = require('../server/content/feed')._items;
+        const sidR = await addStream('Removal night', 95, 60);
+        const winR = clip(811, sidR, 'Big Win', 50), failR = clip(812, sidR, 'Epic fail', 20);
+        clipsOf.set(sidR, [winR, failR]);
+        assert.strictEqual((await recap.buildRecap(sidR, { ai: true })).ai, true);
+        await visibility.noteVodVisibility(sidR, 'public');
+        const rowR = async () => db.get('SELECT stream_id, user_id, json, created_at FROM stream_recaps WHERE stream_id = ?', [sidR]);
+        // Unchanged, both clips public: one AI card, the clip named.
+        let cardR = await feedItems.recapItem(await rowR());
+        assert.ok(cardR && cardR.ai === true, 'unchanged: the AI card is shown');
+        assert.strictEqual(cardR.title, 'Big Win stole the show');
+        // Only the clip removed: the card is there, scrubbed.
+        clipsOf.set(sidR, [failR]);
+        cardR = await feedItems.recapItem(await rowR());
+        assert.ok(cardR, 'a gone clip alone leaves the card');
+        assert.strictEqual(cardR.title, 'a clip stole the show');
+        assert.ok(!cardR.excerpt.includes('Big Win'));
+        // Both clips public, Media's clip list held while the card is made; the streamer removes the AI's words meanwhile.
+        clipsOf.set(sidR, [winR, failR]);
+        const listed = media.listClips;
+        let letGo; const gate = new Promise((ok) => { letGo = ok; });
+        let asked; const clipsAsked = new Promise((ok) => { asked = ok; });
+        media.listClips = async (q) => {
+            if (Number(q.stream_id) === sidR && asked) { const tell = asked; asked = null; tell(); await gate; }
+            return listed(q);
+        };
+        try {
+            const pending = feedItems.recapItem(await rowR());
+            await clipsAsked;
+            assert.strictEqual(await recap.dropAiWriteup(sidR, host), 'removed', 'the streamer presses the button meanwhile');
+            letGo();
+            assert.strictEqual(await pending, null, 'no AI card from the removed words');
+        } finally { media.listClips = listed; letGo(); }
 
         // ── Left as they are ────────────────────────────────────────────────────
         const old = { stream: { id: 1 }, ai: true, write: { headline: 'Big Win night', summary: 's', moment: 'm', grade: 'B' } };
