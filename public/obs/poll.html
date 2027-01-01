@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="robots" content="noindex">
+<title>Poll</title>
+<!-- An OBS browser source (Everybody plays, LIVE_POLLS): the stream's running poll, its bars large, then the result for
+     15 seconds; nothing at all otherwise.
+       /obs/poll/<username>[/<slot>]      the address is in the studio's "Ask everybody" panel, with Copy
+     It reads /api/polls/channel/<username>?slot=<slot> every 2 seconds while a poll shows, every 5 otherwise, and stops
+     when polls are off on the server. The counts come from every chat and from the buttons under the player.
+     Query: theme=<theme id> (default Vibe), pos=right (the right corner; default left), motion=calm|off (as the Display
+     setting: calm fades only, off does not move), demo=1 (a sample poll, to line up OBS).
+     The ground is transparent; size the source 1920 x 1080 (it scales with the width, so 1280 x 720 draws the same). -->
+<style>
+@font-face { font-family: 'OV Brand'; src: url('/shared/ov-brand.woff2') format('woff2'); font-weight: 700 900; font-display: swap; }
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 100%; height: 100%; overflow: hidden; background: transparent !important; }
+html { color-scheme: normal !important; }
+body { font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: var(--text-primary, #e6edf7); }
+.pl-stage { position: fixed; left: 3vw; bottom: 3vw; width: 34vw; pointer-events: none; }
+body[data-pos=right] .pl-stage { left: auto; right: 3vw; }
+/* Solid, as the alerts: the stream must not show through the words. */
+.pl { display: grid; gap: .9vw; padding: 1.4vw 1.6vw; border-radius: 1.4vw; background: var(--bg-card, #111827);
+    border: 1px solid color-mix(in srgb, var(--accent, #4f7cff) 40%, transparent); box-shadow: 0 1.2vw 3vw -1vw rgba(0,0,0,.55);
+    animation: plIn var(--ov-dur-4, .5s) var(--ov-ease-spring, cubic-bezier(.34,1.56,.64,1)) both; }
+.pl.is-out { animation: plOut var(--ov-dur-3, .35s) var(--ov-ease-out, cubic-bezier(.65,0,.35,1)) both; }
+@keyframes plIn { from { opacity: 0; transform: translateY(2vw) scale(.96); } }
+@keyframes plOut { to { opacity: 0; transform: translateY(1.2vw) scale(.98); } }
+@keyframes plFadeIn { from { opacity: 0; } }
+@keyframes plFadeOut { to { opacity: 0; } }
+.pl-q { font-family: 'OV Brand', Nunito, Inter, sans-serif; font-weight: 900; font-size: 2vw; line-height: 1.15; overflow-wrap: anywhere; }
+.pl-opts { list-style: none; display: grid; gap: .6vw; }
+.pl-opt { position: relative; display: flex; align-items: center; gap: .8vw; min-height: 3.4vw; padding: .5vw 1vw; border-radius: .8vw; overflow: hidden;
+    background: var(--bg-secondary, #1f2937); font-size: 1.6vw; font-weight: 700; }
+.pl-bar { position: absolute; inset: 0 auto 0 0; width: 0; background: color-mix(in srgb, var(--accent, #4f7cff) 55%, transparent);
+    transition: width var(--ov-dur-3, .4s) var(--ov-ease-out, ease-out); }
+.pl-opt.is-top .pl-bar { background: var(--accent, #4f7cff); }
+.pl-label, .pl-share { position: relative; }
+.pl-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pl-share { flex: none; font-variant-numeric: tabular-nums; }
+.pl-foot { font-size: 1.25vw; font-weight: 650; color: var(--text-secondary, #a8b3c4); }
+.pl-foot b { color: var(--text-primary, #e6edf7); }
+/* Calm: a fade, no travel. Off: nothing moves. */
+html[data-ov-motion=reduced] .pl { animation-name: plFadeIn; animation-duration: .2s; }
+html[data-ov-motion=reduced] .pl.is-out { animation-name: plFadeOut; }
+html[data-ov-motion=off] .pl, html[data-ov-motion=off] .pl.is-out { animation: none; }
+html[data-ov-motion=off] .pl-bar, html[data-ov-motion=reduced] .pl-bar { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+    html:not([data-ov-motion=full]) .pl { animation-name: plFadeIn; animation-duration: .2s; }
+    html:not([data-ov-motion=full]) .pl.is-out { animation-name: plFadeOut; }
+    html:not([data-ov-motion=full]) .pl-bar { transition: none; }
+}
+</style>
+<script src="/shared/theme-loader.js"></script>
+</head>
+<body>
+<div class="pl-stage" id="pl-stage" aria-live="polite"></div>
+<script>
+(function () {
+    'use strict';
+    var parts = location.pathname.split('/').filter(Boolean);   // obs, poll, <username>, [<slot>]
+    var name = /^[A-Za-z0-9_.-]{1,40}$/.test(parts[2] || '') ? parts[2] : '';
+    var slot = /^[A-Za-z0-9_.-]{1,80}$/.test(parts[3] || '') ? parts[3] : '';
+    var q = new URLSearchParams(location.search);
+    var L = window.OpenVibeThemeLoader;
+    var themeId = /^[a-z0-9-]{1,40}$/.test(q.get('theme') || '') ? q.get('theme') : 'vibe';
+    if (L && L.THEMES && L.THEMES[themeId]) { L.applyVars(L.THEMES[themeId]); document.documentElement.setAttribute('data-theme', themeId); }
+    document.documentElement.removeAttribute('data-ov-season'); document.documentElement.removeAttribute('data-ov-season-mark');
+    var motion = q.get('motion');
+    if (motion === 'calm' || motion === 'off') document.documentElement.setAttribute('data-ov-motion', motion === 'calm' ? 'reduced' : 'off');
+    if (q.get('pos') === 'right') document.body.setAttribute('data-pos', 'right');
+    var stage = document.getElementById('pl-stage');
+    var HOLD_MS = 15000;   // the result stays this long
+
+    function el(tag, cls, text) { var n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; }
+    var votes = function (n) { return n + (n === 1 ? ' vote' : ' votes'); };
+    function result(p) {
+        if (!p.total) return 'No votes.';
+        var top = Math.max.apply(null, p.options.map(function (o) { return o.votes; }));
+        var won = p.options.filter(function (o) { return o.votes === top; });
+        return won.length > 1 ? 'A tie: ' + won.map(function (o) { return o.label; }).join(' and ') + ', ' + votes(top) + ' each.'
+            : won[0].label + ' wins with ' + top + ' of ' + votes(p.total) + '.';
+    }
+    function left(p) { var s = Math.max(0, Math.ceil((Date.parse(p.ends_at) - Date.now()) / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') + ' left'; }
+    function how(p) { return 'Type ' + (p.options.length === 2 ? '1 or 2' : 'a number from 1 to ' + p.options.length) + ' in chat'; }
+
+    var card = null, shownKey = '', poll = null, endedSeen = 0, firstRead = true;
+    function leave() {
+        var c = card; card = null; shownKey = '';
+        if (!c) return;
+        var off = document.documentElement.getAttribute('data-ov-motion') === 'off';
+        if (off || !c.getAnimations) { c.remove(); return; }
+        c.classList.add('is-out');
+        var done = function () { c.remove(); };
+        c.addEventListener('animationend', done, { once: true });
+        setTimeout(done, 800);
+    }
+    function draw(p) {
+        var key = p.id + ':' + p.state;
+        if (key !== shownKey) {
+            if (card && card.dataset.id !== p.id) { leave(); }
+            shownKey = key;
+            var fresh = !card;
+            if (fresh) { card = el('section', 'pl'); card.dataset.id = p.id; }
+            var list = el('ul', 'pl-opts');
+            p.options.forEach(function (o) {
+                var li = el('li', 'pl-opt'); li.dataset.n = o.n;
+                li.append(el('span', 'pl-bar'), el('span', 'pl-label', o.n + '. ' + o.label), el('span', 'pl-share'));
+                list.append(li);
+            });
+            card.replaceChildren(el('h1', 'pl-q', p.question), list, el('p', 'pl-foot'));
+            if (fresh) stage.append(card);
+        }
+        var top = Math.max.apply(null, p.options.map(function (o) { return o.votes; }));
+        p.options.forEach(function (o) {
+            var li = card.querySelector('.pl-opt[data-n="' + o.n + '"]');
+            var share = p.total ? Math.round((o.votes / p.total) * 100) : 0;
+            li.querySelector('.pl-bar').style.width = share + '%';
+            li.querySelector('.pl-share').textContent = share + '%';
+            li.classList.toggle('is-top', p.total > 0 && o.votes === top);
+        });
+        var foot = card.querySelector('.pl-foot');
+        if (p.state === 'open') { foot.replaceChildren(el('b', null, how(p)), ' · ' + votes(p.total) + ' · ' + left(p)); }
+        else foot.replaceChildren(el('b', null, result(p)));
+    }
+    function show(p) {
+        var first = firstRead; firstRead = false;
+        if (!p) { poll = null; leave(); return; }
+        if (p.state === 'ended') {
+            if (!poll || poll.id !== p.id || poll.state !== 'ended') endedSeen = first ? 0 : Date.now();
+            // A result older than this page, or shown for 15 s: nothing.
+            if (!endedSeen || Date.now() - endedSeen >= HOLD_MS) { poll = p; leave(); return; }
+        }
+        poll = p;
+        draw(p);
+    }
+
+    var DEMO = { id: 'demo', question: 'Which map next?', state: 'open', total: 41, ends_at: new Date(Date.now() + 83000).toISOString(),
+        options: [{ n: 1, label: 'Dust', votes: 26 }, { n: 2, label: 'Inferno', votes: 15 }] };
+    if (q.get('demo') === '1') { show(DEMO); return; }
+    if (!name) return;
+    var api = '/api/polls/channel/' + encodeURIComponent(name) + (slot ? '?slot=' + encodeURIComponent(slot) : '');
+    async function tick() {
+        var wait = 5000;
+        try {
+            var r = await fetch(api, { cache: 'no-store' });
+            var data = await r.json().catch(function () { return {}; });
+            // Polls off on this server: stop asking until the page is loaded again.
+            if (r.status === 404 && /not on/.test(data.error || '')) { show(null); return; }
+            if (r.ok) show(data.poll || null);
+        } catch (_) { /* keep what is drawn until the next try */ }
+        if (card) wait = 2000;
+        setTimeout(tick, wait);
+    }
+    tick();
+    // The time left, between reads; a kept result leaves on time.
+    setInterval(function () {
+        if (!card || !poll) return;
+        if (poll.state === 'open') { var f = card.querySelector('.pl-foot'); if (f && f.lastChild) f.lastChild.textContent = ' · ' + votes(poll.total) + ' · ' + left(poll); }
+        else if (Date.now() - endedSeen >= HOLD_MS) leave();
+    }, 1000);
+})();
+</script>
+</body>
+</html>

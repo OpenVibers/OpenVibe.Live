@@ -986,6 +986,7 @@ app.get('/embed/:username', require('./streaming/channel-embed').page);
 // A stream's popout: only its picture and sound, the whole window, a volume (12-02; a browser source or a window).
 app.get(['/@:username/popout', '/@:username/:slot/popout'], require('./streaming/channel-embed').popout);
 app.use('/api/cam', require('./cam/routes'));                // the cam button: a viewer takes a still of a live stream
+app.use('/api/polls', require('./polls/routes').router);   // Everybody plays: one poll from every chat (LIVE_POLLS, off)
 app.use('/api/comments', commentRoutes);
 // Step 8's operator view: why each kind is (not) advertised, behind the admin guard.
 require('./streaming/capabilities').mountAdminCapabilities(app, {
@@ -1253,6 +1254,11 @@ app.get(/^\/obs\/alerts\/[A-Za-z0-9_.-]{1,40}\/?$/, (req, res) => {
 //   /obs/viewers/<username>[/<slot>]?show=total|platforms&logos=0&bg=1&size=<px>&label=0&align=left|center|right
 app.get(/^\/obs\/viewers\/[A-Za-z0-9_.-]{1,40}(?:\/[A-Za-z0-9_.-]{1,80})?\/?$/, (req, res) => {
     sendDocument(res, 'obs/viewers.html');
+});
+
+// Everybody plays (LIVE_POLLS): the running poll's bars, then its result for 15 s, on a transparent ground.
+app.get(/^\/obs\/poll\/[A-Za-z0-9_.-]{1,40}(?:\/[A-Za-z0-9_.-]{1,80})?\/?$/, (req, res) => {
+    sendDocument(res, 'obs/poll.html');
 });
 
 // New overlay routes — per-slot and global

@@ -389,6 +389,52 @@ Tests: `test/pages-elsewhere-more-sites.test.js` (stubs of the three APIs answer
 never a real site) and `test/page-there-sites-chrome.test.js` (the sheet at 390 and 1280 px, dark and light, over a stub;
 never a real site).
 
+## Everybody plays: a poll every chat can vote in
+
+Off unless `LIVE_POLLS=1` (with OpenRestream configured and `OPENRE_POLLS=on` there), and for each stream off until its
+streamer switches on **Ask everybody** (Go live, Stream settings; `managed_streams.everybody_plays`). Then the live
+controls have an **Ask everybody** button: a question, 2 to 5 answers, 1, 2 or 5 minutes. One poll runs at a time.
+
+OpenRestream keeps the poll and counts it (its `server/polls.js`): on Twitch and Kick people type `1`, `!1`, the
+answer's words or an emote; on OpenVibe they press an answer under the player. Each person counts once, and a new vote
+replaces their old one until the end. Live keeps no poll and no vote (`server/polls/routes.js`): it starts and ends the
+poll in the streamer's name and passes on a signed-in person's vote as theirs. The page gets the counts only, never a
+name; the result stays under the player for a minute.
+
+An anon votes too, once OpenRestream counts anons (OpenRestream#702): Live names them as `anon:<opaque>`, an HMAC with
+the server's secret over the poll's id and the address Express reads behind Cloudflare and nginx (`req.ip`, trust
+proxy), so one connection is one vote, nothing about the address leaves Live, and two polls cannot be tied together.
+Live does not assume OpenRestream has that change: its poll says how many of the total are anons (`anons`) only when it
+counts them, so Live's poll says `anon_votes: true` then, and only then does the page give an anon the buttons. Before
+that an anon reads "Sign in to vote here." with how to vote in Twitch or Kick chat, and one that votes anyway through
+the API is told "Sign in to vote here for now." Signed-in and chat votes are the same either way. Nobody banned from
+the stream or site-wide, by account or by address (the `bans` rows chat and the page check), can vote, and one address
+casts at most 20 votes a minute.
+
+The stream's chat is told through `chat-delivery` (a system line in OpenVibe.Chat, no new grant): "📊 Which map next?
+Type 1 for Dust, 2 for Inferno" when the poll starts, and "📊 Which map next? Dust wins with 3 of 5 votes." once Live
+sees it ended (the streamer's End now, or any read up to ten minutes after OpenRestream's clock ran out, even once the
+page no longer shows the result). Each line has its own key (`poll:<id>:start|result`), so Chat keeps it once when two
+processes send it. A line counts as told only when Chat took it (or refused it for good): when chat-client gave up on
+Chat, a read 30 seconds or more later sends it again, under the same key and with the same words.
+
+**OBS overlay:** `/obs/poll/<username>[/<slot>]` (`public/obs/poll.html`; the address with Copy is in the Ask everybody
+panel). A browser source, 1920 × 1080, on a transparent ground: the running poll's bars, then the result for 15 seconds,
+and nothing otherwise. It enters and leaves with a short motion (a fade on Calm, none on Off; `?motion=calm|off` sets it
+for OBS), takes `?theme=` and `?pos=right`, reads every 2 seconds while it shows something and every 5 otherwise, and
+stops asking when polls are off on the server.
+
+- `GET /api/polls/stream/:id` — `{ on, poll }` for whoever may see the stream (an unlisted one needs `?slot=`)
+- `GET /api/polls/channel/:username` — the same for the overlay (`?slot=<id or name>`)
+- `POST /api/polls/:pollId/votes` — `{ choice, stream }` (`?slot=` as the page), signed in or an anon (not an API token)
+- `POST /api/polls/slot/:id` — `{ question, options, seconds }`, the streamer while live; `POST /api/polls/slot/:id/end`
+
+Tests: `test/everybody-plays.test.js` (the routes over a fake OpenRestream), `test/everybody-plays-anons.test.js` (anon
+voters, bans, the rate limit, the chat lines once, the overlay's read), `test/everybody-plays-chrome.test.js` (the studio
+and the channel page at 390 and 1280 px, light and dark, by keyboard, with what a screen reader hears; an anon votes
+once OpenRestream counts anons; channel → studio and studio → channel by SPA navigation) and
+`test/poll-overlay-chrome.test.js` (the overlay at 1920 × 1080 and 1280 × 720, its motion, its 15 s and its reads).
+
 ## Tests
 
 - `test/openre-hold-rtmp.test.js`: the real RTMP server and a real RTMP publisher: killed without a goodbye (held, not
