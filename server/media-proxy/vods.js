@@ -117,8 +117,10 @@ async function agentStreamClosedTo(user, stream) {
 /**
  * Load a VOD with the app's authority and apply Live's visibility rule (./access). Resolves to
  * the row, or null after answering: 404 for missing or hidden, 502 when Media is unreachable.
+ * `watch`: a read that plays the recording (the page, its tracks, its steps), where the people a private agent stream
+ * is shared with may watch its recording too (access.canWatchVod); res.locals.vodViaShare then says they came in so.
  */
-async function loadVisibleVod(req, res, id, readOpts) {
+async function loadVisibleVod(req, res, id, readOpts, { watch = false } = {}) {
     if (!/^\d+$/.test(String(id))) { vodNotFound(res); return null; }
     let vod;
     try { vod = await media.getVod(id, readOpts); } catch (err) {
@@ -126,8 +128,26 @@ async function loadVisibleVod(req, res, id, readOpts) {
         else mediaErr(res, err, 'Failed to get VOD');
         return null;
     }
-    if (!vod || !await access.canView(req.user, vod)) { vodNotFound(res); return null; }
+    const door = vod && (watch ? await access.canWatchVod(req.user, vod) : await access.canView(req.user, vod));
+    if (!door) { vodNotFound(res); return null; }
+    res.locals.vodViaShare = door === 'share';
     return vod;
+}
+
+/**
+ * A viewer let in by a private agent stream's share gets the recording's bytes signed (Media's plain /v/:id is the
+ * missing answer for a private VOD to anyone but its owner), once the share is asked again: it may have been taken back
+ * while the page was put together. → true when answered (404, or 502 "try again" when Media signed nothing).
+ */
+async function sharedWatchRefused(req, res, vod) {
+    if (!res.locals.vodViaShare) return false;
+    if (await access.canWatchVod(req.user, vod) !== 'share') { vodNotFound(res); return true; }
+    if (vod.hls_url) return false;   // Media's playlist of a private VOD comes signed
+    let signed = null;
+    try { signed = await media.signedMediaUrl('vod', vod.id, 900); } catch (err) { console.warn('[VODs proxy] shared recording not signed:', err.message); }
+    if (!signed || !signed.url) { res.status(502).json({ error: 'The recording could not be opened just now: try again', retry: true }); return true; }
+    vod.file_url = vod.playback_url = media.publicUrl(signed.url);
+    return false;
 }
 
 function mediaErr(res, err, fallback) {
@@ -750,7 +770,7 @@ router.get('/:id/agent-steps', optionalAuth, async (req, res) => {
         // ?fresh=1 authority read (06:06): same proof as the detail route.
         const authority = req.query && req.query.fresh === '1';
         if (authority) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
-        const vod = await loadVisibleVod(req, res, req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
+        const vod = await loadVisibleVod(req, res, req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined, { watch: true });
         if (!vod) return;
         if (access.isPrivate(vod)) res.set('Cache-Control', cache.htmlHeaders({ private: true }));
         const row = await db.get('SELECT a.*, m.public_id, m.title FROM agent_streams a JOIN managed_streams m ON m.id = a.managed_stream_id WHERE a.vod_id = ?', [String(vod.id)]);
@@ -779,7 +799,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
         // recorded. Who may see it is unchanged -- freshness and counting only.
         const authority = req.query && req.query.fresh === '1';
         if (authority) { res.set('Cache-Control', 'no-store'); res.set('x-ov-fresh-read', '1'); }
-        const vod = await loadVisibleVod(req, res, req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined);
+        const vod = await loadVisibleVod(req, res, req.params.id, authority ? { headers: { 'x-ov-fresh-read': '1' } } : undefined, { watch: true });
         if (!vod) return;
         // Capture the raw Media presentation before Live enriches/mutates the row.
         const presentedMediaPlan = mediaPlanOf(vod);
@@ -896,6 +916,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
             if (shaped.views_real) vod.views_real = shaped.views_real; else delete vod.views_real;
         } catch { vod.counts = null; delete vod.views_real; }
         for (const c of clips) takeViews(c);
+        if (await sharedWatchRefused(req, res, vod)) return;
         res.json({ vod, clips });
     } catch {
         res.status(500).json({ error: 'Failed to get VOD' });

@@ -196,6 +196,12 @@ public recording before this rule is narrowed once by the first sweep. Turning a
 owner publishes one from the recording itself. A step clip is never more visible than the stream, its recording or the
 owner's clip default, and the UTC timeline of a private or unlisted agent stream is private as well.
 
+**Shared people watch the recording.** The people a private stream is shared with may watch its private recording:
+`GET /api/vods/<id>`, its agent steps and the `/vod/<id>` page ask the sharing system exactly as the view ticket does,
+fresh on every read, and once more right before the answer. They play it from a 15-minute signed URL. Taking them off
+the share, or making the stream unlisted or public, closes the recording to them at once; downloading, clipping and
+editing stay with the owner and staff, and an unlisted link opens the stream, never its recording.
+
 **Chapters and clips.** Each step whose status is `started` is a chapter at its offset from the stream's start:
 `GET /api/streams/agent/<ags_id>/chapters` answers `{ vod_id, chapters: [{ at, title, step_id }] }`. A failed step and
 the final passed step can be clipped in one tap (`POST /api/streams/agent/<ags_id>/clips { step_id }`), which cuts five

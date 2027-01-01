@@ -670,6 +670,28 @@ async function mayWatch(row, { viewer = null, secret = null, ticket = null } = {
 }
 
 /**
+ * Whether this viewer may watch this Media VOD because a private agent stream it recorded is shared with them (plan
+ * 319): the VOD is a session of a private agent stream, its owner's recording, and mayView -- the check a view ticket
+ * is minted with (POST /:id/view-ticket) -- lets the viewer in now. Only a private stream's: an unlisted stream's link
+ * opens the stream, not its recordings, and a recording a public stream kept private stays its owner's. Asked fresh on
+ * every read, so a share taken back or a stream made public closes it at once. A failed read is a no, never a yes.
+ */
+async function maySeeRecording(vod, viewer) {
+    if (!vod || !viewer || !viewer.id || !/^\d{1,12}$/.test(String(vod.stream_id ?? ''))) return false;
+    try {
+        const session = await db.get('SELECT managed_stream_id, user_id FROM streams WHERE id = ?', [Number(vod.stream_id)]);
+        if (!session || !session.managed_stream_id) return false;
+        const row = await getByManagedStreamId(session.managed_stream_id);
+        if (!row || row.kind !== 'agent' || row.visibility !== 'private') return false;
+        if (Number(session.user_id) !== Number(row.user_id) || Number(vod.user_id) !== Number(row.user_id)) return false;
+        return await mayView(row, { viewer });
+    } catch (err) {
+        console.warn(`[AgentStream] recording ${vod.id}: share not read, shown to its owner only: ${err.message}`);
+        return false;
+    }
+}
+
+/**
  * A clip stays its maker's after a share or a link is taken back, so on a private or unlisted stream only its owner
  * makes one (the rule of media-proxy/vods.js agentStreamClosedTo). On a public stream anyone who may watch does.
  */
@@ -713,6 +735,7 @@ module.exports = {
     AGENT_ID_RE, VISIBILITIES, MODES, TASK_SOURCES, CURTAIN_REASONS, SHARE_KIND,
     PUBLISH_TICKET_TTL_MS, VIEW_TICKET_TTL_MS, MAX_FRAME_BYTES,
     sha256, token, agentId, iso, pageUrl, whipUrl, shareRef,
+    maySeeRecording,
     getByPublicId, getByManagedStreamId, liveSession, listByUser, countLiveByUser, liveLimit, ownerSubject,
     viewersNow, workedSeconds, publicView, cardView, listPublic, listForChannel,
     create, update, wipeEnabled, requestWipe, confirmWipe, markPublishing, end, pendingBotStops, setVisibility, followShareAudience, rotateLink, setCurtain, setFrame, setVod, setCopilotReady, setPaused,

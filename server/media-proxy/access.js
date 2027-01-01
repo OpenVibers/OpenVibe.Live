@@ -11,6 +11,10 @@
  *   staff     admin or global_mod (permissions.isStaff)
  *
  * Unlisted items stay reachable by direct link — that is what unlisted means.
+ *
+ * Watching a recording (canWatchVod, VOD rows only, never a clip) opens one more door: the people a private agent
+ * stream is shared with watch its private recording, asked of the sharing system exactly as the stream's view ticket is
+ * (agent-streams/service.js maySeeRecording). Downloading, clipping and editing stay with the owners and staff.
  */
 'use strict';
 const db = require('../db/database');
@@ -42,4 +46,15 @@ async function canView(user, row) {
     return !!row && (!isPrivate(row) || await canSeePrivate(user, row));
 }
 
-module.exports = { isPrivate, canSeePrivate, canView, ownerIds };
+/**
+ * May this caller watch this VOD (a Media VOD row, not a clip: ids of the two overlap)? canView, or a person the
+ * private agent stream it recorded is shared with. Answers 'share' for that second door, so a caller can ask again
+ * right before it answers.
+ */
+async function canWatchVod(user, vod) {
+    if (await canView(user, vod)) return true;
+    if (!user || !isPrivate(vod)) return false;
+    return await require('../agent-streams/service').maySeeRecording(vod, user) ? 'share' : false;
+}
+
+module.exports = { isPrivate, canSeePrivate, canView, canWatchVod, ownerIds };
