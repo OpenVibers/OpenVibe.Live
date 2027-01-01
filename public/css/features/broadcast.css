@@ -3797,6 +3797,14 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .gl-one-go { text-decoration: none; }
 @media (pointer: coarse) { .gl-one-go { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; } }
 @media (prefers-reduced-motion: reduce) { .gl-one-chev { transition: none; } }
+/* One title everywhere: the switch, then what each platform said about the last title or category. */
+.gl-one-title { display: grid; gap: 6px; padding-top: 4px; border-top: 1px solid var(--border); min-width: 0; }
+.gl-one-said { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.gl-one-said-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 44px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 10px; font-size: .82rem; min-width: 0; }
+.gl-one-said-row.is-not { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
+.gl-one-said-mark { color: var(--text-muted); }
+.gl-one-said-text { flex: 1 1 12em; min-width: 0; color: var(--text-primary); overflow-wrap: anywhere; }
+.gl-one-said-go { text-decoration: none; min-height: 44px; display: inline-flex; align-items: center; }
 .ws-rs-key-by { margin: 4px 0 0; font-size: .78rem; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
 .gl-post-place > .ovk-set-row, .gl-post-place > .form-input, .gl-post-field, .gl-post-connect { flex: 1 1 100%; min-width: 0; }
 .gl-post-field { font-size: .78rem; color: var(--text-muted); }
