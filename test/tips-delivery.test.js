@@ -177,9 +177,11 @@ const token = (cap, aud = 'openvibe.live') => serviceAuth.signServiceToken({ iss
     const queued = await db.getMediaRequestById(m.json.ref.media_request_id);
     assert.deepStrictEqual([queued.streamer_id, queued.user_id, queued.status, Number(queued.cost), queued.currency], [501, 502, 'pending', 0, 'free']);
     assert.strictEqual((await post(media, { key: 'tint_m:media_request' })).json.ref.media_request_id, queued.id, 'a retry answers the same request');
-    // The same video again while it is queued: not queued twice, and the key is given back.
+    // The same video again while it is queued: not queued twice, and the key is given back. The tip is paid, so it is
+    // not final: 409, and Tips retries (below, once the first has played).
     const again = await post({ ...media, interaction: { ...media.interaction, id: 'tint_m2' } }, { key: 'tint_m2:media_request' });
-    assert.strictEqual(again.status, 422);
+    assert.strictEqual(again.status, 409);
+    assert.strictEqual(again.json.retry, true);
     assert.strictEqual(again.json.error, 'That media is already in the queue');
     assert.strictEqual((await d.prepare("SELECT COUNT(*) AS n FROM media_requests WHERE canonical_url = 'https://media.example/tip.mp4'").get()).n, 1);
     // A supporter with no Live account: nothing is queued, the answer says why.
@@ -211,8 +213,52 @@ const token = (cap, aud = 'openvibe.live') => serviceAuth.signServiceToken({ iss
     mq.normalizeInput = plain;
     await mq.updateSettings(501, { max_per_user: 2 });   // the fan has two queued now
     off = await tipMedia('tint_max', 'https://media.example/third.mp4');
-    assert.deepStrictEqual([off.status, off.json.error], [422, 'You already have 2 active request(s) in queue']);
+    assert.deepStrictEqual([off.status, off.json.error, off.json.retry], [409, 'You already have 2 active request(s) in queue', true]);
     assert.strictEqual(await queuedFor('https://media.example/third.mp4'), 0);
+
+    // What clears by itself is retried under the same key, and then it queues: a paid tip is not lost to a full queue.
+    // The claim goes back when the refusal is sent; wait for that, as Tips' backoff does.
+    const released = async (k) => {
+        for (let n = 0; n < 100 && await d.prepare('SELECT 1 FROM tips_deliveries WHERE idempotency_key = ?').get(k); n++) await new Promise((r) => setTimeout(r, 10));
+    };
+    await released('tint_max:media_request');
+    await d.prepare("UPDATE media_requests SET status = 'played' WHERE canonical_url = 'https://media.example/ref.mp4'").run();
+    const later = await tipMedia('tint_max', 'https://media.example/third.mp4');
+    assert.strictEqual(later.status, 200, JSON.stringify(later.json));
+    assert.strictEqual(await queuedFor('https://media.example/third.mp4'), 1);
+    await mq.updateSettings(501, { max_per_user: 10 });
+    await released('tint_m2:media_request');
+    await d.prepare("UPDATE media_requests SET status = 'played' WHERE canonical_url = 'https://media.example/tip.mp4'").run();
+    const replay = await post({ ...media, interaction: { ...media.interaction, id: 'tint_m2' } }, { key: 'tint_m2:media_request' });
+    assert.strictEqual(replay.status, 200, JSON.stringify(replay.json));
+    assert.strictEqual((await db.getMediaRequestById(replay.json.ref.media_request_id)).status, 'pending');
+
+    // A link the queue refuses stays final (422).
+    mq.normalizeInput = async () => { throw new Error('Only http and https links are supported'); };
+    off = await tipMedia('tint_bad', 'https://media.example/bad.mp4');
+    assert.deepStrictEqual([off.status, off.json.error], [422, 'Only http and https links are supported']);
+    mq.normalizeInput = plain;
+    // Live's own failure (the database) is not the tip's: 503, retried, and the retry queues it.
+    const count = db.countPendingMediaRequestsForUser;
+    db.countPendingMediaRequestsForUser = async () => { throw new Error('connection reset'); };
+    off = await tipMedia('tint_db', 'https://media.example/db.mp4');
+    assert.strictEqual(off.status, 503);
+    assert.strictEqual(await queuedFor('https://media.example/db.mp4'), 0);
+    db.countPendingMediaRequestsForUser = count;
+    await released('tint_db:media_request');
+    assert.strictEqual((await tipMedia('tint_db', 'https://media.example/db.mp4')).status, 200);
+    assert.strictEqual(await queuedFor('https://media.example/db.mp4'), 1);
+    // A failure after the row is written takes the row back with it: the retry queues it once, not "already queued"
+    // now and a second copy after it played.
+    const create = db.createMediaRequest;
+    db.createMediaRequest = async (row) => { await create(row); throw new Error('lost'); };
+    off = await tipMedia('tint_lost', 'https://media.example/lost.mp4');
+    assert.strictEqual(off.status, 503);
+    assert.strictEqual(await queuedFor('https://media.example/lost.mp4'), 0);
+    db.createMediaRequest = create;
+    await released('tint_lost:media_request');
+    assert.strictEqual((await tipMedia('tint_lost', 'https://media.example/lost.mp4')).status, 200);
+    assert.strictEqual(await queuedFor('https://media.example/lost.mp4'), 1);
 
     // Unknown creator: permanent refusal.
     const u = await post({ ...job, creator: { type: 'user', id: 'usr_01J0000000000000000000000Y' } }, { key: 'tint_2:chat_line' });

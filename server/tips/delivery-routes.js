@@ -13,7 +13,8 @@
  *   body { delivery_id, effect, test, creator: { type, id: usr_… }, supporter: { name, subject? },
  *          interaction: { id, kind, amount, currency, message }, text, tts?: { text, voice },
  *          media?: { url }, highlight_seconds?, target?: { service: 'live', type: 'stream', id } }
- *   → 200 { ok: true, ref }   404 creator has no Live channel (permanent)   409 not live (retried)
+ *   → 200 { ok: true, ref }   404 creator has no Live channel (permanent)   409 not yet (retried)
+ *     422 refused for good (permanent)   503 Live failed on its side (retried)
  *
  *   chat_line | paid_message  donation event to the channel room + global, saved as a 'donation'
  *                             chat message (metadata.source 'tips'), the donation alert sound; a Vibes
@@ -22,9 +23,11 @@
  *   tts                       a `tts` line in the channel, which Chat reads aloud
  *   media_request             into the media queue at cost 0 — Billing charged it, Tips holds the record. The
  *                             requester is the supporter's Live account (supporter.subject, a usr_… id or a
- *                             SubjectRef); none, the channel's requests (or live-stream requests) off, the supporter
- *                             at the channel's per-viewer limit, or the video already queued or playing on the
- *                             channel answers 422 and queues nothing
+ *                             SubjectRef); none, the channel's requests (or live-stream requests) off, a link the
+ *                             queue cannot take or one too long answers 422 and queues nothing. The tip is already
+ *                             paid, so what clears by itself is not final: the supporter at the channel's per-viewer
+ *                             limit, or the video already queued or playing on the channel, answers 409 and Tips
+ *                             retries later (the claim is given back, so the retry runs again)
  */
 const express = require('express');
 const db = require('../db/database');
@@ -88,8 +91,12 @@ async function streamIdFor(target, userId) {
     return live ? live.id : null;
 }
 
-async function remember(key, out) {
+async function store(key, out) {
     await db.getDb().prepare("UPDATE tips_deliveries SET state = 'done', response_json = ? WHERE idempotency_key = ?").run(JSON.stringify(out), key);
+}
+
+async function remember(key, out) {
+    await store(key, out);
     try { await prune(); } catch (e) { console.warn('[Tips delivery] prune:', e.message); }
     return out;
 }
@@ -170,7 +177,9 @@ router.post('/deliveries', guard('live.tips_delivery.write'), express.json({ lim
             const settings = await mq.getSettings(userId);
             // The channel's own rules hold for a paid tip too, as in addRequest: requests off, live streams off.
             if (!settings.enabled) return res.status(422).json({ error: 'Media requests are disabled for this channel' });
-            const normalized = await mq.normalizeInput(String((b.media && b.media.url) || ''), settings);
+            // normalizeInput throws only its own refusals (a bad link, a provider the channel turned off): final.
+            let normalized;
+            try { normalized = await mq.normalizeInput(String((b.media && b.media.url) || ''), settings); } catch (e) { return res.status(422).json({ error: e.message }); }
             const max = Number(settings.max_duration_seconds) || 600;
             if (Number.isFinite(normalized.duration_seconds) && normalized.duration_seconds > max) return res.status(422).json({ error: `longer than ${max} seconds` });
             if (normalized.isLive && !settings.allow_live) return res.status(422).json({ error: 'Live stream requests are disabled for this channel' });
@@ -179,26 +188,36 @@ router.post('/deliveries', guard('live.tips_delivery.write'), express.json({ lim
             if (!requesterId) return res.status(422).json({ error: 'the supporter has no Live account to request media with' });
             // The per-viewer limit counts the supporter's requests, paid with a tip or not.
             const mine = await db.countPendingMediaRequestsForUser(userId, requesterId);
-            if (mine >= Number(settings.max_per_user || 3)) return res.status(422).json({ error: `You already have ${mine} active request(s) in queue` });
+            if (mine >= Number(settings.max_per_user || 3)) return res.status(409).json({ error: `You already have ${mine} active request(s) in queue`, retry: true });
             // The channel already has this video queued or playing: it is not queued twice (also when two arrive at once,
             // below: migration 0097 keeps one).
             const already = 'That media is already in the queue';
-            if (await db.findActiveMediaRequestByCanonicalUrl(userId, normalized.canonical_url)) return res.status(422).json({ error: already });
+            if (await db.findActiveMediaRequestByCanonicalUrl(userId, normalized.canonical_url)) return res.status(409).json({ error: already, retry: true });
             // Paid through OpenVibe.Billing and recorded by OpenVibe.Tips: Live charges nothing here (cost 0, 'free').
-            const r = await db.createMediaRequest({
-                streamer_id: userId, stream_id: streamId || null, user_id: requesterId, username: name, input: String(b.media.url),
-                canonical_url: normalized.canonical_url, embed_url: normalized.embed_url, provider: normalized.provider, title: normalized.title,
-                thumbnail_url: normalized.thumbnail_url, duration_seconds: normalized.duration_seconds, cost: 0,
-                queue_position: (await db.getMediaRequestMaxQueuePosition(userId)) + 1, currency: 'free', status: 'pending', charge_state: null,
+            // The row and the stored answer commit together: a retry after a failure in between would find its own
+            // row "already in the queue", wait, and queue the video a second time once it played.
+            const out = await db.tx(async () => {
+                const r = await db.createMediaRequest({
+                    streamer_id: userId, stream_id: streamId || null, user_id: requesterId, username: name, input: String(b.media.url),
+                    canonical_url: normalized.canonical_url, embed_url: normalized.embed_url, provider: normalized.provider, title: normalized.title,
+                    thumbnail_url: normalized.thumbnail_url, duration_seconds: normalized.duration_seconds, cost: 0,
+                    queue_position: (await db.getMediaRequestMaxQueuePosition(userId)) + 1, currency: 'free', status: 'pending', charge_state: null,
+                });
+                if (!r || !r.changes || !r.lastInsertRowid) return null;
+                const done = { ok: true, ref: { media_request_id: Number(r.lastInsertRowid) } };
+                await store(key, done);
+                return done;
             });
-            if (!r || !r.changes || !r.lastInsertRowid) return res.status(422).json({ error: already });
+            if (!out) return res.status(409).json({ error: already, retry: true });
+            try { await prune(); } catch (e) { console.warn('[Tips delivery] prune:', e.message); }
             await mq.broadcastQueueUpdate(userId);
-            return res.json(await remember(key, { ok: true, ref: { media_request_id: Number(r.lastInsertRowid) } }));
+            return res.json(out);
         }
         return res.status(422).json({ error: `unknown effect ${b.effect}` });
     } catch (err) {
+        // A database or upstream failure is Live's, not the tip's: Tips retries a 503 (a 422 would end a paid delivery).
         console.warn('[Tips delivery]', b.effect, err.message);
-        return res.status(422).json({ error: err.message });
+        return res.status(503).json({ error: 'Live could not deliver this now; retry shortly' });
     }
 });
 
