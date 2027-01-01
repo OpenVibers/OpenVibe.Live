@@ -1857,9 +1857,9 @@ class RestreamManager extends EventEmitter {
      * unbound ones, so one slot's platform viewers never show on another.
      */
     async getExternalViewerCountsForUser(userId, managedStreamId = null, stream = null) {
-        const db = require('../db/database');
         const { placeUrl } = require('./viewer-places');
-        const dests = await db.getRestreamDestinationsForSlot(userId, managedStreamId || null) || [];
+        // Live's rows, or the person's on OpenRestream (kept 15 s: server/openre/destinations.js slotRows).
+        const dests = await require('../openre/destinations').slotRows(userId, managedStreamId || null);
         const breakdown = [];
         let total = 0;
         let complete = true;
@@ -2656,15 +2656,16 @@ class RestreamManager extends EventEmitter {
 
     /**
      * A stream whose owner restreams through OpenRestream (server/openre/restream-by.js) gets its one feed there and
-     * no FFmpeg here (server/openre/live-feed.js). Only a stream that cannot be handed over (RTMP or JSMPEG ingest,
-     * Live's own worker, no slot) is restreamed by Live as before.
+     * no FFmpeg here (server/openre/live-feed.js); an RTMP or JSMPEG stream is read there from Live's loopback copy.
+     * Only a stream that cannot be handed over (Live's own worker, no slot, OpenRestream takes no feed from an address)
+     * is restreamed by Live as before.
      */
     async _fedToOpenre(streamId, userId, run) {
         if (await require('../openre/restream-by').restreamBy(userId) !== 'openre') return false;
         if (run && run.cancelled) return true;   // the stream ended meanwhile: nothing starts, here or there
         const r = await require('../openre/live-feed').start(streamId);
         if (r !== null) return true;
-        console.log(`[Restream] stream ${streamId} cannot be handed to OpenRe.Stream (not a WebRTC stream on the media plane); Live restreams it`);
+        console.log(`[Restream] stream ${streamId} cannot be handed to OpenRe.Stream (no feed it takes); Live restreams it`);
         return false;
     }
 

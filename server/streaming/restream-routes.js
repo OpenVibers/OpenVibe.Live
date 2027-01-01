@@ -18,7 +18,7 @@ const money = require('../monetization/money-authority');
 const chatRelayService = require('../integrations/chat-relay-service');
 // Where a person's destinations are: Live's rows, or OpenRestream for a person on it (server/openre/destinations.js).
 // Both answer Live's row shape, so every answer below is the same for both.
-const { forUser: destinationsOf } = require('../openre/destinations');
+const { forUser: destinationsOf, ownOf } = require('../openre/destinations');
 const liveFeed = require('../openre/live-feed');
 // An answer OpenRestream gave that the person can act on (an address it refuses, a held destination) keeps its status.
 const failStatus = (err) => (err && err.status >= 400 && err.status < 500 ? err.status : 500);
@@ -504,7 +504,7 @@ router.post('/destinations/:id/start', requireAuth, async (req, res) => {
     const ticket = restreamManager.startTicket();
     try {
         const store = await destinationsOf(req.user.id);
-        const dest = await store.get(parseInt(req.params.id));
+        let dest = await store.get(parseInt(req.params.id));
         if (!dest || dest.user_id !== req.user.id) {
             return res.status(404).json({ error: 'Destination not found' });
         }
@@ -528,7 +528,14 @@ router.post('/destinations/:id/start', requireAuth, async (req, res) => {
         if (store.by === 'openre') {
             const r = await store.start(dest, stream);
             if (!r) return res.status(404).json({ error: 'Destination not found' });
-            return res.json({ ok: true, status: r.status, attempt: r.attempt, ...restreamManager.statusSample() });
+            if (!r.live) return res.json({ ok: true, status: r.status, attempt: r.attempt, ...restreamManager.statusSample() });
+            // OpenRestream takes no feed of this stream (RTMP or JSMPEG, not taken there yet): Live restreams it from its
+            // own row, as before. One added since the move has none.
+            const own = await db.getRestreamDestinationById(dest.id);
+            if (!own || own.user_id !== req.user.id || !own.server_url || !own.stream_key) {
+                return res.status(409).json({ error: 'This destination works with streams from your browser for now. Go live from the browser to send there.' });
+            }
+            dest = own;
         }
 
         if (stream.protocol === 'webrtc') {
@@ -628,9 +635,9 @@ router.post('/viewer-counts', requireAuth, async (req, res) => {
         if (!Array.isArray(counts)) return res.status(400).json({ error: 'counts must be an array' });
         for (const { destId, count } of counts) {
             if (!Number.isFinite(destId) || (count != null && !Number.isFinite(count))) continue;
-            // Only your own destinations: this feeds external viewer totals and PowerChat view counts.
-            const dest = await db.getRestreamDestinationById(destId);
-            if (!dest || (dest.user_id !== req.user.id && !can(req.user, 'staff.streams.manage'))) continue;
+            // Only your own destinations (yours on OpenRestream too): this feeds external viewer totals and PowerChat view counts.
+            const dest = await ownOf(req.user.id, destId);
+            if (!dest || (Number(dest.user_id) !== req.user.id && !can(req.user, 'staff.streams.manage'))) continue;
             restreamManager.setViewerCount(destId, count);
         }
         res.json({ ok: true });

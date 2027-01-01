@@ -119,6 +119,20 @@ and its error, the slot's linked account, and PowerChat's relay and count switch
 one feed over (`server/openre/live-feed.js`); the feed's plain transports are tagged
 `appData.openreFeed`, so a Live restart takes them back and no platform reconnects.
 
+A stream that comes in by RTMP (OBS) or JSMPEG goes there too: Live announces its loopback copy
+(`source: { kind: 'flv' | 'mpegts', url }`, the RTMP server's HTTP-FLV or the JSMPEG relay's MPEG-TS, the
+addresses Live's own restream reads) and OpenRestream reads it from there (it takes one only on the ports
+named in its `OPENRE_LIVE_FEED_SOURCES`). The url holds the stream key and is never logged or listed. When
+OpenRestream takes none, or the JSMPEG stream sends its sound to a second port, Live restreams the stream
+itself as before and only the log says so. After a Live restart the OBS stream's feed waits for OBS to
+reconnect and keeps the same session; a JSMPEG one is announced anew. A Start pressed while a feed still
+waits (OBS not connected yet, the studio's first producer) goes out once the feed is up.
+
+The viewer counts (`getExternalViewerCountsForUser`, `POST /viewer-counts`) and the channel page's
+"also live on" links read the person's destinations there and their outputs (`destinations.slotRows`,
+`channelView`), each answer kept 15 s so a busy channel page asks OpenRestream a few times a minute; a
+change through the tab is seen at once.
+
 ## Your page there
 
 `server/profiles-elsewhere/` keeps your page on another site in step with what you set on OpenVibe.Live: one small

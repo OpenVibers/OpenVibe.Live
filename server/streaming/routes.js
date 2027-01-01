@@ -542,7 +542,9 @@ async function channelPage(req, res) {
         let restreamLinks = null;
         let externalViewers = null;
         if (liveStreams.length > 0) {
-            const allDests = await db.getRestreamDestinationsByUserId(channel.user_id) || [];
+            // The person's destinations: Live's rows, or theirs on OpenRestream (kept 15 s there: server/openre/destinations.js).
+            const view = await require('../openre/destinations').channelView(channel.user_id, liveStreams);
+            const allDests = view.rows;
 
             // Collect managed_stream_ids for all current live sessions
             const activeManagedIds = new Set(
@@ -563,9 +565,10 @@ async function channelPage(req, res) {
 
             const enabledWithUrl = dests.filter(d => d.enabled && d.channel_url);
             if (enabledWithUrl.length > 0) {
+                // Each live stream's restreams: Live's sessions, or the stream's outputs on OpenRestream
+                const streamStatuses = view.statuses || liveStreams.flatMap(ls => restreamManager.getStreamStatus(ls.id));
                 restreamLinks = enabledWithUrl.map(d => {
                     // Check if this destination is actively streaming
-                    const streamStatuses = liveStreams.flatMap(ls => restreamManager.getStreamStatus(ls.id));
                     const activeSession = streamStatuses.find(s => s.destId === d.id && (s.status === 'live' || s.status === 'starting'));
                     const relayInfo = chatRelayService.getRelayInfo(liveStreams[0].id);
                     const hasRelay = relayInfo?.some(r => r.destId === d.id);
@@ -578,6 +581,9 @@ async function channelPage(req, res) {
                         const platformLive = restreamManager.isPlatformLive(d.id);
                         if (platformLive != null) {
                             isLive = platformLive;
+                        } else if (view.by === 'openre' && activeSession.status === 'live') {
+                            // OpenRestream's output is live once the platform took the push; Live polls no platform for it.
+                            isLive = true;
                         } else {
                             const sessionAge = Date.now() - (activeSession.startedAt || Date.now());
                             isLive = sessionAge < 60000;

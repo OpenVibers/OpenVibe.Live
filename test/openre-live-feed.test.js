@@ -164,14 +164,12 @@ const SUBJECT = 'usr_01J0000000000000000000000F';
     await feed.stop(s5);
     console.log('  ✓ no destination on: nothing sent; OpenRestream unavailable: tried again');
 
-    // A stream that cannot be handed over is restreamed by Live as before.
+    // A stream that cannot be handed over is restreamed by Live as before (RTMP and JSMPEG: test/openre-live-feed-source.test.js).
     startedByLive.length = 0;
-    const s6 = await live(901, slot, 'rtmp');
-    await restreams.autoStartForStream(s6, 901, { protocol: 'rtmp' });
     onPlane = false;
     const s7 = await live(901, slot);
     await restreams.autoStartForStream(s7, 901, { protocol: 'webrtc' });
-    assert.deepStrictEqual(startedByLive, [[s6, 901], [s7, 901]]);
+    assert.deepStrictEqual(startedByLive, [[s7, 901]]);
     onPlane = true;
     // No video producer yet: the studio is asked to produce, and nothing falls back to Live.
     producers = {};
@@ -181,7 +179,7 @@ const SUBJECT = 'usr_01J0000000000000000000000F';
     startedByLive.length = 0;
     await restreams.autoStartForStream(s8, 901, { protocol: 'webrtc' });
     assert.deepStrictEqual([asked, startedByLive], [[s8], []]);
-    console.log('  ✓ RTMP, Live\'s own worker: Live restreams; no producer yet: the studio is asked, nothing else starts');
+    console.log('  ✓ Live\'s own worker: Live restreams; no producer yet: the studio is asked, nothing else starts');
 
     console.log('openre-live-feed: all passed');
     process.exit(0);

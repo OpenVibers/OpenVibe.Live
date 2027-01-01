@@ -15,13 +15,19 @@
  *                    through forUser too (the chat relay, keep the title, the linked account) or ownOf (PowerChat),
  *                    so what the tab saves is what they act on.
  * statusOf(stream) is restream-manager getStreamStatus for the stream's outputs there; start() hands the stream's one
- * feed over first (live-feed.js) when it is not yet, so a destination turned on during a stream goes live.
+ * feed over first (live-feed.js) when it is not yet, so a destination turned on during a stream goes live. A Start
+ * pressed while the feed still waits (the studio's first producer) is sent once it is up (live-feed.js whenFed); one
+ * OpenRestream takes no feed for (an RTMP or JSMPEG stream it refuses) answers { live: true }: Live restreams it.
+ *
+ * slotRows(userId, slotId) and channelView(userId, liveStreams) are the public reads (viewer counts, the channel page's
+ * "also live on" links): the same store, each answer kept settings.publicTtlMs, so a busy channel page asks
+ * OpenRestream a few times a minute. A change through the tab drops that person's kept rows.
  */
 const db = require('../db/database');
 const client = require('./openre-client');
 const issues = require('../streaming/restream-issues');
 
-const settings = { deleteWaitMs: 1000, deleteTries: 5, defTtlMs: 60000 };   // tests shorten these
+const settings = { deleteWaitMs: 1000, deleteTries: 5, defTtlMs: 60000, publicTtlMs: 15000 };   // tests shorten these
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const liveTime = (iso) => (iso ? new Date(iso).toISOString().slice(0, 19).replace('T', ' ') : null);
 const ms = (iso) => (iso ? Date.parse(iso) : null);
@@ -120,6 +126,19 @@ const attemptOf = (outputId, fresh = false) => {
 };
 const STATUS = { pending: 'starting', starting: 'starting', live: 'live', error: 'error', failed: 'failed' };
 
+// The public reads' answers: key → { at, value (a promise) }. A failed read is kept as nothing for as long.
+const seen = new Map();
+function remembered(key, fn) {
+    const hit = seen.get(key);
+    if (hit && Date.now() - hit.at < settings.publicTtlMs) return hit.value;
+    const value = Promise.resolve().then(fn).catch((err) => { console.warn(`[OpenRe.Stream] ${key.split(':')[0]} not read: ${err.message}`); return []; });
+    seen.set(key, { at: Date.now(), value });
+    if (seen.size > 2048) seen.delete(seen.keys().next().value);
+    return value;
+}
+const forgetRows = (userId) => { for (const k of seen.keys()) if (k.startsWith(`rows:${userId}:`)) seen.delete(k); };
+const startKey = (d) => `dest:${d.id}`;
+
 function storeFor(userId, subject) {
     const as = { subject };
     const bySlot = async (slotId) => {
@@ -164,6 +183,7 @@ function storeFor(userId, subject) {
             const def = await call(() => definitionOf(slotId, { make: subject }));
             const { there, own } = split({ enabled: 1, auto_start: 0, ...fields });
             const d = await call(() => client.outputs.add(def, { platform: fields.platform, ...there }, as));
+            forgetRows(userId);
             const ref = await refOf(userId, slotId, d, { made: true });
             await saveOwn(ref, own);
             if (d.enabled) await feed(slotId);   // turned on during a stream: the feed goes to OpenRestream now
@@ -178,13 +198,15 @@ function storeFor(userId, subject) {
             const { there, own } = split(fields);
             const d = Object.keys(there).length ? await call(() => client.outputs.update(hit.d.id, there, as)) : hit.d;
             await saveOwn(hit.ref, own);
-            if (there.enabled === false) await call(() => client.outputs.stop(hit.d.id, as));
+            forgetRows(userId);
+            if (there.enabled === false) { require('./live-feed').forget(startKey(hit.d)); await call(() => client.outputs.stop(hit.d.id, as)); }
             else if (there.enabled === true && !hit.d.enabled) await feed(hit.ref.managed_stream_id);
             return liveRow(d, { ...hit.ref, ...own });
         },
         async remove(dest) {
             const hit = await find(dest.id);
             if (!hit) return;
+            require('./live-feed').forget(startKey(hit.d));
             await call(() => client.outputs.stop(hit.d.id, as));
             for (let i = 1; ; i++) {
                 try { await client.outputs.remove(hit.d.id, as); break; } catch (err) {
@@ -194,6 +216,7 @@ function storeFor(userId, subject) {
                 }
             }
             await db.run('DELETE FROM openre_destination_refs WHERE id = ?', [hit.ref.id]);
+            forgetRows(userId);
         },
         clearCooldown: async () => {},   // OpenRestream lifts it itself on a Start (outputs.startDestination)
         setPageError: async (dest, text) => db.run('UPDATE openre_destination_refs SET page_error = ? WHERE id = ? AND user_id = ?',
@@ -202,15 +225,24 @@ function storeFor(userId, subject) {
         async start(dest, stream) {
             const hit = await find(dest.id);
             if (!hit) return null;
-            const fed = await require('./live-feed').start(stream.id);
-            if (fed === 'waiting' || fed === 'error') return { status: 'starting', attempt: null };
+            const liveFeed = require('./live-feed');
+            const fed = await liveFeed.start(stream.id);
+            if (fed === null) return { live: true };   // OpenRestream takes no feed of this stream: Live restreams it
+            // Not up yet (the studio's first producer, a retry): this Start goes out once it is.
+            if (fed === 'waiting' || (fed === 'busy' && ['starting', 'waiting'].includes(liveFeed.stateOf(stream.id)))) {
+                liveFeed.whenFed(stream.id, startKey(hit.d), () => client.outputs.start(hit.d.id, as));
+                return { status: 'starting', attempt: null };
+            }
+            if (fed === 'error') return { status: 'starting', attempt: null };
             const r = await call(() => client.outputs.start(hit.d.id, as));
             const o = r && r.output;
             return { status: o ? STATUS[o.state] || 'starting' : 'starting', attempt: o ? attemptOf(o.id, true) : null };
         },
         async stop(dest) {
             const hit = await find(dest.id);
-            if (hit) await call(() => client.outputs.stop(hit.d.id, as));
+            if (!hit) return;
+            require('./live-feed').forget(startKey(hit.d));
+            await call(() => client.outputs.stop(hit.d.id, as));
         },
         /** restream-manager getStreamStatus for a stream fed to OpenRestream: its outputs there, in Live's words. */
         async statusOf(stream) {
@@ -278,4 +310,31 @@ async function ownOf(userId, destId) {
     return db.get('SELECT * FROM restream_destinations WHERE id = ?', [Number(destId)]);
 }
 
-module.exports = { forUser, ownOf, live, settings, _defs: defs };
+/** A slot's destinations for the public reads (viewer counts): Live's rows, or the person's there, kept a moment. */
+async function slotRows(userId, slotId) {
+    const subject = await openreSubject(userId);
+    if (!subject) return await db.getRestreamDestinationsForSlot(userId, slotId || null) || [];
+    if (!slotId) return [];   // a destination there always belongs to a slot
+    return remembered(`rows:${Number(userId)}:${Number(slotId)}`, () => storeFor(Number(userId), subject).forSlot(userId, slotId));
+}
+
+/**
+ * The channel page's "also live on" links: { by, rows, statuses }. On Live: every row of the person and statuses null
+ * (the page reads restream-manager's, as before). On OpenRestream: the live slots' destinations there and the outputs
+ * of each stream fed there, in restream-manager getStreamStatus's shape; a stream Live restreams itself keeps Live's.
+ */
+async function channelView(userId, liveStreams = []) {
+    const subject = await openreSubject(userId);
+    if (!subject) return { by: 'live', rows: await db.getRestreamDestinationsByUserId(userId) || [], statuses: null };
+    const store = storeFor(Number(userId), subject);
+    const rows = [], statuses = [];
+    for (const slotId of new Set(liveStreams.map((s) => s.managed_stream_id).filter(Boolean))) rows.push(...await slotRows(userId, slotId));
+    for (const s of liveStreams) {
+        const session = require('./live-feed').sessionOf(s.id);
+        if (!session) { statuses.push(...require('../streaming/restream-manager').getStreamStatus(s.id)); continue; }
+        statuses.push(...await remembered(`status:${s.id}:${session}`, () => store.statusOf(s)));
+    }
+    return { by: 'openre', rows, statuses };
+}
+
+module.exports = { forUser, ownOf, slotRows, channelView, live, settings, _defs: defs, _seen: seen };
