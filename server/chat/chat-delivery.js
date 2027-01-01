@@ -49,8 +49,31 @@ function ints(o) {
     return o;
 }
 
+// owns_channel: true (the sender owns the outside room a log code was typed in; integrations/room-owner.js). Chat
+// refuses a field it does not know ("Invalid fields"), so this field goes only while Chat takes it: a refusal sends the
+// same line once more, with the same key, without the field, and the field rests ten minutes for that kind of call.
+// It is never sent false, and no line is lost over it.
+const OWNS_REST_MS = 10 * 60 * 1000;
+const ownsRest = new Map();   // 'messages' | 'moderation' → resting until (ms)
+function withoutOwns(body) { const { owns_channel: _, ...rest } = body; return rest; }
+function refusedOwns(r) {
+    const error = r && r.data && typeof r.data.error === 'string' ? r.data.error : '';
+    return !!r && !r.ok && r.status === 400 && (error === 'Invalid fields' || /\bowns_channel\b/.test(error));
+}
+async function sendOwns(family, body, outcome, plain) {
+    if (body.owns_channel !== true || typeof outcome !== 'function' || (ownsRest.get(family) || 0) > Date.now()) return await plain(withoutOwns(body));
+    const r = await outcome(body);
+    if (refusedOwns(r)) {
+        ownsRest.set(family, Date.now() + OWNS_REST_MS);
+        return await plain(withoutOwns(body));
+    }
+    return r && r.ok ? (r.data || { ok: true }) : null;
+}
+
 function messageBody(body) {
     const b = ints(defined(body));
+    if (b.owns_channel !== true) delete b.owns_channel;
+    else if (!b.key) b.key = client.key('messages');   // one key for the line, if it is sent again without the field
     if (b.key) b.key = client.key('messages', b.key);
     if (b.is_global != null) b.is_global = !!b.is_global;
     if (b.frame) b.frame = defined(b.frame);
@@ -60,7 +83,9 @@ function messageBody(body) {
 
 // opts.prepare(body) → the body each attempt sends, awaited right before it leaves (chat-client request()).
 function message(body, opts = {}) {
-    return client.message(messageBody(body), opts.prepare ? { prepare: opts.prepare } : {}).then((r) => (r && r.id != null ? Number(r.id) : null));
+    const o = opts.prepare ? { prepare: opts.prepare } : {};
+    return sendOwns('messages', messageBody(body), client.messageOutcome && ((b) => client.messageOutcome(b, o)), (b) => client.message(b, o))
+        .then((r) => (r && r.id != null ? Number(r.id) : null));
 }
 
 /** A chat line with Chat's whole answer: { ok, status, id, terminal } (id: the persisted message, only when Chat
@@ -94,7 +119,10 @@ async function event(target, frame, { key, outcome = false, once = false } = {})
 }
 
 async function moderate(action, fields, { key } = {}) {
-    return await client.moderation(ints({ ...defined(fields), action, key: key ? client.key('moderation', key) : undefined }));
+    const b = ints({ ...defined(fields), action, key: key ? client.key('moderation', key) : undefined });
+    if (b.owns_channel !== true) return await client.moderation(withoutOwns(b));
+    if (!b.key) b.key = client.key('moderation');
+    return await sendOwns('moderation', b, client.moderationOutcome, client.moderation);
 }
 
 const LOG_FIELDS = ['scope_type', 'scope_id', 'actor_user_id', 'target_user_id', 'action_type', 'details'];
@@ -366,6 +394,6 @@ module.exports = { message, messageOutcome, event, moderate, logModeration, disc
     broadcastToStream, broadcastToChannelRoom, broadcastGlobal, broadcastAll, sendUserUpdate,
     forwardToGlobal, forwardToStreamerRooms, triggerChannelSound, synthesizeAndBroadcastTTS,
     init, close, slowModeByStream, getTotalConnections, getStreamViewerCount, getConnectedUserIp, findClientByAnonId, findGuestByLabel, isGuestLabel,
-    pollPresence: _pollPresence,
+    pollPresence: _pollPresence, _ownsRest: ownsRest,
     normalizeIp, getClientIp, getAnonIdForIp, getAnonIdForConnection, resolveAnon,
 };
