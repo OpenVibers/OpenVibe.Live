@@ -4888,6 +4888,7 @@ async function _wsLoadRestreamDests(managedStreamId) {
         _wsRestreamDests = data.destinations || [];
         _wsRenderRestreamList(container);
         _wsShowRestreamPlaces(container, places);
+        if (window.ovRestreamWhere) window.ovRestreamWhere.show(container, managedStreamId, { count: _wsRestreamDests.length, limit: places && places.limit, isCurrent: () => _wsState.selectedId === managedStreamId });
     } catch (err) {
         if (_wsState.selectedId !== managedStreamId || !container.isConnected) return;
         container.innerHTML = '<p class="muted" style="font-size:0.82rem"><i class="fa-solid fa-triangle-exclamation"></i> Failed to load restream destinations</p>';

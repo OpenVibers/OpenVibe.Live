@@ -267,6 +267,21 @@ router.post('/places/stop', requireAuth, money.guardWrite, async (req, res) => {
     try { await placesAnswer(req, res, await restreamPlaces.stop(req)); } catch (err) { placesError(res, err); }
 });
 
+// ── GET/PUT /where — where a slot's restreams run: OpenVibe's server or the person's own machine (server/openre/where.js,
+// off until LIVE_OWN_MACHINES). GET ?managed_stream_id=N; PUT { managed_stream_id, where: 'server'|'own' }.
+const whereAnswer = async (res, run) => {
+    const where = require('../openre/where');
+    try {
+        res.set('Cache-Control', 'no-store').json(await run(where));
+    } catch (err) {
+        if (err instanceof where.WhereError) return res.status(err.status).json({ error: err.message, code: err.code });
+        console.error('[Restream] where error:', err.message);
+        res.status(502).json({ error: 'Could not reach your restream settings right now. Try again soon.' });
+    }
+};
+router.get('/where', requireAuth, (req, res) => whereAnswer(res, (w) => w.read(req.user.id, parseInt(req.query.managed_stream_id, 10))));
+router.put('/where', requireAuth, (req, res) => whereAnswer(res, (w) => w.set(req.user.id, parseInt(req.body && req.body.managed_stream_id, 10), String((req.body && req.body.where) || ''))));
+
 // ── POST /destinations — create a new restream destination ───
 router.post('/destinations', requireAuth, async (req, res) => {
     try {
