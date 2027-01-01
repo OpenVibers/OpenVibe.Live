@@ -7,7 +7,7 @@
  *
  * Off behind the switches that already exist: OpenRestream configured here (OPENRE_URL), the person's restreams going
  * through it (restream-by.js), and OPENRE_CHANNEL_INFO with OPENRE_ACCOUNTS there (it answers 404 while off). Then off
- * for each person until they switch it on (users.one_title, migration 0112).
+ * for each person until they switch it on (users.one_title, migration 0115).
  *  - Only the slot owner's own change goes (their edit, their Auto title, their API token, going live): never staff's.
  *  - Sent as they wrote it: nothing is added (no site is named on Twitch: its simulcast rules).
  *  - Once per change: what was sent is not sent again (the Go live page saves the title with every setting). Going live
