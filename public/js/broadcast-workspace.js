@@ -2022,7 +2022,7 @@ async function _glAiIntroLoad() {
             ${rec ? row('Searchable streams', 'Kept with every word written out, so people find you', 'id="gl-ai-intro-rec" onchange="_glAiIntroSet(\'rec\', this)"', rec.checked) : ''}
             ${aiv === null ? '' : row('AI viewers in a quiet chat', 'They watch and talk, so nobody walks into an empty room', 'data-aiv-enabled onchange="_glAiIntroSet(\'aiv\', this)"', aiv)}
         </div>
-        <div class="gl-ai-intro-foot"><span>Change any time here or in your dashboard</span>
+        <div class="gl-ai-intro-foot"><span>Change any time in your dashboard</span>
             <button type="button" class="btn btn-outline gl-ai-intro-ok" onclick="_glAiIntroDone()">Got it</button></div>`;
     box.hidden = false;
 }
