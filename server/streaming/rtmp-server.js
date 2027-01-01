@@ -62,6 +62,9 @@ class RTMPServer extends EventEmitter {
         super();
         this.nms = null;
         this.activeStreams = new Map(); // streamKey → { streamId, userId }
+        // Streams dead air is ending (beginEnding): streamId → its stream key. Until the end is done, nothing publishes
+        // on that key or takes that stream over, so a reconnect can never land on a stream that is being ended.
+        this.endingStreams = new Map();
         // A publisher that left is kept for a reconnect (server/streaming/resume-grace.js): the same key publishing again
         // within RTMP_RESUME_GRACE_MS carries on the same stream; after it, the stream ends when the publisher left.
         this.resumeGrace = createResumeGrace({
@@ -172,6 +175,11 @@ class RTMPServer extends EventEmitter {
                 refuse();
                 return;
             }
+            if ([...this.endingStreams.values()].includes(streamKey)) {
+                console.log(`[RTMP] Rejected publisher for stream key ${maskKey(streamKey)}: its stream is being ended (dead air)`);
+                refuse();
+                return;
+            }
 
             const user = await db.getUserByStreamKey(streamKey);
             // Also check if key belongs to a managed stream
@@ -220,7 +228,7 @@ class RTMPServer extends EventEmitter {
                     done(!!reused);
                 };
             }
-            const candidates = existingStreams.filter(s => s.protocol === 'rtmp' && !fed.has(s.id)
+            const candidates = existingStreams.filter(s => s.protocol === 'rtmp' && !fed.has(s.id) && !this.endingStreams.has(Number(s.id))
                 && (!managedStream || s.managed_stream_id === managedStream.id));
             if (held) {
                 const heldRow = existingStreams.find(s => s.id === held.streamId);
@@ -241,6 +249,8 @@ class RTMPServer extends EventEmitter {
                     // Carrying on a broadcast (held for this key, or already recorded before a Live restart) keeps its start;
                     // a stream the Go Live page made for this encoder starts now.
                     const candidateResuming = isHeld || await wasFed(candidate.id);
+                    // Dead air may have begun ending it while wasFed waited: never take over a stream being ended.
+                    if (this.endingStreams.has(Number(candidate.id))) continue;
                     // wasFed can wait on Media. Recheck the row under the lifecycle lock before binding this publisher;
                     // an intervening End or successor wins over this stale setup, then the next candidate may own it.
                     if (await db.reuseRtmpStreamIfActive(candidate.id, resolvedUser.id, candidate.managed_stream_id, { resetStart: !candidateResuming })) {
@@ -431,16 +441,32 @@ class RTMPServer extends EventEmitter {
     }
 
     /**
-     * Close a stream's RTMP connection (dead air: connected, sending nothing), so OBS shows it is no longer connected.
-     * The caller ends the stream: no reconnect grace is kept for it. → true when a connection was closed.
+     * Dead air is about to end a stream whose connected publisher sends nothing (dead-air.js sweep). Marked before the end
+     * is awaited: the publication's loss opens no reconnect grace, and until close() nothing publishes on its key or takes
+     * the stream over (a reconnect is refused; after close() it gets a new stream). `measured(info)` false: the publisher
+     * is not the one that was measured, nothing is marked. → { info, close() } or null (no measured publisher connected).
+     * close() closes only the measured publication's connection (OBS shows it is no longer connected), then unmarks.
      */
-    closePublisher(streamId) {
+    beginEnding(streamId, measured = () => true) {
         const found = this.publisherOf(streamId);
-        const session = found && this.nms?.getSession?.(found.info.sessionId);
-        if (!session) return false;
-        found.info.closedByLive = true;
-        session.stop();   // donePublish, then the socket is destroyed
-        return true;
+        if (!found || !measured(found.info)) return null;
+        const { streamKey, info } = found;
+        const id = Number(streamId);
+        info.closedByLive = true;
+        this.endingStreams.set(id, streamKey);
+        let closed = false;
+        return {
+            info,
+            close: () => {
+                if (closed) return;
+                closed = true;
+                try {
+                    this.nms?.getSession?.(info.sessionId)?.stop();   // donePublish, then the socket is destroyed
+                } finally {
+                    if (this.endingStreams.get(id) === streamKey) this.endingStreams.delete(id);
+                }
+            },
+        };
     }
 
     getActiveStreams() {

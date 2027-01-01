@@ -30,6 +30,11 @@ function createDeadAir({ limitMs = 30 * 60 * 1000, now = Date.now } = {}) {
     };
 }
 
+/** An RTMP publication's mark: which publication, and how many media messages it has sent. */
+function rtmpMark(info) {
+    return info && info.mediaFlow ? `${info.publicationId || info.sessionId}:${info.mediaFlow.count}` : null;
+}
+
 /**
  * What a stream has received so far, as one value that changes whenever media comes; null: nothing to measure here
  * (no connected RTMP publisher, no JSMPEG channel). An RTMP publisher's count starts again at each publication, so its
@@ -38,7 +43,7 @@ function createDeadAir({ limitMs = 30 * 60 * 1000, now = Date.now } = {}) {
 async function mediaMark(stream, { sfu, rtmp, jsmpeg, streamKeyOf }) {
     if (stream.protocol === 'rtmp') {
         const found = rtmp.publisherOf(stream.id);
-        return found && found.info.mediaFlow ? `${found.info.publicationId || found.info.sessionId}:${found.info.mediaFlow.count}` : null;
+        return found ? rtmpMark(found.info) : null;
     }
     if (stream.protocol === 'jsmpeg') {
         const ch = jsmpeg.channels.get(await streamKeyOf(stream));
@@ -58,9 +63,15 @@ async function sweep(streams, { deadAir, held, end, ...sources }) {
         if (await held(stream)) continue;
         const mark = await mediaMark(stream, sources);
         if (mark == null || !deadAir.observe(stream.id, mark)) continue;
-        // Ended first, then the connection closed: an OBS that reconnects meanwhile is refused as a second publisher,
-        // and one that reconnects after it gets a new stream, never the one being ended (it stayed on an ended row).
-        try { await end(stream); } finally { if (stream.protocol === 'rtmp') sources.rtmp.closePublisher(stream.id); }
+        // RTMP: the measured publication is marked ending before the end is awaited, so an OBS that reconnects meanwhile
+        // (its old connection kept or dropped) is refused and opens no grace, never put on the stream being ended; after
+        // the end only that publication's connection is closed, and OBS back then gets a new stream.
+        let ending = null;
+        if (stream.protocol === 'rtmp') {
+            ending = sources.rtmp.beginEnding(stream.id, (info) => rtmpMark(info) === mark);
+            if (!ending) continue;   // not the publication that was measured: the grace or the new one decides
+        }
+        try { await end(stream); } finally { if (ending) ending.close(); }
         ended.push(stream.id);
     }
     return ended;
