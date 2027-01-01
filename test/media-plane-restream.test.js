@@ -5,7 +5,7 @@
  * Live is gone. No browser and no mediasoup worker (test/helpers/media-plane-no-worker.js): a real plane process, Live's
  * real client (server/media-plane/client.js), a real FFmpeg and a fake destination that takes only its key
  * (test/helpers/media-plane-restream.js). Live lets go of the plane (a deploy's SIGTERM) and then vanishes without a
- * word (SIGKILL): the destination gets the stream from the one process with the same pid and no gap over 500 ms, and
+ * word (SIGKILL): the destination gets the stream from the one process with the same pid, on while no Live is attached, and
  * the next Live finds it, sending. Live stops it and hears it end; one that ends while no Live is attached is listed as
  * ended, with its exit code, until Live closes it. The plane runs nothing but its own ffmpeg (Live names the program,
  * never a path), writes the SDP itself and removes
@@ -25,6 +25,8 @@ const { fakeDestination, askPlane } = require('./helpers/media-plane-restream');
 
 const REPO = path.resolve(__dirname, '..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Asked until it holds, for up to a minute (a count of short sleeps was a clock that a busy machine outran).
+const until = async (cond, ms = 60000) => { for (const end = Date.now() + ms; Date.now() < end && !(await cond());) await sleep(50); };
 
 (async () => {
     if (spawnSync('ffmpeg', ['-hide_banner', '-version'], { stdio: 'ignore' }).status !== 0) return console.log('media-plane-restream: skipped (no ffmpeg)');
@@ -46,7 +48,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const running = (p) => { try { return !/^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${p}/stat`, 'utf8')); } catch { return false; } };
     let orphan = null;
     try {
-        for (let i = 0; i < 200 && !/ready on/.test(out); i++) await sleep(50);
+        await until(() => /ready on/.test(out));
         assert.match(out, /ready on/, `the media plane did not start\n${out}`);
         let live = await attach();
         assert.ok(live.can.includes('restream'), 'the plane says it runs restreams');
@@ -67,7 +69,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         const proc = live.spawn({ program: 'ffmpeg', bin: path.join(tmp, 'ffmpeg'), appData: { restream: { streamId: 1, destId: 2, platform: 'custom' } }, args: pushArgs() });
         let progress = '';
         proc.stdout.on('data', (d) => { progress += d; });
-        for (let i = 0; i < 150 && !(dest.report(Date.now() - 500).chunks > 10 && /frame=[1-9]/.test(progress)); i++) await sleep(100);
+        await until(() => dest.report(Date.now() - 500).chunks > 10 && /frame=[1-9]/.test(progress));
         const pid = proc.pid;
         assert.ok(pid > 0, 'Live knows the process id');
         assert.match(progress, /frame=[1-9]/, 'Live hears FFmpeg\'s progress (its live signal)');
@@ -94,23 +96,34 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         assert.equal(died || !live.attached, false, 'the attached Live stays attached');
         assert.equal((await held(live)).length, 1, 'and its requests are answered');
 
+        // While no Live is attached the FFmpeg goes on pushing: after each Live is gone (the plane says so), more of the
+        // stream reaches the destination. This was a longest gap of 500 ms over the whole time, and on a busy machine an
+        // FFmpeg that never stopped showed 670 ms (12-31); the same pid and one connection say it was never restarted.
+        const flowing = () => dest.report(0).chunks;
+        const goesOnAlone = async () => {
+            await until(async () => !(await look(where)).attached);
+            const from = flowing();
+            await until(() => flowing() > from + 10);
+            assert.ok(flowing() > from + 10, `the FFmpeg goes on pushing while no Live is attached: ${JSON.stringify(dest.report(t0))}`);
+        };
         live.close();                                // a deploy: Live lets go of the plane
-        await sleep(700);
+        await goesOnAlone();
         const heard = await askPlane(env);           // while no Live is attached
         assert.deepEqual(heard.list.filter((o) => o.t === 'process').map((o) => [o.pid, o.state, o.args]), [[pid, 'sending', undefined]],
             'the plane lists the FFmpeg, sending, without its arguments');
         assert.equal(heard.raw.includes(key), false, 'the key is in nothing the plane answers or sends');
         const crashed = await attach();              // a crash: a Live that vanishes without a word
         crashed.socket.destroy();
-        await sleep(700);
+        await goesOnAlone();
         live = await attach();
         const [carried, ...more] = await held(live);
         carried.release();   // watched from here on, as Live's adoption does (an end heard before waits for this)
         assert.deepEqual(more, [], 'exactly one process');
         assert.deepEqual([carried.pid, carried.state, carried.appData.restream.destId], [pid, 'sending', 2], 'the next Live finds the same FFmpeg, sending, and whose it is');
-        await sleep(1000);
+        const adopted = flowing();
+        await until(() => flowing() > adopted + 10);
         const report = dest.report(t0);
-        assert.ok(report.chunks > 30 && report.gap <= 500, `the destination gets the stream with no gap over 500 ms: ${JSON.stringify(report)}`);
+        assert.ok(report.chunks > 30 && flowing() > adopted + 10, `the destination gets the stream on, under the next Live too: ${JSON.stringify(report)}`);
         assert.equal(report.connections, 1, 'the destination never saw a second publisher');
         assert.deepEqual(dest.pushers(), [pid], 'the same process, and only it, afterwards');
 
@@ -119,7 +132,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         assert.equal(carried.kill('SIGTERM'), true);
         const how = await ended;
         assert.ok(how.signal === 'SIGTERM' || how.code === 255, `it ended for the SIGTERM: ${JSON.stringify(how)}`);
-        await sleep(200);
+        await until(() => !dest.pushers().length);
         assert.deepEqual(dest.pushers(), [], 'no FFmpeg is left');
         assert.deepEqual(await held(live), [], 'the plane forgot it');
         const idle = spawnSync(process.execPath, [path.join(REPO, 'scripts', 'media-plane-look.js'), '--idle'], { cwd: REPO, env, encoding: 'utf8' });
@@ -131,7 +144,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         // One that ends while no Live is attached: the next Live hears how it ended, then closes it.
         const short = live.spawn({ program: 'ffmpeg', appData: { restream: { streamId: 1, destId: 3 } },
             args: ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=duration=0.2', '-f', 'null', '-'] });
-        for (let i = 0; i < 50 && !short.pid; i++) await sleep(20);
+        await until(() => short.pid);
         live.close();
         await sleep(1500);
         live = await attach();
@@ -145,7 +158,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         const sdp = ['v=0', 'o=- 0 0 IN IP4 127.0.0.1', 's=x', 'c=IN IP4 127.0.0.1', 't=0 0', 'm=video 46990 RTP/AVP 101', 'a=rtpmap:101 VP8/90000', ''].join('\r\n');
         const reader = live.spawn({ program: 'ffmpeg', sdp, appData: { restream: { streamId: 1, destId: 4 } },
             args: ['-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file,rtp,udp', '-i', SDP_ARG, '-f', 'null', '-'] });
-        for (let i = 0; i < 50 && !reader.pid; i++) await sleep(20);
+        await until(() => reader.pid);
         const file = path.join(os.tmpdir(), `openvibe-plane-${reader.id}.sdp`);
         assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'the plane wrote the SDP for its FFmpeg');
         assert.equal(fs.readFileSync(`/proc/${reader.pid}/cmdline`, 'utf8').split('\0').includes(file), true, 'FFmpeg reads it there');
@@ -162,14 +175,19 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         fs.mkdirSync(spool, { recursive: true });
         fs.writeFileSync(path.join(spool, 'notes.txt'), 'not a segment');
         const segs = () => fs.readdirSync(spool).filter((n) => /^seg-\d{6}\.wav$/.test(n)).sort();
+        const capturing = Date.now();
         live.spawn({ program: 'ffmpeg', appData: { capture: { streamId: 7, kind: 'speech' } }, args: ['-hide_banner', '-loglevel', 'error', '-re',
             '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=16000', '-ac', '1', '-f', 'segment', '-segment_time', '0.25',
             '-segment_format', 'wav', path.join(spool, 'seg-%06d.wav')] });
-        await sleep(5600);
+        // Past one of the plane's 5 s checks, and asked until the capture has written 15 segments (a fixed 5.6 s gave 14 on a
+        // busy machine, 12-31): a plane that removed some while a Live is attached never gets there, and the first is there.
+        await until(() => Date.now() - capturing > 5600 && segs().length >= 15);
         const attached = segs();
-        assert.ok(attached.length >= 15, `with a Live attached the plane removes no segment: ${attached.length}`);
+        assert.ok(attached.length >= 15 && attached[0] === 'seg-000000.wav', `with a Live attached the plane removes no segment: ${attached.join(' ')}`);
         live.close();
-        await sleep(10600);
+        // With no Live, asked until the plane has dropped the oldest (and said so) while the capture went on.
+        const newest = (list) => list[list.length - 1];
+        await until(() => { const now = segs(); return !now.includes(attached[0]) && newest(now) > newest(attached) && /dropped \d+ oldest segment/.test(out); });
         const away = segs();
         assert.ok(away.length >= 5 && away.length <= 30, `with no Live the spool stays near the cap (4, and at most 5 s of new ones): ${away.length}`);
         assert.ok(!away.includes(attached[0]) && away[away.length - 1] > attached[attached.length - 1], `the oldest go, the capture goes on: ${away.join(' ')}`);
@@ -187,7 +205,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         // destination's one publish slot, so the restream Live started again was refused.
         const before = dest.report(0).connections;
         const last = live.spawn({ program: 'ffmpeg', appData: { restream: { streamId: 1, destId: 5 } }, args: pushArgs() });
-        for (let i = 0; i < 150 && !(last.pid && dest.pushers().includes(last.pid) && dest.report(Date.now() - 500).chunks > 5); i++) await sleep(100);
+        await until(() => last.pid && dest.pushers().includes(last.pid) && dest.report(Date.now() - 500).chunks > 5);
         orphan = last.pid;
         assert.deepEqual(dest.pushers(), [orphan], 'the plane\'s FFmpeg pushes');
         assert.equal(fs.readFileSync(`/proc/${orphan}/comm`, 'utf8').trim(), 'ffmpeg', 'the same process is ffmpeg itself (setpriv execs it)');
@@ -198,7 +216,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         assert.equal(running(orphan), false, 'the plane\'s FFmpeg ended with it, by itself');
         const endedIn = Date.now() - killedAt;
         assert.ok(endedIn < 2000, `within ${endedIn} ms`);
-        for (let i = 0; i < 20 && dest.pushers().length; i++) await sleep(50);
+        await until(() => !dest.pushers().length);
         assert.deepEqual(dest.pushers(), [], 'the destination\'s publish slot is free');
         assert.equal(dest.report(0).connections, before + 1, 'and nothing else pushed meanwhile');
         orphan = null;
