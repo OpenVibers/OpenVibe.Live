@@ -9,7 +9,8 @@
  *   - a report being rebuilt while the button runs does not get the AI's write-up back, and an account erase that
  *     rewrites the report at the same time does not put it back either;
  *   - the chat announcement of a report sends it as stored right then: AI words removed while it waited stay out,
- *     while it asked who may read it and while it asked Media which clips are still public.
+ *     while it asked who may read it and while it asked Media which clips are still public;
+ *   - nor is a report whose recording stopped being public (or whose audience cannot be read) while Media was asked.
  *
  *   node test/ai-recap-removal.test.js
  */
@@ -321,6 +322,69 @@ async function check(name, fn) {
             assert.strictEqual(sent.length, 1, 'once');
             assert.ok(sent[0].includes('Big Win stole the show'), sent[0]);
         } finally { [hidden.forUser, vis.effective, delivery.event] = saved; }
+    });
+
+    await check('private-during-clips: a recording made private while Media is asked which clips are public is not announced', async () => {
+        const ch = await db.getChannelByUserId(3);
+        const hidden = require('../server/media-proxy/hidden-streams'), vis = require('../server/rundown/visibility'), delivery = require('../server/chat/chat-delivery');
+        const saved = [hidden.forUser, vis.effective, delivery.event];
+        hidden.forUser = async () => ({ hidden: new Set(), audiences: new Map(), complete: true });
+        let audience = 'public';
+        vis.effective = async () => (audience == null ? null : { audience, vod: audience });
+        const sent = [];
+        delivery.event = async (_to, frame) => { sent.push(frame.message); return { ok: true }; };
+        const aiReport = async (title) => {
+            const sid = Number((await db.createStream({ user_id: 3, channel_id: ch.id, title, protocol: 'rtmp' })).lastInsertRowid);
+            await raw.prepare("UPDATE streams SET started_at = to_char((now() AT TIME ZONE 'UTC') - interval '1 hour', 'YYYY-MM-DD HH24:MI:SS') WHERE id = ?").run(sid);
+            await db.endStream(sid);
+            const j = report(sid, 3, 'alice');
+            j.stream.title = title;
+            j.clips = [{ id: 9000 + sid, title: 'Big Win' }];
+            j.write = { ...AI_WRITE, headline: 'Big Win stole the show' };
+            await raw.prepare('INSERT INTO stream_recaps (stream_id, user_id, json, ai) VALUES (?, ?, ?, 1)').run(sid, 3, JSON.stringify(j));
+            listed = [...listed, { id: 9000 + sid, title: 'Big Win', visibility: 'public' }];   // every earlier one stays public
+            return j;
+        };
+        const told = async (sid) => (await raw.prepare('SELECT announced_at FROM stream_recaps WHERE stream_id = ?').get(sid)).announced_at;
+        const whileClipsAsked = async (j, change) => {
+            let letGo; slowMedia = new Promise((r) => { letGo = r; });
+            let asked; const clipsAsked = new Promise((r) => { asked = r; });
+            askedClips = () => { askedClips = null; asked(); };
+            const out = recap.announce(j);
+            await clipsAsked;                      // announce is waiting on Media's clip list now
+            change();
+            slowMedia = null; letGo();
+            return await out;
+        };
+        listed = [];
+        try {
+            // Public when announce starts, Only me while the clips are asked; Big Win stays public, the report unchanged.
+            const j = await aiReport('Went private');
+            const before = (await raw.prepare('SELECT json FROM stream_recaps WHERE stream_id = ?').get(j.stream.id)).json;
+            assert.strictEqual(await whileClipsAsked(j, () => { audience = 'private'; }), false, 'not announced');
+            assert.deepStrictEqual(sent, [], `nothing reaches chat: ${sent[0]}`);
+            assert.strictEqual(await told(j.stream.id), null, 'not marked told: asked again next tick');
+            assert.strictEqual((await raw.prepare('SELECT json FROM stream_recaps WHERE stream_id = ?').get(j.stream.id)).json, before, 'the report itself did not change');
+
+            // An audience that cannot be read after the clips: not sent either.
+            audience = 'public';
+            const u = await aiReport('Went unknown');
+            assert.strictEqual(await whileClipsAsked(u, () => { audience = null; }), false, 'not announced');
+            assert.deepStrictEqual(sent, [], `nothing reaches chat: ${sent[0]}`);
+            assert.strictEqual(await told(u.stream.id), null);
+
+            // Public again at the next tick: announced once.
+            audience = 'public';
+            assert.strictEqual(await recap.announce(j), true);
+            assert.deepStrictEqual(sent, [`📋 After-show report for "Went private" is in — grade A: Big Win stole the show. Read it: /recap/${j.stream.id}`]);
+
+            // Public throughout, the clip still public: one send.
+            sent.length = 0;
+            const k = await aiReport('Stayed public');
+            assert.strictEqual(await whileClipsAsked(k, () => {}), true);
+            assert.strictEqual(sent.length, 1, 'once');
+            assert.ok(sent[0].includes('Big Win stole the show'), sent[0]);
+        } finally { [hidden.forUser, vis.effective, delivery.event] = saved; audience = 'public'; slowMedia = null; askedClips = null; }
     });
 
     await check('clips-unknown: Media failing on the clip list leaves the announcement for the next tick, not a reworded headline sent once', async () => {

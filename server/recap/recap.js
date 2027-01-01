@@ -842,7 +842,8 @@ async function announce(recap, tickState = null) {
         // The checks below wait (the erased people, then Media's clip lists, up to CLIP_CHECK_MS a part): the stored
         // report is read again after them, and one that changed meanwhile (the AI's words removed, a rebuild, an erase)
         // is checked again from its new version before anything is sent (2026-12-31 review: a removal made while the
-        // clips were asked let the AI headline through). Still changing after a few tries: not sent this tick.
+        // clips were asked let the AI headline through). Who may read it is asked again after the clips, last before
+        // that read. Still changing after a few tries: not sent this tick.
         let now = null, write = null;
         for (let attempt = 0; ; attempt++) {
             if (attempt >= ANNOUNCE_READS) return false;
@@ -859,6 +860,10 @@ async function announce(recap, tickState = null) {
             const shown = await clipsNowAnswer(now);
             if (shown == null && withoutGoneClips(now, []).write.headline !== now.write.headline) return false;
             ({ write } = withoutGoneClips(now, shown || []));
+            // Who may read it, asked again after those waits: the recording made Only me (or anything but Everyone)
+            // while the clips were asked is not announced, nor one whose audience cannot be known now; the next tick
+            // asks again (2026-12-31 review: a change of audience alone, the report unchanged, was still sent).
+            if (!(await shownToEveryone(recap.stream.id, { exact: true }))) return false;
             const again = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [recap.stream.id]);
             if (!again) return false;
             if (again.json === row.json) break;
