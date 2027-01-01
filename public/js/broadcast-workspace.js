@@ -71,6 +71,7 @@ async function _wsLoadManagedStreams() {
     try {
         const [data, ch] = await Promise.all([api('/streams/managed'), api('/streams/channel').catch(() => null)]);
         _wsState.managedStreams = data.managed_streams || [];
+        _wsState.chatMomentsOffered = !!data.chat_moments_offered;   // the server's switch for "Clip when chats jump"
         // The account's recording visibility (Dashboard, Recordings), which a slot with none of its own follows.
         const c = (ch && (ch.channel || ch)) || {};
         _wsState.channel = c;
@@ -970,6 +971,16 @@ function _wsRenderPanel() {
                                 </label>
                             </div>
                         </div>
+                        ${_wsState.chatMomentsOffered ? `<div class="bc-ws-row">
+                            <div class="form-group" style="flex:1">
+                                <label class="bc-toggle-label">
+                                    <input type="checkbox" id="bc-ws-chat-moments" ${ms.chat_moments ? 'checked' : ''}
+                                        onchange="_wsSlotSettingChanged()">
+                                    Clip when chats jump at once
+                                </label>
+                                <p class="muted" style="font-size:0.78rem;margin:4px 0 0">When people here and on Twitch, Kick or YouTube all react within the same 20 seconds, the AI may make a clip. Same limits as other automatic clips, and only while clips are allowed.</p>
+                            </div>
+                        </div>` : ''}
                         ${_wsState.openreRecording ? '' : `<div class="bc-ws-row">
                             <div class="form-group" style="flex:1">
                                 <label>Default VOD Visibility</label>
@@ -4101,6 +4112,7 @@ async function _wsSaveAll() {
             slot_clip_notify_enabled: ms.slot_clip_notify_enabled !== undefined ? ms.slot_clip_notify_enabled : 1,
             unlisted: !!ms.unlisted,
             where_from: !!ms.where_from,
+            ...(_wsState.chatMomentsOffered ? { chat_moments: !!ms.chat_moments } : {}),
             slot_powerchat_relay: ms.slot_powerchat_relay !== undefined ? ms.slot_powerchat_relay : 1,
             weather_zip: ms.weather_zip || null,
             weather_detail: ms.weather_detail || 'basic',
@@ -4261,6 +4273,7 @@ function _wsSlotSettingChanged() {
     { const el = document.getElementById('bc-ws-clip-recording'); if (el) ms.slot_clip_recording_enabled = el.checked ? 1 : 0; }
     ms.slot_clip_notify_enabled = document.getElementById('bc-ws-clip-notify')?.checked ? 1 : 0;
     { const el = document.getElementById('bc-ws-unlisted'); if (el) ms.unlisted = el.checked; }
+    { const el = document.getElementById('bc-ws-chat-moments'); if (el) ms.chat_moments = el.checked; }
     { const el = document.getElementById('bc-ws-where-from'); if (el) { ms.where_from = el.checked; const sum = document.getElementById('gl-where-from-sum'); if (sum) sum.textContent = el.checked ? 'On' : 'Off'; } }
     { const pc = document.getElementById('bc-ws-powerchat-relay'); if (pc) ms.slot_powerchat_relay = pc.checked ? 1 : 0; }
     ms.weather_zip = document.getElementById('bc-ws-weather-zip')?.value.trim() || null;
@@ -5032,8 +5045,42 @@ function _wsRenderRestreamList(container) {
 function _wsKeyFromNote(d, plat) {
     const lines = [];
     if (d.stream_key_from === 'account') lines.push(`The key comes from your ${esc(plat.name)} account by itself. A key you type here is used instead.`);
+    else if (!d.has_key && _wsKeyByItself(_wsAccountFor(d.platform))) lines.push(`The key comes from your ${esc(plat.name)} account by itself when you go live.`);
     if (d.stream_key_note) lines.push(esc(d.stream_key_note));
     return lines.length ? `<p class="bc-ws-restream-keynote">${lines.join(' ')}</p>` : '';
+}
+
+/** This person's account of a platform on OpenRestream (the Restreams part's /api/restream/accounts), or null: only
+ *  people whose restreams go through OpenRestream have them, so nobody else's form changes. */
+function _wsAccountFor(platform) {
+    const all = typeof _glOne !== 'undefined' && _glOne.accounts;
+    return (all || []).find((a) => a.platform === platform) || null;
+}
+/** Connected there with the video right: its key comes at go-live (OPENRE_ACCOUNT_KEYS), so none needs typing. */
+const _wsKeyByItself = (a) => !!a && a.state === 'connected' && !a.from && (a.can || []).includes('video');
+
+/** The key field of the add form for a person on OpenRestream: optional with the account connected, else Connect beside it. */
+function _wsSyncKeyByAccount() {
+    const key = document.getElementById('ws-rs-stream-key');
+    if (!key) return;
+    const platform = document.getElementById('ws-rs-platform')?.value;
+    if (key.dataset.was === undefined) key.dataset.was = key.placeholder;
+    key.parentElement.querySelector('.ws-rs-key-by')?.remove();
+    delete key.dataset.byAccount;
+    key.placeholder = key.dataset.was;
+    const a = _wsAccountFor(platform);
+    if (!a) return;
+    const line = document.createElement('p');
+    line.className = 'ws-rs-key-by';
+    if (_wsKeyByItself(a)) {
+        key.dataset.byAccount = '1';
+        key.placeholder = 'Optional';
+        line.textContent = `The key comes from your ${a.name} account by itself. Paste one only to use another.`;
+    } else if (a.connect_url && typeof _glOneConnectUrl === 'function') {
+        line.append(document.createTextNode(`Or connect ${a.name}, and the key comes by itself. `), _glOneGo(_glOneConnectUrl(a, !!_glOne.chat),
+            a.state === 'connect_again' ? 'Connect again' : 'Connect', `${a.state === 'connect_again' ? 'Connect again' : 'Connect'} ${a.name}`));
+    } else return;
+    key.after(line);
 }
 
 /** Clear a destination's failure cooldown and immediately retry the restream. */
@@ -5166,7 +5213,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
                 </div>
                 <div class="form-group">
                     <label id="ws-rs-stream-key-label" for="ws-rs-stream-key">Stream Key</label>
-                    <input type="password" id="ws-rs-stream-key" class="form-input form-input-sm" value="" placeholder="${existing?.has_key || existing?.stream_key ? 'Key saved — leave blank to keep it' : 'Paste stream key'}" autocomplete="off">
+                    <input type="password" id="ws-rs-stream-key" class="form-input form-input-sm" value="" placeholder="${existing?.has_key || existing?.stream_key ? 'Key saved — leave blank to keep it' : (isEdit ? 'No key saved — leave blank to keep it so' : 'Paste stream key')}" autocomplete="off">
                 </div>
                 <div id="ws-rs-srt-fields" class="bc-ws-row" style="display:none;gap:8px">
                     <div class="form-group" style="flex:1;margin:0">
@@ -5271,7 +5318,9 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     };
     let saving = false;
     const syncSave = () => {
-        const hasKey = field('ws-rs-stream-key').value.trim() || existing?.has_key || existing?.stream_key;
+        // Editing, an empty key keeps what is saved (PUT leaves it out), a place without a key included: renaming or
+        // turning one off never asks for the key it was made without, even when its account needs connecting again.
+        const hasKey = isEdit || field('ws-rs-stream-key').value.trim() || field('ws-rs-stream-key').dataset.byAccount === '1';
         const ready = !!(field('ws-rs-name').value.trim() && field('ws-rs-server-url').value.trim() && hasKey);
         save.disabled = saving || _wsState.selectedId !== slot || !ready;
     };
@@ -5308,6 +5357,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         _wsSetRestreamStatus('');
         _wsRestreamPlatformChanged();
         _wsSyncRestreamTransport();
+        _wsSyncKeyByAccount();
         syncSave();
     }));
     overlay.addEventListener('input', () => { changed = true; syncSave(); });
@@ -5337,6 +5387,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
 
     _wsRestreamPlatformChanged();
     _wsSyncRestreamTransport();
+    _wsSyncKeyByAccount();
     syncSave();
     if (!recovery) _wsLoadOAuthStatus().then(() => {
         if (overlay.isConnected) _wsRenderRestreamConnect(platformField.value);
@@ -5737,7 +5788,7 @@ const _glOneLanes = {};
 let _glOneBusy = 0;     // saves not answered yet, either switch
 let _glOneMissed = false;   // one failed: once every save is answered, read what the server has
 let _glOneAway = false;
-const _glOne = { chat: null, accounts: null };
+const _glOne = { chat: null, accounts: null, post: null };
 
 function _glOneEl(tag, props = {}, ...kids) {
     const n = document.createElement(tag);
@@ -5754,16 +5805,19 @@ function _glOneEl(tag, props = {}, ...kids) {
 
 async function _glOneDraw() {
     const seq = ++_glOneSeq;
-    const [chat, accounts] = await Promise.all([
+    const [chat, accounts, post] = await Promise.all([
         api('/chat/one-chat').catch(() => null),
         api('/restream/accounts').then((r) => (r && Array.isArray(r.accounts) && r.accounts.length ? r.accounts : null)).catch(() => null),
+        api('/restream/live-post').then((r) => (r && r.live_post && r.live_post.places ? r.live_post : null)).catch(() => null),
     ]);
     if (seq !== _glOneSeq) return;
     // It writes as the connected accounts: for a person who has no such part (their restreams still run on Live) there is
     // nothing it could do, so it is not offered.
     _glOne.chat = accounts && chat && chat.available === true ? chat : null;
     _glOne.accounts = accounts;
+    _glOne.post = post;
     _glOneRender();
+    _glPostRender();
     _glOneCameBack();
 }
 
@@ -5861,18 +5915,20 @@ function _glOneConnectUrl(a, withChat) {
     return u.toString();
 }
 
+/** Live from this browser: a Connect opens a new tab, so the stream goes on. */
+const _glOneLive = () => typeof broadcastState !== 'undefined' && !!broadcastState.streams && broadcastState.streams.size > 0;
+function _glOneGo(href, text, label, quiet = text !== 'Connect') {
+    return _glOneEl('a', { class: `btn btn-small ${quiet ? 'btn-outline' : 'btn-primary'} gl-one-go`, href, text, 'aria-label': label,
+        ...(_glOneLive() ? { target: '_blank', rel: 'noopener', onclick: () => { _glOneAway = true; } } : {}) });
+}
+
 function _glOneAccounts(accounts, withChat) {
-    const live = typeof broadcastState !== 'undefined' && broadcastState.streams && broadcastState.streams.size > 0;
     const list = _glOneEl('ul', { class: 'gl-one-accts', 'aria-label': 'Your accounts' });
     for (const a of accounts) {
         const state = a.state === 'connected' ? `Connected${a.login ? ` as ${a.login}` : ''}`
             : (a.state === 'connect_again' ? (a.message || 'It needs to be connected again.') : 'Not connected');
-        const act = a.state === 'connected' || !a.connect_url ? null : _glOneEl('a', {
-            class: `btn btn-small ${a.state === 'connect_again' ? 'btn-outline' : 'btn-primary'} gl-one-go`,
-            href: _glOneConnectUrl(a, withChat), text: a.state === 'connect_again' ? 'Connect again' : 'Connect',
-            'aria-label': `${a.state === 'connect_again' ? 'Connect again' : 'Connect'} ${a.name}`,
-            ...(live ? { target: '_blank', rel: 'noopener', onclick: () => { _glOneAway = true; } } : {}),
-        });
+        const word = a.state === 'connect_again' ? 'Connect again' : 'Connect';
+        const act = a.state === 'connected' || !a.connect_url ? null : _glOneGo(_glOneConnectUrl(a, withChat), word, `${word} ${a.name}`);
         list.append(_glOneEl('li', { class: `gl-one-acct is-${a.state}`, 'data-platform': a.platform },
             _glOneEl('span', { class: 'gl-one-acct-name' }, _glOneEl('i', { class: _GL_ONE_ICONS[a.platform] || 'fa-solid fa-globe', 'aria-hidden': 'true' }), ` ${a.name}`),
             _glOneEl('span', { class: 'gl-one-acct-state', text: state }), act));
@@ -5884,21 +5940,136 @@ function _glOneAccounts(accounts, withChat) {
 /** Back from a platform's sign-in: this tab opened on the part, and one word about how it went. */
 function _glOneCameBack() {
     const q = new URLSearchParams(location.search);
-    if (q.get('restreams') !== 'accounts') return;
+    const which = q.get('restreams');
+    if (which !== 'accounts' && which !== 'post') return;
     const platform = q.get('connected');
     const cancelled = q.get('connect') === 'cancelled';
     ['restreams', 'connected', 'connect'].forEach((k) => q.delete(k));
     history.replaceState(history.state, '', `${location.pathname}${q.toString() ? `?${q}` : ''}${location.hash}`);
-    const box = document.getElementById('gl-one');
+    const box = document.getElementById(which === 'post' ? 'gl-post' : 'gl-one');
     if (!box) return;
     _glOpenFold('bc-ws-restream-details');
     box.open = true;
-    const a = (_glOne.accounts || []).find((x) => x.platform === platform);
-    if (a) toast(`${a.name} is connected.`, 'success');
+    const a = which === 'post' ? ((_glOne.post && _glOne.post.places) || []).find((x) => x.place === platform)
+        : (_glOne.accounts || []).find((x) => x.platform === platform);
+    if (a) toast(which === 'post' ? `${a.name} is connected. Switch it on to post there.` : `${a.name} is connected.`, 'success');
     else if (cancelled) toast('Nothing changed.', 'info');
+}
+
+/* ── Post when I go live (OpenRestream's OPENRE_LIVE_POST, /api/restream/live-post) ──────────────
+ * One quiet row after the part above, closed to one line, only while OpenRestream has it on. Opened: Mastodon, Bluesky and
+ * Nostr, each connected once (Mastodon and Bluesky sign in there and come back to ?restreams=post; Nostr takes a
+ * bunker:// address), then switched on by the person. Nothing is posted until a place is switched on. */
+const _GL_POST_ICONS = { mastodon: 'fa-brands fa-mastodon', bluesky: 'fa-brands fa-bluesky', nostr: 'fa-solid fa-bolt' };
+const _GL_POST_END = { edit: 'Change it to say the stream ended', delete: 'Take the post away', keep: 'Leave it as it is' };
+let _glPostSeq = 0;
+
+function _glPostRender() {
+    let box = document.getElementById('gl-post');
+    const post = _glOne.post;
+    const after = document.getElementById('gl-one') || document.getElementById('ws-add-restream-destination');
+    if (!after || !post) { if (box) box.remove(); return; }
+    const open = box ? box.open : false;
+    if (!box) box = _glOneEl('details', { id: 'gl-post', class: 'gl-one' });
+    after.after(box);
+    const on = post.places.filter((p) => p.on).map((p) => p.name);
+    box.replaceChildren(
+        _glOneEl('summary', {}, _glOneEl('span', { class: 'gl-one-t', text: 'Post when I go live' }),
+            _glOneEl('small', { class: 'gl-one-v', text: on.length ? `On for ${on.join(', ')}` : 'Off' }),
+            _glOneEl('i', { class: 'fa-solid fa-chevron-down gl-one-chev', 'aria-hidden': 'true' })),
+        _glOneEl('div', { class: 'gl-one-body' },
+            _glOneEl('p', { class: 'gl-one-line', text: 'When a public stream starts, one post goes to each place you switch on: the picture, '
+                + 'the title (or your words) and the link to watch. Once a stream, never for unlisted or private ones. What happens to it when the stream ends is yours to choose.' }),
+            _glOneEl('ul', { class: 'gl-one-accts', 'aria-label': 'Where to post' }, ...post.places.map(_glPostPlace))));
+    box.open = open;
+}
+
+function _glPostPlace(p) {
+    const li = _glOneEl('li', { class: `gl-one-acct gl-post-place is-${p.state}`, 'data-place': p.place },
+        _glOneEl('span', { class: 'gl-one-acct-name' }, _glOneEl('i', { class: _GL_POST_ICONS[p.place], 'aria-hidden': 'true' }), ` ${p.name}`));
+    if (p.state === 'connected') {
+        li.append(_glOneSwitch(`gl-post-${p.place}`, `Post to ${p.name}`, p.handle ? `As ${p.handle}` : 'Connected', p.on,
+            (e) => _glPostSave(p.place, { on: e.target.checked }, e.target)));
+        if (p.on) {
+            const words = _glOneEl('input', { type: 'text', class: 'form-input form-input-sm', id: `gl-post-words-${p.place}`, maxlength: '250',
+                value: p.words || '', placeholder: 'The stream\'s title', onchange: (e) => _glPostSave(p.place, { on: true, words: e.target.value.trim() }, e.target) });
+            const end = _glOneEl('select', { class: 'form-input form-input-sm', id: `gl-post-end-${p.place}`,
+                onchange: (e) => _glPostSave(p.place, { on: true, at_end: e.target.value }, e.target) },
+                ...p.at_end_choices.map((c) => _glOneEl('option', { value: c, text: _GL_POST_END[c], selected: c === p.at_end })));
+            li.append(_glOneEl('label', { class: 'gl-post-field', for: words.id, text: 'Your words' }), words);
+            if (p.at_end_choices.length) li.append(_glOneEl('label', { class: 'gl-post-field', for: end.id, text: 'When the stream ends' }), end);
+        }
+        if (p.last) li.append(p.last.url ? _glOneEl('a', { class: 'gl-one-acct-state', href: p.last.url, target: '_blank', rel: 'noopener', text: 'Your last post' })
+            : (p.last.message ? _glOneEl('span', { class: 'gl-one-acct-state', text: p.last.message }) : null));
+        return li;
+    }
+    if (p.message) li.append(_glOneEl('span', { class: 'gl-one-acct-state', text: p.message }));
+    if (!p.connect) return li;
+    const nostr = !!p.connect.bunker;
+    const ask = nostr ? 'bunker:// address from your signer' : (p.connect.asks === 'server' ? 'Your server, like mastodon.social' : 'Your handle, like alex.bsky.social');
+    const input = _glOneEl('input', { type: nostr ? 'password' : 'text', class: 'form-input form-input-sm gl-post-ask', id: `gl-post-ask-${p.place}`,
+        placeholder: ask, 'aria-label': ask, autocomplete: 'off', spellcheck: 'false' });
+    const go = _glOneEl('button', { type: 'button', class: 'btn btn-small btn-primary gl-one-go', text: p.state === 'connect_again' ? 'Connect again' : 'Connect',
+        'aria-label': `Connect ${p.name}`, onclick: () => _glPostConnect(p, input, go) });
+    li.append(_glOneEl('span', { class: 'gl-post-connect' }, input, go));
+    return li;
+}
+
+async function _glPostConnect(p, input, go) {
+    const value = input.value.trim();
+    if (!value) { input.focus(); return; }
+    if (!p.connect.bunker) {
+        const u = new URL(p.connect.url);
+        u.searchParams.set(p.connect.asks === 'server' ? 'server' : 'handle', value);
+        u.searchParams.set('next', `${location.origin}/broadcast?restreams=post`);
+        if (_glOneLive()) { _glOneAway = true; window.open(u.toString(), '_blank', 'noopener'); } else location.assign(u.toString());
+        return;
+    }
+    go.disabled = true;
+    try {
+        const r = await api('/restream/live-post/nostr', { method: 'POST', body: { bunker: value } });
+        _glPostTake(r && r.saved && !r.live_post ? _glPostKept('nostr', { state: 'connected', message: null, connect: null }) : r);
+        toast('Nostr is connected. Switch it on to post there.', 'success');
+    } catch (e) {
+        toast((e && e.message) || 'Could not connect Nostr. Try again.', 'error');
+        if (go.isConnected) go.disabled = false;
+    }
+}
+
+async function _glPostSave(place, body, input) {
+    const seq = ++_glPostSeq;   // an older save whose answer comes later draws nothing
+    input.disabled = true;
+    try {
+        const r = await api(`/restream/live-post/${place}`, { method: 'PUT', body });
+        if (seq === _glPostSeq) _glPostTake(r && r.saved && !r.live_post ? _glPostKept(place, body) : r, input.id);
+    } catch (e) {
+        toast((e && e.message) || 'Could not save that. Try again.', 'error');
+        if (input.type === 'checkbox') input.checked = !input.checked;
+        const code = e && e.data && e.data.code;
+        // Switched off there: no row. Connected again or gone meanwhile: what it has now. Away: as it was, nothing changed.
+        if (seq === _glPostSeq && code === 'live_post.off') _glPostTake(null);
+        else if (seq === _glPostSeq && code === 'live_post.not_connected') _glOneDraw();
+    } finally {
+        input.disabled = false;
+    }
+}
+
+/** Saved there, but not read again ({ saved: true }): the places as shown, with this change in them. */
+function _glPostKept(place, change) {
+    const post = _glOne.post;
+    if (!post) return null;
+    return { live_post: { ...post, places: post.places.map((p) => (p.place === place ? { ...p, ...change } : p)) } };
+}
+
+function _glPostTake(r, focusId) {
+    _glOneSeq++;   // a read still under way may have been answered before this change
+    _glOne.post = r && r.live_post && r.live_post.places ? r.live_post : null;
+    _glPostRender();
+    const again = focusId && document.getElementById(focusId);
+    if (again) again.focus();
 }
 
 // Connected in another tab while live here: read the accounts again when this tab is looked at.
 document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && _glOneAway && document.getElementById('gl-one')) { _glOneAway = false; _glOneDraw(); }
+    if (document.visibilityState === 'visible' && _glOneAway && (document.getElementById('gl-one') || document.getElementById('gl-post'))) { _glOneAway = false; _glOneDraw(); }
 });

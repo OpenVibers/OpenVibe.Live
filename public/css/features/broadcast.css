@@ -3796,6 +3796,12 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .gl-one-go { text-decoration: none; }
 @media (pointer: coarse) { .gl-one-go { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; } }
 @media (prefers-reduced-motion: reduce) { .gl-one-chev { transition: none; } }
+.ws-rs-key-by { margin: 4px 0 0; font-size: .78rem; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
+.gl-post-place > .ovk-set-row, .gl-post-place > .form-input, .gl-post-field, .gl-post-connect { flex: 1 1 100%; min-width: 0; }
+.gl-post-field { font-size: .78rem; color: var(--text-muted); }
+.gl-post-connect { display: flex; gap: 8px; align-items: center; }
+.gl-post-ask { flex: 1 1 auto; min-width: 0; }
+@media (pointer: coarse) { .gl-post-place .form-input { min-height: 44px; } }
 
 /* The Go live card on a phone (UI note #182; Codex 12-09 at 320x568: the title clipped beside Suggest, the address cut
    off, and the floating Go Live over the details): the title has a row of its own with Suggest under it, the address
