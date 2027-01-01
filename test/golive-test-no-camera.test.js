@@ -9,7 +9,8 @@
  *   - a camera that failed to open gives the card's own words (which camera, another app);
  *   - a camera that stops while the test is open shows it at the next look, a microphone alone says viewers only hear
  *     you, and a camera that comes back (or is opening: Flip, Settings) hides it;
- *   - Camera off in the test is a choice, not a missing camera.
+ *   - Camera off in the test is a choice, not a missing camera;
+ *   - a microphone muted with the test's Mic is not promised to viewers (Go live carries it off).
  *
  *   node test/golive-test-no-camera.test.js
  */
@@ -117,6 +118,26 @@ const shown = (t) => { const n = t.none(); assert.ok(n, 'the test has a no-camer
     t.g._glPv.stream = streamOf(track('audio'), track('video'));
     t.look();
     assert.strictEqual(shown(t), null, 'the camera came back: the note goes');
+}
+
+// 3b. muted-mic-only: Mic muted in the test, then the camera stops. The microphone is live but off (and Go live carries
+// it off), so nothing promises viewers will hear you; unmuting says so at once, and a microphone that ends is neither.
+{
+    const mic = track('audio');
+    const cam = track('video');
+    const t = load({ stream: streamOf(mic, cam) });
+    t.press('mic');
+    assert.strictEqual(mic.enabled, false, 'Mic in the test turns the track off');
+    cam.stop();
+    t.look();
+    assert.strictEqual(shown(t), 'No camera, microphone muted Viewers get nothing until you turn Mic back on.', 'a muted microphone is not promised to viewers');
+    t.press('mic');
+    assert.strictEqual(shown(t), 'No camera Viewers will only hear you.', 'unmuted: viewers hear you, said at the press');
+    t.press('mic');
+    assert.strictEqual(shown(t), 'No camera, microphone muted Viewers get nothing until you turn Mic back on.', 'muted again, said at the press');
+    mic.stop();
+    t.look();
+    assert.strictEqual(shown(t), 'No camera or microphone End the test, then turn them on in the card.', 'the microphone ended too: neither device');
 }
 
 // 4. The look is a card in the theme's colours, above the rail and the foot, gone while going live.
