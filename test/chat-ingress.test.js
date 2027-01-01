@@ -13,7 +13,6 @@ const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
-const { WebSocketServer } = require('ws');
 const { serviceAuth } = require('openvibe-contracts');
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ov-chatingress-'));
@@ -144,7 +143,6 @@ function assertSigned(c, what) {
     delivery.client._setRetryMs([20, 20]);
 
     let exit = 0;
-    let rs = null;
     try {
         // 1. AI viewer line: one /messages call (persist + mirror + TTS); the caller gets no placeholder id.
         const poster = require('../server/ai/viewers/poster');
@@ -196,19 +194,6 @@ function assertSigned(c, what) {
         chatReads.invalidate('hru:');   // as the unhide route does
         await relay._broadcastMessage({ platform: 'twitch', streamId }, 'alice', 'relayed again', {});
         assertSigned(await waitFor(() => find('messages', (b) => b.source_platform === 'twitch' && b.message === 'relayed again'), 'the unhidden relay line'), 'relay line after unhide');
-
-        // 4. RobotStreamer mirror: a stub RS chat socket sends one line.
-        const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
-        await new Promise((r) => wss.on('listening', r));
-        rs = require('../server/integrations/robotstreamer-service');
-        rs.getIntegrationForStream = () => ({ enabled: 1, token: 'rs-token', robot_id: '42', owner_id: '7', mirror_chat: 1, chat_url: `ws://127.0.0.1:${wss.address().port}` });
-        wss.on('connection', (ws) => ws.on('message', () => ws.send(JSON.stringify({ robot_id: '42', username: 'Goose', message: 'beep boop' }))));
-        await rs.startForStream({ id: streamId, user_id: streamer, channel_id: channel.id, protocol: 'rtmp' });
-        const robot = await waitFor(() => find('messages', (b) => b.source_platform === 'rs'), 'RobotStreamer line');
-        assertSigned(robot, 'RobotStreamer line');
-        assert.deepStrictEqual([robot.body.username, robot.body.message, robot.body.tts.identity_key], ['[RS] Goose', 'beep boop', 'rs:[RS] Goose']);
-        rs.stopChatBridge(streamId);
-        wss.close();
 
         // 5. Moderation through /api/mod: a message delete and a site ban (disconnect + log), as an admin.
         const express = require('express');
@@ -318,7 +303,6 @@ function assertSigned(c, what) {
         console.error(err);
         exit = 1;
     } finally {
-        try { if (rs) rs.stopChatBridge(streamId); } catch { /* */ }
         try { await db.close(); } catch { /* */ }
         fs.rmSync(tmp, { recursive: true, force: true });
         process.exit(exit);

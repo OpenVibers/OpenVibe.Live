@@ -42,7 +42,7 @@ async function main() {
     require('../server/openre/recording-link').linkSession = async () => {};
     require('../server/streaming/broadcast-server').endStream = () => {};
     db.computeAndCacheStreamAnalytics = async () => {};
-    for (const name of ['robotstreamer-service', 'chat-relay-service', 'ai-chatbot-service']) {
+    for (const name of ['chat-relay-service', 'ai-chatbot-service']) {
         require(`../server/integrations/${name}`).stopForStream = () => {};
     }
 
