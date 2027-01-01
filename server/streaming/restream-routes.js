@@ -637,8 +637,7 @@ router.get('/status', requireAuth, async (req, res) => {
             slots[stream.id] = stream.managed_stream_id || null;
         }
         res.set('Cache-Control', 'no-store');
-        // `robotstreamer` is always empty now; the previous release's page still reads it (test/n-1.test.js), so it stays one release.
-        res.json({ statuses: allStatuses, robotstreamer: {}, slots, serverTime: Date.now(), ...sample });
+        res.json({ statuses: allStatuses, slots, serverTime: Date.now(), ...sample });
     } catch (err) {
         console.error('[Restream] Status error:', err.message);
         res.status(500).json({ error: 'Failed to get restream status' });
