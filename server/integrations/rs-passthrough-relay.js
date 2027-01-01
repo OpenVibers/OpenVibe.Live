@@ -658,6 +658,9 @@ class RsPassthroughRelay {
             if (s.restartTimer) { clearTimeout(s.restartTimer); s.restartTimer = null; }
             try { this._teardown(s); } catch { /* */ }
             this.sessions.delete(id);
+            // A stream that ends while Live is down has no other end: the next Live looks (rs-signoff.js resume), and lets
+            // go at once when the stream goes on.
+            if (s.integrationId && !require('../drill').enabled) require('../db/database').markRobotStreamerEnded(s.integrationId, Date.now()).catch(() => {});
         }
         if (left) log('all', `left ${left} RS passthrough session(s) to the media plane`);
         if (ids.length - left) log('all', `closed ${ids.length - left} RS passthrough session(s) for shutdown`);

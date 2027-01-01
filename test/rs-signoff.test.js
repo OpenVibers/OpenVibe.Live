@@ -123,7 +123,7 @@ async function until(what, fn, ms = 15000) {
     const endedAt = async (id) => (await raw.prepare('SELECT passthrough_ended_at FROM robotstreamer_integrations WHERE id = ?').get(id)).passthrough_ended_at;
     const before = (robotId) => ({ robotId, token: `tok-${robotId}`, userId: 901, endedAt: Date.now() - 120000 });
     const produced = () => fake.calls.filter((c) => c.method === 'produce').length;
-    const reset = () => { fake.calls.length = 0; Object.assign(fake.robot, { online: true, lose: 0, sender: false, pages: 0, pageDelayMs: 0, listed: true, noTicks: false, lastOnline: Date.now() }); };
+    const reset = () => { fake.calls.length = 0; require('../server/integrations/rs-outbound-cap').hits.length = 0; /* each case has its own minute */ Object.assign(fake.robot, { online: true, lose: 0, sender: false, pages: 0, pageDelayMs: 0, listed: true, noTicks: false, lastOnline: Date.now() }); };
     let streamIds = 100;
     /** A go-live for this robot, as robotstreamer-service starts it; its session is then taken away again. */
     const goLive = async (robotId) => {
@@ -229,6 +229,34 @@ async function until(what, fn, ms = 15000) {
             await wait(300);
             assert.equal(fake.robot.pages, 1, 'and no more looks');
             assert.ok(lines.some((l) => /somebody else sends/.test(l)));
+        }
+
+        // ── The database gives no answer once, right before the sign-off: the check goes on ──
+        {
+            reset();
+            const real = db.robotStreamerRobotWanted; let asked = 0;
+            db.robotStreamerRobotWanted = async (id) => { if (++asked === 2) throw new Error('no answer'); return real(id); };
+            const job = signoff.start(before('51'));
+            await job.done;
+            db.robotStreamerRobotWanted = real;
+            assert.ok(asked >= 4, `asked again after no answer (${asked})`);
+            assert.equal(job.tries, 1); assert.equal(fake.robot.online, false, 'freed all the same');
+        }
+
+        // ── Live stops with a restream running: its end is on the row for the next Live ──
+        {
+            reset(); fake.robot.online = false;
+            const s1 = await slot('stop'), id = await rsRow(s1, '52');
+            relay.sessions.set(77, relay._newSession({ id: 77, user_id: 901 }, await db.getRobotStreamerIntegrationBySlot(901, s1)));
+            assert.equal(relay.stopAll(), 1);
+            await until('the end on the row', async () => (await endedAt(id)) != null);
+            assert.equal(signoff.jobs.size, 0, 'no look while Live stops');
+            await db.clearRobotStreamerEnded(id, await endedAt(id));
+        }
+
+        for (const v of [1798768020, 1798768020000, 1798768020000000, '1798768020000000', '2027-01-01T01:47:00.000000Z', '2027-01-01 01:47:00']) {
+            const at = signoff.robotState({ last_online: v }, '1').lastOnline;
+            assert.equal(at, 1798768020000, `last_online ${v}`);
         }
 
         // ── Never signs off for good: six tries, then one line ────────────────────────────────────────────────

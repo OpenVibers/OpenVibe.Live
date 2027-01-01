@@ -55,7 +55,7 @@ function robotState(page, robotId) {
 }
 function toMs(v) {
     if (v == null || v === '') return null;
-    if (/^\d+(\.\d+)?$/.test(String(v))) { const n = Number(v); return n < 1e12 ? Math.round(n * 1000) : n; }
+    if (/^\d+(\.\d+)?$/.test(String(v))) { const n = Number(v); return Math.round(n < 1e11 ? n * 1000 : n > 1e14 ? n / 1000 : n); }   // seconds, milliseconds or microseconds
     const s = String(v);
     const ms = Date.parse(/^\d{4}-\d\d-\d\d[ T]\d\d:\d\d(:\d\d(\.\d+)?)?$/.test(s) ? `${s.replace(' ', 'T')}Z` : s);
     return Number.isFinite(ms) ? ms : null;
@@ -170,7 +170,9 @@ async function look(job) {
     const sends = await someoneSends(job, page.rtc_sfu);
     if (job.cancelled) return 'cancelled';
     if (sends) { log(job.robotId, 'somebody else sends to this robot: left alone'); return 'sender'; }
-    if (await busy(job.robotId) !== false || job.cancelled) return 'cancelled';
+    const wanted = await busy(job.robotId);
+    if (wanted || job.cancelled) return 'cancelled';
+    if (wanted === null) return 'later';   // the database gave no answer: no go-live is known, so the check goes on
     if (job.tries >= times.maxTries) return 'gave-up';
     job.tries++;
     setNote(job, STILL);
