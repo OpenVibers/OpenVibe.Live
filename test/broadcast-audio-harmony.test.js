@@ -49,12 +49,11 @@ console.log('OK C: mic toggle is a mixer operation, invisible to downstream cons
 const republish = bc.slice(bc.indexOf('function _republishAudioTrack('));
 for (const [what, re] of [
     ['the local SFU producer', /audioProducer\?\.replaceTrack\(\{ track \}\)/],
-    ['the RobotStreamer producer', /robotStreamer\?\.audioProducer\?\.replaceTrack/],
     ['the VOD recorder', /uploadVodRecording\(streamId, \{ finalizeStream: false \}\)[\s\S]{0,120}startVodRecording\(streamId\)/],
 ]) {
     assert.ok(re.test(republish), `_republishAudioTrack must update ${what}`);
 }
-console.log('OK D: the SFU, RobotStreamer and the VOD segment are all updated on a real track change');
+console.log('OK D: the SFU and the VOD segment are both updated on a real track change');
 
 // ── E: the mixer is torn down with the capture ───────────────────────────────────────
 assert.ok(/_teardownAudioMixer\(ss\)/.test(bc), 'the mixer must be closed when capture stops');

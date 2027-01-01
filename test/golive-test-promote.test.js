@@ -359,8 +359,6 @@ function loadTest({ alreadyLive = false, starts = true, during = null } = {}) {
         timers.forEach((f) => f());
         assert.strictEqual(newCam.enabled, true, 'a camera that is on comes back from the blip');
 
-        const rs = extract(bcSrc, 'syncRobotStreamerTracks');
-        assert.ok(rs.indexOf('_bcHoldSwitches(ss)') > 0 && rs.indexOf('_bcHoldSwitches(ss)') < rs.indexOf('getVideoTracks()'), 'RobotStreamer gets replaced tracks as the switches say');
         const sw = extract(bcSrc, '_switchActiveAudio');
         assert.ok(sw.indexOf('applyManualGain(streamId)') > 0 && sw.indexOf('applyManualGain(streamId)') < sw.indexOf('_replaceAllViewerTracks(streamId)'),
             'a switched microphone is handed on through its gain, so Mute (on the gain\'s output) is what viewers get');
@@ -537,7 +535,7 @@ function loadTest({ alreadyLive = false, starts = true, during = null } = {}) {
         const g = {
             getStreamState: () => ss, broadcastState: { activeStreamId: 7, settings: { manualGainEnabled: gainOn, manualGain: 150 }, streams: new Map([[7, ss]]) },
             document: { getElementById: () => null }, setTimeout: () => 0, console: { log() {}, warn() {} },
-            uploadVodRecording: async () => {}, stopRobotStreamerRestream: async () => {},
+            uploadVodRecording: async () => {},
             captureMediaInto: async (s) => { const a = track('audio'); const v = track('video'); fresh.push(a, v); s.localStream = streamOf(a, v); },
             MediaRecorder: Object.assign(class { constructor(st) { recorded.push(st.getTracks().map((t) => [t.kind, t.enabled])); } start() {} }, { isTypeSupported: () => true }),
             AudioContext: f.AudioContext, MediaStream: f.MediaStream,
@@ -565,8 +563,7 @@ function loadTest({ alreadyLive = false, starts = true, during = null } = {}) {
         const before = (fn, hold, at) => { const src = extract(bcSrc, fn); const h = src.indexOf(hold); const a = src.indexOf(at); assert.ok(h > 0 && a > h, `${fn}: ${hold} before ${at}`); };
         before('startVodRecording', '_bcHoldSwitches(ss)', 'new MediaRecorder(');
         before('_handleSfuProduceRequest', '_bcHoldSwitches(', 'transport.produce(');
-        before('startRobotStreamerRestream', '_bcHoldSwitches(ss)', 'transport.produce(');
-        before('_replaceAllViewerTracks', '_bcHoldSwitches(ss)', 'syncRobotStreamerTracks(');
+        before('_replaceAllViewerTracks', '_bcHoldSwitches(ss)', '_syncSfuProducerTracks(');
         before('_republishAudioTrack', '_bcHoldSwitches(ss)', 'replaceTrack(');
     }
 
@@ -586,14 +583,14 @@ function loadTest({ alreadyLive = false, starts = true, during = null } = {}) {
             _enumerateBroadcastVideoInputs: async () => [],
             _getUserMediaWithTimeout: async () => { bs.activeStreamId = 8; return streamOf(null, newCam); },   // another tab made active meanwhile
             _bcWaitTrackFrames: async () => true,
-            syncRobotStreamerTracks: async (id) => { synced.push(['rs', id]); }, _syncSfuProducerTracks: async (id) => { synced.push(['sfu', id]); },
+            _syncSfuProducerTracks: async (id) => { synced.push(['sfu', id]); },
             attachLocalStreamRecoveryHandlers: (id) => synced.push(['handlers', id]),
         };
         const fns = runIn(bcSrc, ['_switchActiveCameraNow', '_bcHoldSwitches'], g);
         await fns._switchActiveCameraNow('b', { quiet: true });
         assert.ok(ss.localStream.getVideoTracks()[0] === newCam, 'the new camera is in the stream it was switched on');
         assert.strictEqual(newCam.enabled, false, 'and goes out off there, as that stream\'s Camera switch says');
-        assert.deepStrictEqual(synced, [['rs', 7], ['sfu', 7], ['handlers', 7]], 'that stream\'s outputs are synced, not the tab made active meanwhile');
+        assert.deepStrictEqual(synced, [['sfu', 7], ['handlers', 7]], 'that stream\'s outputs are synced, not the tab made active meanwhile');
         assert.strictEqual(other.localStream.getVideoTracks()[0].enabled, true, 'the other stream is untouched');
     }
 

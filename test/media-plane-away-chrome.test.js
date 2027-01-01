@@ -66,7 +66,7 @@ function _goLiveMarkOnce() {} function updateBroadcastStatusFromConnections() {}
 async function _bcSendStats() {}
 function _bcCamDiag(ss, what) { T.diag.push([Date.now(), what]); }
 function toast(m) { T.toasts.push(m); }
-function loadRobotStreamerMediasoup() { return import('/js/vendor/mediasoup-client-3.18.7.min.js'); }
+function loadStudioMediasoup() { return import('/js/vendor/mediasoup-client-3.18.7.min.js'); }
 ${studioCode}
 window.__studio = (id, token) => {
     const c = document.createElement('canvas'); c.width = 160; c.height = 120;
