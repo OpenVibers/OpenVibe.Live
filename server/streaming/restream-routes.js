@@ -868,6 +868,19 @@ router.get('/accounts', requireAuth, async (req, res) => {
     }
 });
 
+// DELETE /accounts/:platform — Disconnect: OpenRestream forgets that account (accounts.js disconnect); { accounts, removed }.
+router.delete('/accounts/:platform', requireAuth, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    if (req.authSource === 'api_token') return res.status(403).json({ error: 'Disconnect it on the Go live page.' });
+    try {
+        res.json(await require('../openre/accounts').disconnect(req.user.id, req.params.platform));
+    } catch (err) {
+        if (err.code === 'accounts.off') return res.status(404).json({ error: err.message, code: err.code });
+        console.warn(`[OpenRe.Stream] ${req.params.platform} not disconnected for user ${req.user.id}: ${err.message}`);
+        res.status(502).json({ error: 'Your accounts could not be reached right now. Nothing changed. Try again soon.', code: 'accounts.away' });
+    }
+});
+
 // ── GET/PUT /one-title — One title everywhere (server/openre/one-title.js), the person's own switch beside their
 // accounts: { one_title: null } while it cannot be shown (off on a server, restreams not on OpenRestream), else
 // { on, platforms, last, away }: what each platform said the last time. PUT { on } switches it.
@@ -895,7 +908,8 @@ router.put('/one-title', requireAuth, async (req, res) => {
 
 // ── /live-post — "Post when I go live" (server/openre/live-post.js): the person's Mastodon, Bluesky and Nostr on
 // OpenRestream, asked in their name. GET { live_post: null } while there is nothing to show (off there, not set up here,
-// away): the page then draws no row. PUT /live-post/:place { on, words?, at_end? }; POST /live-post/nostr { bunker }: the
+// away): the page then draws no row. PUT /live-post/:place { on, words?, at_end? }; POST /live-post/nostr { bunker };
+// DELETE /live-post/:place (Disconnect): the
 // places as they are now, or { live_post: null, saved: true } when OpenRestream took the change but the read after it failed.
 const livePostAnswer = async (req, res, run) => {
     res.set('Cache-Control', 'private, no-store');
@@ -921,6 +935,32 @@ router.get('/live-post', requireAuth, async (req, res) => {
 });
 router.post('/live-post/nostr', requireAuth, (req, res) => livePostAnswer(req, res, (lp) => lp.nostr(req.user.id, req.body && req.body.bunker)));
 router.put('/live-post/:place', requireAuth, (req, res) => livePostAnswer(req, res, (lp) => lp.set(req.user.id, req.params.place, req.body || {})));
+router.delete('/live-post/:place', requireAuth, (req, res) => livePostAnswer(req, res, (lp) => lp.remove(req.user.id, req.params.place)));
+
+// ── /chat-places — "Also in" under One chat everywhere (server/openre/chat-places.js): a Discord channel or a Telegram
+// group of the person's own slot, on OpenRestream in their name. GET ?managed_stream_id=N → { chat_places: null | { places } };
+// POST { managed_stream_id, platform, secret, room? } → 201 { place }; PATCH /:id { on?, secret?, room? }; DELETE /:id;
+// POST /:id/test → { ok, said, place }. Never with an API token. The pasted secret goes on once: nothing here keeps it,
+// answers it or logs it (the log line below names the person only).
+const chatPlacesAnswer = async (req, res, run, status = 200) => {
+    res.set('Cache-Control', 'private, no-store');
+    if (req.authSource === 'api_token') return res.status(403).json({ error: 'Change this on the Go live page while signed in.' });
+    const places = require('../openre/chat-places');
+    try {
+        res.status(status).json(await run(places));
+    } catch (err) {
+        if (err instanceof places.ChatPlaceError) return res.status(err.status).json({ error: err.message, code: err.code });
+        console.error(`[OpenRe.Stream] chat places: a call failed for user ${req.user.id}`);
+        res.status(500).json({ error: 'That did not work. Nothing changed. Try again soon.' });
+    }
+};
+const slotOf = (v) => parseInt(v, 10);
+router.get('/chat-places', requireAuth, (req, res) => chatPlacesAnswer(req, res, async (cp) => ({
+    chat_places: await cp.placesOf(req.user.id, slotOf(req.query.managed_stream_id)).catch(() => null) })));
+router.post('/chat-places', requireAuth, (req, res) => chatPlacesAnswer(req, res, (cp) => cp.add(req.user.id, slotOf(req.body && req.body.managed_stream_id), req.body || {}), 201));
+router.patch('/chat-places/:id', requireAuth, (req, res) => chatPlacesAnswer(req, res, (cp) => cp.change(req.user.id, req.params.id, req.body || {})));
+router.delete('/chat-places/:id', requireAuth, (req, res) => chatPlacesAnswer(req, res, (cp) => cp.remove(req.user.id, req.params.id)));
+router.post('/chat-places/:id/test', requireAuth, (req, res) => chatPlacesAnswer(req, res, (cp) => cp.test(req.user.id, req.params.id)));
 
 // ── GET /oauth/:platform/start — begin authorization (opened in a popup)
 router.get('/oauth/:platform/start', requireAuth, async (req, res) => {

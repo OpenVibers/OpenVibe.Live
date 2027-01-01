@@ -3794,10 +3794,21 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .gl-one-acct.is-connect_again { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
 .gl-one-acct.is-connect_again .gl-one-acct-state { color: var(--text-primary); }
 .gl-one-go { text-decoration: none; }
-@media (pointer: coarse) { .gl-one-go { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; } }
+@media (pointer: coarse) { .gl-one-go, .gl-one-off { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; } }
 @media (prefers-reduced-motion: reduce) { .gl-one-chev { transition: none; } }
 /* One title everywhere: the switch, then what each platform said about the last title or category. */
-.gl-one-title { display: grid; gap: 6px; padding-top: 4px; border-top: 1px solid var(--border); min-width: 0; }
+.gl-one-chat, .gl-one-title, .gl-one-ban { display: grid; gap: 6px; padding-top: 4px; border-top: 1px solid var(--border); min-width: 0; }
+.gl-one-also { display: grid; gap: 6px; min-width: 0; }
+.gl-one-also-t { margin: 4px 0 0; font-size: .82rem; font-weight: 600; color: var(--text-primary); }
+.gl-one-place > .ovk-set-row, .gl-one-place-full { flex: 1 1 100%; min-width: 0; }
+.gl-one-place.is-connect_again { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
+.gl-one-place-form { display: grid; gap: 6px; }
+.gl-one-place-form .btn { justify-self: start; }
+.gl-one-steps { margin: 0; padding-left: 1.3em; }
+.gl-one-place-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+.gl-one-place-said:empty { display: none; }
+.gl-one-place-said.is-not { color: var(--text-primary); }
+@media (pointer: coarse) { .gl-one-place .form-input { min-height: 44px; } }
 .gl-one-said { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .gl-one-said-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 44px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 10px; font-size: .82rem; min-width: 0; }
 .gl-one-said-row.is-not { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
