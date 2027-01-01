@@ -312,7 +312,7 @@ async function checkCard(page, width) {
             await wait(next, '!!window.__heldNext');
             assert.equal(await next.evaluate(count(0)), true, 'nothing is shown while the first glimpse is still filling');
             assert.equal(await next.evaluate('advanceFixtureTimer()'), true);
-            await wait(next, count(4) + ' && !!document.querySelector("#home-feed-glimpse-list .ovfd-glimpse-more")');
+            await wait(next, count(3) + ' && !!document.querySelector("#home-feed-glimpse-list .ovfd-glimpse-more")');
             const shown = () => next.evaluate(`(() => {
                 const section = document.getElementById('home-feed-glimpse'), box = document.getElementById('home-feed-glimpse-list');
                 const buttons = [...box.querySelectorAll('.ovfd-glimpse-more')];
@@ -324,8 +324,8 @@ async function checkCard(page, width) {
             })()`);
             const first = await shown();
             const { target, sideways, ...rest } = first;
-            assert.deepEqual(rest, { hidden: false, ready: true, titles: expectedTitles.slice(0, 4), skeletons: 0, buttons: ['Open the feed'] },
-                theme + ': the cards that came stay, with Open the feed');
+            assert.deepEqual(rest, { hidden: false, ready: true, titles: expectedTitles.slice(0, 3), skeletons: 0, buttons: ['Open the feed'] },
+                theme + ': a whole row of the cards that came stays, with Open the feed');
             assert.ok(target >= 44 && !sideways, theme + ': 44 px target, no sideways scroll');
             await next.evaluate('endHoldNext()');
             await next.evaluate('new Promise(resolve => setTimeout(resolve, 500))');

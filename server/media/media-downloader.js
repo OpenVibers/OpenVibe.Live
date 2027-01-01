@@ -441,7 +441,18 @@ async function extractStreamUrl(url) {
  * Download media to a local file for buffered playback.
  * Returns the file path on success.
  */
+const runningDownloads = new Map();
 async function downloadToFile(url, maxDurationSeconds = 600) {
+    // The existing cache is keyed by URL, so join the first preparation before inspecting its file.
+    const running = runningDownloads.get(url);
+    if (running) return running;
+    const job = Promise.resolve().then(() => downloadFile(url, maxDurationSeconds));
+    runningDownloads.set(url, job);
+    try { return await job; }
+    finally { runningDownloads.delete(url); }
+}
+
+async function downloadFile(url, maxDurationSeconds) {
     const hash = crypto.createHash('sha256').update(url).digest('hex').slice(0, 16);
     const ext = 'mp4';
     const filePath = path.join(CACHE_DIR, `${hash}.${ext}`);
