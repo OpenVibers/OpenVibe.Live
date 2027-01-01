@@ -1786,7 +1786,7 @@ async function start() {
 
     // 8. Start stale stream heartbeat cleanup (every 60 seconds)
     let heartbeatCleanupRunning = false;
-    // Browser and WHIP streams with no media for 30 minutes end (server/streaming/dead-air.js).
+    // Browser, WHIP, OBS and JSMPEG streams with no media for 30 minutes end (server/streaming/dead-air.js).
     const deadAir = require('./streaming/dead-air').createDeadAir({ limitMs: Math.max(5, Number(process.env.LIVE_DEAD_AIR_MINUTES) || 30) * 60 * 1000 });
     /** Everything a stream that is gone needs: ended, its recording finalized, its bridges, restreams and room closed. */
     async function endGoneStream(stream, reason) {
@@ -1811,7 +1811,7 @@ async function start() {
         broadcastServer.endStream(stream.id);
         const user = await db.getUserById(stream.user_id);
         if (stream.protocol === 'jsmpeg' && user) {
-            jsmpegRelay.destroyChannel(user.stream_key);
+            jsmpegRelay.destroyChannel(stream.managed_stream_key || user.stream_key);   // a slot's relay has the slot's key
         } else if (stream.protocol === 'webrtc') {
             webrtcSFU.closeRoom(`stream-${stream.id}`);
         }
@@ -1837,24 +1837,27 @@ async function start() {
                 await endGoneStream(stream, 'heartbeat_lost');
             }
 
-            // Dead air (server/streaming/dead-air.js): a browser or WHIP stream whose page heartbeats while its
-            // producers receive nothing ends like a stale stream, and the streamer is told why.
-            const browserLive = await db.all(`SELECT id, user_id, protocol FROM streams WHERE is_live = 1 AND protocol IN ('webrtc', 'browser', 'screen')`);
-            deadAir.keep(new Set(browserLive.map((x) => x.id)));
-            for (const stream of browserLive) {
+            // Dead air (server/streaming/dead-air.js): a browser, WHIP, OBS or JSMPEG stream that receives nothing ends
+            // like a stale stream (a silent OBS has its connection closed first), and the streamer is told why.
+            const measured = await db.all(`SELECT s.id, s.user_id, s.protocol, m.stream_key AS managed_stream_key FROM streams s
+                LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
+                WHERE s.is_live = 1 AND s.protocol IN ('webrtc', 'browser', 'screen', 'rtmp', 'jsmpeg')`);
+            await require('./streaming/dead-air').sweep(measured, {
+                deadAir, sfu: webrtcSFU, rtmp: rtmpServer, jsmpeg: jsmpegRelay, streamKeyOf: getStreamKey,
                 // A WebRTC session OpenRestream holds (a robot's camera, Live #1114) never reaches this SFU: it has no
                 // producer bytes here at all, and was ended as dead air after a few minutes (11-30, the owner's robot, twice).
                 // OpenRestream ends a publisher that goes silent itself (its media watchdog), and the mirror ends the row.
-                if (await require('./openre/mirror').hasLiveSession(stream.id)) continue;
-                if (!deadAir.observe(stream.id, await webrtcSFU.producerBytes(`stream-${stream.id}`))) continue;
-                console.log(`[Heartbeat] Ending stream ${stream.id}: no video or audio for ${Math.round(deadAir.limitMs / 60000)} minutes (dead air)`);
-                await endGoneStream(stream, 'dead_air');
-                require('./utils/notify').pushNotification({
-                    user_id: stream.user_id, type: 'STREAM_SUMMARY', category: 'stream', title: 'Your stream was ended',
-                    message: `No video or audio reached OpenVibe for ${Math.round(deadAir.limitMs / 60000)} minutes, so your stream was ended and its recording saved. Go live again whenever you are ready.`,
-                    url: 'https://openvibe.live/broadcast',
-                });
-            }
+                held: (stream) => require('./openre/mirror').hasLiveSession(stream.id),
+                end: async (stream) => {
+                    console.log(`[Heartbeat] Ending stream ${stream.id}: no video or audio for ${Math.round(deadAir.limitMs / 60000)} minutes (dead air)`);
+                    await endGoneStream(stream, 'dead_air');
+                    require('./utils/notify').pushNotification({
+                        user_id: stream.user_id, type: 'STREAM_SUMMARY', category: 'stream', title: 'Your stream was ended',
+                        message: `No video or audio reached OpenVibe for ${Math.round(deadAir.limitMs / 60000)} minutes, so your stream was ended and its recording saved. Go live again whenever you are ready.`,
+                        url: 'https://openvibe.live/broadcast',
+                    });
+                },
+            });
 
             // Also finalize recordings whose stream already ended (finalize was never called)
             try {

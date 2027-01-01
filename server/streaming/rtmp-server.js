@@ -307,6 +307,7 @@ class RTMPServer extends EventEmitter {
                 connectedAt: new Date().toISOString(),
                 heartbeatTimer,
                 recordingReady: publisher.recordingReady,
+                mediaFlow: publisher.flow,   // when its media last came (first-media.js): the recorder and dead air read it
                 publicationCurrent: publisher.isCurrent,
                 publicationId: randomUUID(),
                 streamPath,
@@ -356,8 +357,10 @@ class RTMPServer extends EventEmitter {
                 }
 
                 // Not ended yet: the same key may publish again within the grace and carry on this stream (a blip, an
-                // encoder reconnecting). Ended after it, at the publisher's last heartbeat.
+                // encoder reconnecting). Ended after it, at the publisher's last heartbeat. Closed by Live (dead air):
+                // its stream is being ended, nothing is held.
                 this.activeStreams.delete(streamKey);
+                if (info.closedByLive) return;
                 this.resumeGrace.hold(streamKey, { streamId: info.streamId, userId: info.userId, streamKey });
                 console.log(`[RTMP] Publisher left stream ${info.streamId} (${maskKey(streamKey)}): kept ${Math.round(RTMP_RESUME_GRACE_MS / 1000)} s for a reconnect`);
             } else {
@@ -418,9 +421,30 @@ class RTMPServer extends EventEmitter {
             && info.publicationId === publicationId && info.publicationCurrent?.() === true;
     }
 
+    /** The connected publisher of a stream ({ streamKey, info }), or null. */
+    publisherOf(streamId) {
+        for (const [streamKey, info] of this.activeStreams) {
+            if (Number(info.streamId) === Number(streamId)) return { streamKey, info };
+        }
+        return null;
+    }
+
+    /**
+     * Close a stream's RTMP connection (dead air: connected, sending nothing), so OBS shows it is no longer connected.
+     * The caller ends the stream: no reconnect grace is kept for it. → true when a connection was closed.
+     */
+    closePublisher(streamId) {
+        const found = this.publisherOf(streamId);
+        const session = found && this.nms?.getSession?.(found.info.sessionId);
+        if (!session) return false;
+        found.info.closedByLive = true;
+        session.stop();   // donePublish, then the socket is destroyed
+        return true;
+    }
+
     getActiveStreams() {
         return Array.from(this.activeStreams.entries()).map(([key, info]) => {
-            const { publicationId, publicationCurrent, streamPath, ...visible } = info;
+            const { publicationId, publicationCurrent, streamPath, mediaFlow, closedByLive, ...visible } = info;
             return { streamKey: key, ...visible, heartbeatActive: !!info.heartbeatTimer };
         });
     }

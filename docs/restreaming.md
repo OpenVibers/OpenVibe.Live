@@ -91,7 +91,7 @@ whatever was created (PlainTransports, the SDP file) is closed.
 | OBS stops (RTMP `donePublish`) | `index.js` `rtmpServer.on('unpublish')` | restreams, chat relays, AI bots |
 | WHIP session ends | `whip-handler.js` `endActiveWhipStream` | restreams, chat relays, AI bots, room |
 | No heartbeat for 5 min | `index.js` stale sweep | chat relays, AI bots, restreams, room |
-| No video or audio for 30 min, page still open (dead air, `LIVE_DEAD_AIR_MINUTES`) | `index.js` stale sweep + `streaming/dead-air.js` (the SFU room's producer bytes, read each minute); the streamer gets a notification | the same as a stale stream |
+| No video or audio for 30 min, page or OBS still connected (dead air, `LIVE_DEAD_AIR_MINUTES`) | `index.js` stale sweep + `streaming/dead-air.js` (read each minute: the SFU room's producer bytes, a connected OBS's media messages, the JSMPEG relay's last bytes); a silent OBS has its connection closed; the streamer gets a notification | the same as a stale stream |
 | Admin force-end | `DELETE /api/admin/streams/:id` | restreams, chat relays, AI bots, room, SFU room, voice channel |
 
 ## Dashboard

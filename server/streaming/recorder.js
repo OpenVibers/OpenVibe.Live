@@ -58,6 +58,9 @@ class StreamRecorder {
         // streamId → the part a roll is waiting to start (it found nothing to record yet): the next start takes its number.
         this._pendingParts = new Map();
         this._jsmpegStarts = new Set();   // stream keys whose first-media start is settling
+        // streamId → () => boolean: a publisher still connected that sent nothing lately, so the heal made no part. The
+        // 15 s check asks it again and heals at once when media is back (checkActiveRecordings).
+        this._awaitingMedia = new Map();
         this._mpegtsMissingUntil = 0;     // a Media without /ingest/mpegts is asked again after this (no VOD shell a minute)
     }
 
@@ -1100,7 +1103,7 @@ class StreamRecorder {
                 try { await this.startRecording(sid, proto, {}, { mode }); }
                 catch (e) { console.warn(`[VOD] heal failed for stream ${sid}:`, e.message); }
             } else if (proto === 'rtmp') {
-                let streamKey, stillWanted;
+                let streamKey, stillWanted, flow;
                 try {
                     const rtmp = require('./rtmp-server');
                     if (rtmp && rtmp.activeStreams) {
@@ -1108,12 +1111,22 @@ class StreamRecorder {
                             if (info?.streamId === sid && info.recordingReady?.()) {
                                 streamKey = key;
                                 stillWanted = info.recordingReady;
+                                flow = info.mediaFlow;
                                 break;
                             }
                         }
                     }
                 } catch { /* */ }
-                if (!streamKey) continue; // Gone or its picture/timeout gate has not opened yet.
+                if (!streamKey) { this._awaitingMedia.delete(sid); continue; } // Gone or its picture/timeout gate has not opened yet.
+                // Connected but sending nothing (12-31): Media would record only the server's cached last seconds, a new
+                // part every read timeout. None until media comes again; the 15 s check looks for it.
+                const { mediaFlowing } = require('./first-media');
+                if (flow && !mediaFlowing(flow)) {
+                    if (!this._awaitingMedia.has(sid)) console.log(`[VOD] No media from RTMP stream ${sid} for ${require('./first-media').MEDIA_FRESH_MS / 1000} s: no new part until it sends again`);
+                    this._awaitingMedia.set(sid, () => mediaFlowing(flow) && stillWanted());
+                    continue;
+                }
+                this._awaitingMedia.delete(sid);
                 this._healAttempts.set(sid, now);
                 console.log(`[VOD] Auto-healing RTMP recording for live stream ${sid} (mode: ${mode})`);
                 try { await this.startRecording(sid, 'rtmp', { streamKey }, { mode, stillWanted }); }
@@ -1122,7 +1135,13 @@ class StreamRecorder {
                 const relay = require('./jsmpeg-relay');
                 let streamKey = stream.managed_stream_key;
                 if (!streamKey) { try { streamKey = (await db.getUserById(stream.user_id))?.stream_key; } catch { /* */ } }
-                if (!streamKey || !relay.recordingSources(streamKey)) continue;   // no publisher sending right now
+                if (!streamKey || !relay.recordingSources(streamKey)) {   // no publisher sending right now
+                    // A channel whose publisher stopped sending: the 15 s check heals when it sends again.
+                    if (streamKey && relay.channels?.has(streamKey)) this._awaitingMedia.set(sid, () => !!relay.recordingSources(streamKey));
+                    else this._awaitingMedia.delete(sid);
+                    continue;
+                }
+                this._awaitingMedia.delete(sid);
                 relay.recordingObserved(streamKey, true, modeAskedAt);
                 this._healAttempts.set(sid, now);
                 console.log(`[VOD] Auto-healing JSMPEG recording for live stream ${sid} (mode: ${mode})`);
@@ -1134,6 +1153,7 @@ class StreamRecorder {
         const liveIds = new Set(streams.map(s => s.id));
         for (const id of Array.from(this._healAttempts.keys())) if (!liveIds.has(id)) this._healAttempts.delete(id);
         for (const id of Array.from(this._pendingParts.keys())) if (!liveIds.has(id)) this._pendingParts.delete(id);
+        for (const id of Array.from(this._awaitingMedia.keys())) if (!liveIds.has(id)) this._awaitingMedia.delete(id);
     }
 
     /**
@@ -1164,7 +1184,13 @@ class StreamRecorder {
             this._healAttempts.delete(sid);
             resumed.push(sid);
         }
-        if (resumed.length) await this.reconcileLiveRecordings();
+        // A publisher that sent nothing for a while and sends again gets its next part now, not at the 45 s heal.
+        let back = false;
+        for (const [sid, flowing] of this._awaitingMedia) {
+            if (this.activeRecordings.has(sid)) { this._awaitingMedia.delete(sid); continue; }
+            try { if (flowing()) { back = true; this._healAttempts.delete(sid); } } catch { this._awaitingMedia.delete(sid); }
+        }
+        if (resumed.length || back) await this.reconcileLiveRecordings();
         return resumed;
     }
 

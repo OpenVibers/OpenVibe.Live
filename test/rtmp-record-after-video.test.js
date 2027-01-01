@@ -132,8 +132,9 @@ console.warn = (...args) => warnings.push(args.join(' '));
     await until(() => pulled.length === 1, 'a genuine picture did not start the pull');
     assert.deepEqual(pulled, [{ id: 'fixture-1', url: 'rtmp://127.0.0.1:1935/live/video-first' }]);
     assert.equal(made[0].meta.mode, 'vod');
-    assert.equal(Object.hasOwn(a.session, 'rtmpHandler'), false, 'both observers are finished after the picture');
+    assert.equal(rtmp.activeStreams.get('video-first').mediaFlow.count, 2, 'the watch goes on and counts media (flow): one sound, one picture');
     close(a);
+    assert.equal(Object.hasOwn(a.session, 'rtmpHandler'), false, 'the observer is finished when the publisher leaves');
 
     // A real picture can also arrive while the stream lookup is still pending; do not miss it or wait 20 seconds.
     const slowSetup = defer();
