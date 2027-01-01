@@ -830,6 +830,31 @@ router.get('/accounts', requireAuth, async (req, res) => {
     }
 });
 
+// ── GET/PUT /one-title — One title everywhere (server/openre/one-title.js), the person's own switch beside their
+// accounts: { one_title: null } while it cannot be shown (off on a server, restreams not on OpenRestream), else
+// { on, platforms, last, away }: what each platform said the last time. PUT { on } switches it.
+router.get('/one-title', requireAuth, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    if (req.authSource === 'api_token') return res.json({ one_title: null });
+    try {
+        res.json({ one_title: await require('../openre/one-title').stateOf(req.user.id) });
+    } catch (err) {
+        console.warn(`[OneTitle] not read for user ${req.user.id}: ${err.message}`);
+        res.json({ one_title: null });
+    }
+});
+router.put('/one-title', requireAuth, async (req, res) => {
+    if (req.authSource === 'api_token') return res.status(403).json({ error: 'Switch this on the Go live page.' });
+    if (!req.body || typeof req.body.on !== 'boolean') return res.status(400).json({ error: 'on is true or false' });
+    try {
+        res.json({ one_title: await require('../openre/one-title').setOn(req.user.id, req.body.on) });
+    } catch (err) {
+        if (err.code === 'one_title.off' || err.code === 'one_title.away') return res.status(503).json({ error: err.message, code: err.code });
+        console.warn(`[OneTitle] not switched for user ${req.user.id}: ${err.message}`);
+        res.status(500).json({ error: 'Could not save that. Try again.' });
+    }
+});
+
 // ── /live-post — "Post when I go live" (server/openre/live-post.js): the person's Mastodon, Bluesky and Nostr on
 // OpenRestream, asked in their name. GET { live_post: null } while there is nothing to show (off there, not set up here,
 // away): the page then draws no row. PUT /live-post/:place { on, words?, at_end? }; POST /live-post/nostr { bunker }: the

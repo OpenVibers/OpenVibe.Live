@@ -2474,8 +2474,12 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
 
         // A new title goes to Twitch, YouTube and Kick where the slot switched it on, each on its own (server/profiles-elsewhere):
         // the owner's own edit only (by), never staff's, whom the page editor does not let change it there either.
+        // One title everywhere (server/openre/one-title.js) takes the category with it, as the streamer picked it.
+        const picked = hasOwn(req.body, 'category') ? fields.category : undefined;
         if (hasOwn(req.body, 'title') && fields.title) {
-            require('../profiles-elsewhere').keepTitle(updated, fields.title, { by: req.user.id }).catch((err) => console.warn('[PagesElsewhere] title:', err.message));
+            require('../profiles-elsewhere').keepTitle(updated, fields.title, { by: req.user.id, category: picked }).catch((err) => console.warn('[PagesElsewhere] title:', err.message));
+        } else if (picked) {
+            require('../openre/one-title').send(updated, { category: picked }, { by: req.user.id }).catch((err) => console.warn('[OneTitle]', err.message));
         }
 
         res.json({ managed_stream: updated });
@@ -3049,6 +3053,9 @@ async function createGoLive(req, managedStream, { title, description, category, 
     );
 
     const stream = await attachBroadcastDevice(await db.getStreamById(streamId));
+    // Going live: the title and category the streamer gave, to Twitch and Kick when One title is on (only what is new).
+    require('../openre/one-title').send(managedStream, { title: title || managedStream.title, category: streamCategory }, { by: req.user.id, again: true })
+        .catch((err) => console.warn('[OneTitle]', err.message));
     chatRelayService.startForStream(stream).catch((relayErr) => {
         console.warn(`[ChatRelay] Failed to start relay for stream ${streamId}:`, relayErr.message);
     });
@@ -3125,6 +3132,10 @@ router.put('/:id', requireAuth, async (req, res) => {
         }
 
         const updated = await db.getStreamById(req.params.id);
+        if ((title || category) && stream.managed_stream_id && require('../openre/openre-client').enabled()) {
+            const slot = await db.getManagedStreamById(stream.managed_stream_id);
+            require('../openre/one-title').send(slot, { title, category }, { by: req.user.id }).catch((err) => console.warn('[OneTitle]', err.message));
+        }
         res.json({ stream: updated });
     } catch (err) {
         console.error('[Streaming]', err.message);
