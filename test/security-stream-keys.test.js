@@ -7,7 +7,7 @@
  * public-serializers.test.js and security-redaction.test.js), enough to publish to someone's slot
  * over RTMP or WHIP. Those tests pin the endpoints that leaked. This one covers the class: it seeds
  * a streamer whose every credential is a sentinel (account key, a Live slot key, an OpenRestream slot's
- * rotated Live key, a restream key and SRT passphrase, RobotStreamer / platform / PowerChat tokens,
+ * rotated Live key, a restream key and SRT passphrase, platform / PowerChat tokens,
  * AI keys and an API token hash), boots the real server as a
  * restore-drill instance (test/security-crawl.js), and requests EVERY GET route Express knows,
  * plus the SPA pages, as five other people: anonymous, a viewer, another streamer, a global mod and
@@ -34,7 +34,6 @@ const K = {
     slotOpenre: 'c3'.repeat(20),
     restreamKey: 'restream-sentinel-key-e5e5e5e5',
     srtPassphrase: 'srt-sentinel-passphrase-e6e6',
-    rsToken: 'robotstreamer-sentinel-token-f6f6',
     platformAccess: 'platform-sentinel-access-a7a7',
     platformRefresh: 'platform-sentinel-refresh-b8b8',
     powerchatAccess: 'powerchat-sentinel-access-c8c8',
@@ -76,7 +75,6 @@ const SEED = `(async () => {
     await db.run("UPDATE streams SET last_heartbeat = ov_now(), viewer_count = 3 WHERE id = ?", [live]);
     await db.createRestreamDestination(owner, { platform: 'custom', name: 'Mirror', server_url: 'srt://ingest.example.test:9000', stream_key: K.restreamKey, srt_passphrase: K.srtPassphrase, managed_stream_id: slot });
     const ins = (sql, args) => db.getDb().prepare(sql).run(...args);
-    await ins('INSERT INTO robotstreamer_integrations (user_id, enabled, token, robot_id, owner_id, stream_name, owner_name) VALUES (?, 1, ?, ?, ?, ?, ?)', [owner, K.rsToken, 'r1', 'o1', 'keyowner', 'keyowner']);
     await ins("INSERT INTO platform_connections (user_id, platform, platform_user_id, platform_username, access_token, refresh_token) VALUES (?, 'twitch', 't1', 'keyowner', ?, ?)", [owner, K.platformAccess, K.platformRefresh]);
     await ins('INSERT INTO powerchat_connections (user_id, powerchat_username, powerchat_user_id, access_token, refresh_token) VALUES (?, ?, ?, ?, ?)', [owner, 'keyowner', 'p1', K.powerchatAccess, K.powerchatRefresh]);
     await ins('INSERT INTO ai_chatbot_configs (user_id, enabled, api_token) VALUES (?, 1, ?)', [owner, K.aiBotToken]);
