@@ -205,9 +205,15 @@ const touch = (p, type, x, y) => p.send('Input.dispatchTouchEvent', { type, touc
             // A thumb on a key, sliding: the key holds, nothing scrolls, the picture stays.
             const right = f.pad.keys.find((k) => k.k === 'right');
             const x = f.frame.left + right.x + right.w / 2, y = f.frame.top + right.y + right.h / 2;
-            await touch(p, 'touchStart', x, y);
+            // Chrome sends a touch into the frame once it knows where the frame lies, a moment after the page does (on a busy
+            // machine the first one went to the page, 12-31): the thumb lands again until the key has it, then it slides.
+            await h.eventually(async () => {
+                await touch(p, 'touchStart', x, y); await new Promise((r) => setTimeout(r, 150));
+                if ((await p.evaluate('facts()')).held.includes('right')) return;
+                await touch(p, 'touchEnd'); assert.fail('the key took the thumb');
+            }, { timeout: 15000, every: 50 });
             for (let i = 1; i <= 4; i++) await touch(p, 'touchMove', x, y - i * 40);
-            const holding = await h.eventually(async () => { const g = await p.evaluate('facts()'); assert.ok(g.held.includes('right'), 'the key took the thumb'); return g; }, { timeout: 5000, every: 25 });
+            const holding = await p.evaluate('facts()');
             await shot(p, `${name}-held`);
             await touch(p, 'touchEnd');
             assert.ok(holding.scrollY === 0 && holding.layoutScroll === f.layoutScroll, `${name}: nothing scrolls under a held key`);
