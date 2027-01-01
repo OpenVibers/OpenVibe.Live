@@ -10,6 +10,8 @@
  *                             { places: [{ place, name, state, handle, on, words, at_end, at_end_choices, message, connect, last }] }
  *   set(userId, place, b)   PUT /api/v1/live-post/:place { on, words?, at_end? }, then placesOf again
  *   nostr(userId, bunker)   POST /api/v1/live-post/nostr { bunker }, then placesOf again
+ * When that second read fails, the change is there all the same: they answer SAVED (the route says { saved: true }), never
+ * the read's "Nothing changed", and the page keeps what the person chose.
  * connect: { url, asks: 'server' | 'handle' } for Mastodon and Bluesky (OpenRestream's own /live-post/<place>/connect, the
  * page adds ?server= or ?handle= and &next=), { bunker: true } for Nostr (the page posts the address here).
  * A refusal is a LivePostError with a status and plain words.
@@ -93,6 +95,19 @@ async function placesOf(userId) {
     return places.length ? { places } : null;
 }
 
+/** A change OpenRestream took whose fresh read did not come back. */
+const SAVED = Object.freeze({ saved: true });
+
+/** What the places have now, after a change OpenRestream took: SAVED when that read fails, for the change stands. */
+async function after(userId) {
+    try {
+        return await placesOf(userId);
+    } catch (err) {
+        console.warn(`[OpenRe.Stream] live post saved, not read again for user ${userId}: ${err.message}`);
+        return SAVED;
+    }
+}
+
 async function mine(userId) {
     const subject = await subjectOf(userId);
     if (!subject) throw new LivePostError(404, 'Posting when you go live is not on right now.', 'live_post.off');
@@ -113,14 +128,14 @@ async function set(userId, place, b = {}) {
         body.at_end = b.at_end;
     }
     await ask('PUT', `/api/v1/live-post/${place}`, body, await mine(userId));
-    return await placesOf(userId);
+    return await after(userId);
 }
 
 async function nostr(userId, bunker) {
     const address = typeof bunker === 'string' ? bunker.trim() : '';
     if (!/^bunker:\/\/\S+$/.test(address) || address.length > 2000) throw new LivePostError(400, 'Paste the bunker:// address from your Nostr signer.');
     await ask('POST', '/api/v1/live-post/nostr', { bunker: address }, await mine(userId));
-    return await placesOf(userId);
+    return await after(userId);
 }
 
-module.exports = { placesOf, set, nostr, LivePostError, PLACES };
+module.exports = { placesOf, set, nostr, LivePostError, PLACES, SAVED };

@@ -105,6 +105,22 @@ let server;
     ], 'only the switch, the words and the end go there');
     assert.deepStrictEqual([r.body.live_post.places[0].on, r.body.live_post.places[0].words, r.body.live_post.places[0].at_end], [true, 'Live now!', 'delete']);
 
+    // Taken there, but the read after it fails: the change stands, so never "Nothing changed" (the page keeps the switch).
+    const readPlaces = there['GET /api/v1/live-post'];
+    there['GET /api/v1/live-post'] = problem(0, null);
+    asked.length = 0;
+    r = await call('PUT', '/live-post/mastodon', { on: false });
+    assert.deepStrictEqual([r.status, r.body], [200, { live_post: null, saved: true }], 'saved there, not read again');
+    assert.deepStrictEqual(asked.map((a) => [a.method, a.path]), [['PUT', '/api/v1/live-post/mastodon'], ['GET', '/api/v1/live-post']]);
+    assert.strictEqual(places.mastodon.on, false, 'the change landed there');
+    there['PUT /api/v1/live-post/mastodon'] = problem(503, 'x');
+    r = await call('PUT', '/live-post/mastodon', { on: true });
+    assert.deepStrictEqual([r.status, r.body.code], [502, 'live_post.away'], 'the write itself refused: that one did not change');
+    assert.match(r.body.error, /Nothing changed/);
+    there['PUT /api/v1/live-post/mastodon'] = (b) => { Object.assign(places.mastodon, b); return places.mastodon; };
+    await call('PUT', '/live-post/mastodon', { on: true });
+    there['GET /api/v1/live-post'] = readPlaces;
+
     // Refused here before OpenRestream is asked: no switch, too many words, an end that is not one, no such place.
     asked.length = 0;
     for (const [path, body, status] of [['/live-post/mastodon', { words: 'x' }, 400], ['/live-post/mastodon', { on: true, words: 'x'.repeat(251) }, 400],
@@ -163,6 +179,30 @@ let server;
     assert.strictEqual(ore.dests.size, before + 1);
     const live = await db.get('SELECT stream_key FROM restream_destinations WHERE id = ?', [r.body.destination.id]);
     assert.ok(!live || !live.stream_key, 'no key kept on Live\'s side either');
+
+    // Start (and Retry) of it during a stream, before OpenRestream's first fill: it goes to OpenRestream, which fills the
+    // key from the account; with the account needing connecting again it is refused in plain words, and nothing starts.
+    const feed = require('../server/openre/live-feed');
+    feed.start = async () => 'fed';
+    const chan = await db.getChannelByUserId(userId);
+    const streamId = Number((await db.createStream({ user_id: userId, channel_id: chan.id, managed_stream_id: slotId, title: 'On', protocol: 'webrtc' })).lastInsertRowid);
+    await db.run('UPDATE streams SET is_live = 1 WHERE id = ?', [streamId]);
+    const keyless = r.body.destination.id;
+    const there1 = [...ore.dests.values()].find((d) => d.name === 'Second Twitch').id;
+    let go = await call('POST', `/destinations/${keyless}/start`, { streamId });
+    assert.deepStrictEqual([go.status, go.body.ok, go.body.status], [200, true, 'starting'], JSON.stringify(go.body));
+    assert.ok(ore.calls.some((c) => c.start === there1), 'started at OpenRestream, which fills its key');
+    there['GET /api/v1/accounts'] = { accounts: [{ ...accounts[0], state: 'connect_again', can: [] }, ...accounts.slice(1)] };
+    const starts = ore.calls.filter((c) => c.start).length;
+    go = await call('POST', `/destinations/${keyless}/start`, { streamId });
+    assert.deepStrictEqual([go.status, go.body.code], [400, 'restream.key_needed'], 'no key, and no account to give one');
+    assert.match(go.body.error, /^Paste the stream key\. Or connect your Twitch account/);
+    assert.strictEqual(ore.calls.filter((c) => c.start).length, starts, 'nothing started');
+    // Its place can still be renamed and turned off without its key (the edit form's empty key keeps it so).
+    const renamed = await call('PUT', `/destinations/${keyless}`, { name: 'Twitch two', enabled: false });
+    assert.deepStrictEqual([renamed.status, renamed.body.destination.name, renamed.body.destination.enabled, renamed.body.destination.has_key], [200, 'Twitch two', 0, false]);
+    await db.run('UPDATE streams SET is_live = 0 WHERE id = ?', [streamId]);
+    there['GET /api/v1/accounts'] = { accounts };
 
     for (const [platform, why] of [['kick', 'connected, but not for video'], ['youtube', 'connected on Live only']]) {
         r = await add(platform);

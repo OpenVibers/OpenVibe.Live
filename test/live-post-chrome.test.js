@@ -55,12 +55,13 @@ const part = section(workspace, '/* ── One chat everywhere, and your account
 
     let accounts = null;
     let places = null;   // OpenRestream's live-post places; null: OPENRE_LIVE_POST off (404)
+    let readFails = false;   // the read after a change does not come back (the change is taken all the same)
     const sent = [];
     const notFound = () => Object.assign(new Error('off'), { status: 404, code: 'openre.not_found' });
     client.request = async (method, p, opts = {}) => {
         if (`${method} ${p}` === 'GET /api/v1/accounts') { if (!accounts) throw notFound(); return { accounts }; }
         if (!places) throw notFound();
-        if (`${method} ${p}` === 'GET /api/v1/live-post') return { places, recent: [] };
+        if (`${method} ${p}` === 'GET /api/v1/live-post') { if (readFails) throw Object.assign(new Error('away'), { status: 503 }); return { places, recent: [] }; }
         sent.push({ method, path: p, body: opts.body });
         if (method === 'PUT') { const x = places.find((q) => p.endsWith(`/${q.place}`)); Object.assign(x, opts.body); return x; }
         if (p === '/api/v1/live-post/nostr') { Object.assign(places[2], { state: 'connected', handle: 'npub1qy…x9z4' }); return places[2]; }
@@ -222,6 +223,18 @@ window.drawn = (async () => { await _wsLoadRestreamDests(${slotId}); await windo
             const on = await pic('post-on');
             assert.equal(on.sideways, false);
 
+            // Switched off there, but the read after it fails: it stays off on screen, with no "Nothing changed".
+            readFails = true;
+            const toasts = await p.evaluate('window.toasts.length');
+            await p.evaluate('document.getElementById("gl-post-mastodon").click()');
+            await h.eventually(async () => assert.deepEqual(sent.pop(), { method: 'PUT', path: '/api/v1/live-post/mastodon', body: { on: false } }));
+            await h.eventually(async () => assert.equal(await p.evaluate('!!document.getElementById("gl-post-words-mastodon")'), false, 'off: no words, no end'));
+            readFails = false;
+            assert.deepEqual(await p.evaluate('[document.getElementById("gl-post-mastodon").checked, document.getElementById("gl-post-mastodon").disabled, window.toasts.length]'),
+                [false, false, toasts], 'the switch stays where it was put, and nothing says it failed');
+            assert.match(await p.evaluate('document.querySelector("#gl-post > summary").innerText'), /Off/);
+            assert.equal(places[0].on, false, 'switched off there');
+
             // Nostr: the bunker address goes to Live's server, which passes it on; connected, still off.
             await p.evaluate('document.getElementById("gl-post-ask-nostr").value = "bunker://ab12?relay=wss://relay.example&secret=s"; document.querySelector("[data-place=nostr] .gl-one-go").click()');
             await h.eventually(async () => assert.deepEqual(sent.pop(), { method: 'POST', path: '/api/v1/live-post/nostr', body: { bunker: 'bunker://ab12?relay=wss://relay.example&secret=s' } }));
@@ -279,6 +292,22 @@ window.drawn = (async () => { await _wsLoadRestreamDests(${slotId}); await windo
             const made = ore.calls.filter((c) => c.add).pop();
             assert.deepEqual([made.body.name, 'stream_key' in made.body], ['Twitch two', false]);
             assert.equal((await pic('keyless-card')).sideways, false);
+        });
+        // Its account needs connecting again: the place is still renamed and turned off without its key (empty keeps it so).
+        accounts = [{ ...accounts[0], state: 'connect_again', can: [] }, accounts[1]];
+        await visit('/?part=1', 390, 'paper', async (p) => {
+            await p.evaluate('_wsEditRestreamDest(_wsRestreamDests.find((d) => d.name === "Twitch two").id)');
+            assert.deepEqual(await p.evaluate(`[document.getElementById("ws-rs-stream-key").value, document.getElementById("ws-rs-stream-key").placeholder,
+                document.querySelector(".ws-rs-key-by")?.innerText.replace(/\\s+/g, " ").trim(), document.getElementById("ws-rs-save").disabled]`),
+            ['', 'No key saved — leave blank to keep it so', 'Or connect Twitch, and the key comes by itself. Connect again', false], 'Save without a key');
+            await p.evaluate(`const n = document.getElementById("ws-rs-name"); n.value = "Twitch renamed"; n.dispatchEvent(new Event("input", { bubbles: true }));
+                document.getElementById("ws-rs-enabled").click(); document.getElementById("ws-rs-save").click()`);
+            await h.eventually(async () => {
+                const u = ore.calls.filter((c) => c.update).pop();
+                assert.ok(u && u.body.name === 'Twitch renamed' && u.body.enabled === false, JSON.stringify(u));
+                assert.equal('stream_key' in u.body, false, 'no key sent: none is kept');
+            });
+            await h.eventually(async () => assert.match(await p.evaluate('document.getElementById("bc-ws-restream-list").innerText'), /Twitch renamed/));
         });
         say(`live-post-chrome: ok (${views.length} views off and on)`);
     } finally {

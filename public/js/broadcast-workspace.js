@@ -5199,7 +5199,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
                 </div>
                 <div class="form-group">
                     <label id="ws-rs-stream-key-label" for="ws-rs-stream-key">Stream Key</label>
-                    <input type="password" id="ws-rs-stream-key" class="form-input form-input-sm" value="" placeholder="${existing?.has_key || existing?.stream_key ? 'Key saved — leave blank to keep it' : 'Paste stream key'}" autocomplete="off">
+                    <input type="password" id="ws-rs-stream-key" class="form-input form-input-sm" value="" placeholder="${existing?.has_key || existing?.stream_key ? 'Key saved — leave blank to keep it' : (isEdit ? 'No key saved — leave blank to keep it so' : 'Paste stream key')}" autocomplete="off">
                 </div>
                 <div id="ws-rs-srt-fields" class="bc-ws-row" style="display:none;gap:8px">
                     <div class="form-group" style="flex:1;margin:0">
@@ -5304,7 +5304,9 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     };
     let saving = false;
     const syncSave = () => {
-        const hasKey = field('ws-rs-stream-key').value.trim() || existing?.has_key || existing?.stream_key || field('ws-rs-stream-key').dataset.byAccount === '1';
+        // Editing, an empty key keeps what is saved (PUT leaves it out), a place without a key included: renaming or
+        // turning one off never asks for the key it was made without, even when its account needs connecting again.
+        const hasKey = isEdit || field('ws-rs-stream-key').value.trim() || field('ws-rs-stream-key').dataset.byAccount === '1';
         const ready = !!(field('ws-rs-name').value.trim() && field('ws-rs-server-url').value.trim() && hasKey);
         save.disabled = saving || _wsState.selectedId !== slot || !ready;
     };
@@ -5984,7 +5986,8 @@ async function _glPostConnect(p, input, go) {
     }
     go.disabled = true;
     try {
-        _glPostTake(await api('/restream/live-post/nostr', { method: 'POST', body: { bunker: value } }));
+        const r = await api('/restream/live-post/nostr', { method: 'POST', body: { bunker: value } });
+        _glPostTake(r && r.saved && !r.live_post ? _glPostKept('nostr', { state: 'connected', message: null, connect: null }) : r);
         toast('Nostr is connected. Switch it on to post there.', 'success');
     } catch (e) {
         toast((e && e.message) || 'Could not connect Nostr. Try again.', 'error');
@@ -5997,7 +6000,7 @@ async function _glPostSave(place, body, input) {
     input.disabled = true;
     try {
         const r = await api(`/restream/live-post/${place}`, { method: 'PUT', body });
-        if (seq === _glPostSeq) _glPostTake(r, input.id);
+        if (seq === _glPostSeq) _glPostTake(r && r.saved && !r.live_post ? _glPostKept(place, body) : r, input.id);
     } catch (e) {
         toast((e && e.message) || 'Could not save that. Try again.', 'error');
         if (input.type === 'checkbox') input.checked = !input.checked;
@@ -6008,6 +6011,13 @@ async function _glPostSave(place, body, input) {
     } finally {
         input.disabled = false;
     }
+}
+
+/** Saved there, but not read again ({ saved: true }): the places as shown, with this change in them. */
+function _glPostKept(place, change) {
+    const post = _glOne.post;
+    if (!post) return null;
+    return { live_post: { ...post, places: post.places.map((p) => (p.place === place ? { ...p, ...change } : p)) } };
 }
 
 function _glPostTake(r, focusId) {
