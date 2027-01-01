@@ -397,7 +397,7 @@ function rewriteHtml(html, themed = true) {
  * styled) and its scripts after the core scripts (so they have run before the router does). Every
  * other route's code stays out of the document until someone navigates there.
  */
-// The server inlines this small, self-contained fit after the headline, before the first paint. The later
+// The server puts this small, self-contained fit in the home's head, to run in the first frame, before the first paint. The later
 // app-home.js fit uses the same sizes, ruler styles and line-height test, and can still remeasure on font/width
 // or copy changes. Put every candidate in one ruler before reading, so there is no layout per size.
 function firstFit() {
@@ -472,10 +472,12 @@ function renderRoute(html, urlPath) {
         out = out.slice(0, start) + body + out.slice(end + '<!--/ov:fragment-->'.length);
         out = out.replace(`data-fragment="${frag}">`, `data-fragment="${frag}" data-fragment-loaded="1">`);
     }
-    // Only the first home document needs the parser-time fit (the later client fit handles soft visits). The words may
-    // be filled by the SEO renderer after this; the script measures the actual line when the browser parses it.
-    if (names.includes('home')) out = out.replace('<!--ov:hero-first-fit-->', () =>
-        `<script>(${firstFit.toString()})();</script>`);
+    // Only the first home document needs the first-frame fit (the later client fit handles soft visits). The words may
+    // be filled by the SEO renderer after this; the fit measures the actual line in the first frame, which waits for the
+    // blocking stylesheets and for #live-count (the hero read whole). It is registered above every stylesheet: an inline
+    // script after one holds the parser until it arrives. Other routes lose the mark.
+    out = out.replace('<!--ov:hero-first-fit-->', () => names.includes('home')
+        ? `<script data-ov-first-fit>requestAnimationFrame(${firstFit.toString()});</script>` : '');
     // The network's footer, printed for this path (server/web/site-footer.js): every page carries every site's link.
     return siteFooter.fill(activePage(out, names, reg), urlPath);
 }

@@ -24,11 +24,15 @@ const rendered = assets.renderRoute(read('public/index.html'), '/');
 const begin = rendered.indexOf('<div class="hero-content">'), end = rendered.indexOf('<div class="hero-cta"', begin);
 assert.ok(begin >= 0 && end > begin, 'actual server-inlined hero');
 const heroTop = rendered.slice(begin, end);
+// The fit the server registers in the home's head, above every stylesheet, as production has it.
+const fitAt = rendered.indexOf('<script data-ov-first-fit>'), headEnd = rendered.indexOf('</head>');
+assert.ok(fitAt >= 0 && fitAt < headEnd && fitAt < rendered.indexOf('<link rel="stylesheet"'), 'the fit is in the head, above every stylesheet');
+const fit = rendered.slice(fitAt, rendered.indexOf('</script>', fitAt) + '</script>'.length);
 const themes = theme => Object.entries(BUILTIN_THEMES.find(t => t.id === theme).variables).map(([k,v])=>k+':'+v).join(';');
 const page = (theme, fixture) => {
     const content=fixture==='authored'?heroTop:heroTop.replace('id="hero-tagline-static"','id="hero-tagline-static" class="is-standby" aria-hidden="true"')
         .replace('id="hero-tagline-generated" hidden','id="hero-tagline-generated"').replace('id="hero-rotate"></span>', `id="hero-rotate">${fixture === 'short' ? 'study walk explorers' : 'weekend astronomy clubs with handheld telescopes'}</span>`);
-    return `<!doctype html><html lang="en" data-ov-motion="off" style="${themes(theme)};color-scheme:${theme==='paper'?'light':'dark'}"><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; media-src 'none'; connect-src 'none'; form-action 'none'"><link rel="stylesheet" href="/css/style.core.css"><link rel="stylesheet" href="/css/features/home.core.css"><style>body{margin:0;font:16px 'DejaVu Sans',sans-serif}</style></head><body><section id="page-home" class="page active"><div class="container"><div class="hero">${content}<div id="below-marker" style="height:44px"></div></div></div></div></section><script src="/parts.js"></script></body></html>`;
+    return `<!doctype html><html lang="en" data-ov-motion="off" style="${themes(theme)};color-scheme:${theme==='paper'?'light':'dark'}"><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; media-src 'none'; connect-src 'none'; form-action 'none'">${fit}<link rel="stylesheet" href="/css/style.core.css"><link rel="stylesheet" href="/css/features/home.core.css"><style>body{margin:0;font:16px 'DejaVu Sans',sans-serif}</style></head><body><section id="page-home" class="page active"><div class="container"><div class="hero">${content}<div id="below-marker" style="height:44px"></div></div></div></div></section><script src="/parts.js"></script></body></html>`;
 };
 const server=http.createServer((req,res)=>{
     const u=new URL(req.url,'http://127.0.0.1');
