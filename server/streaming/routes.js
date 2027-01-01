@@ -2398,6 +2398,8 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
             return ['unlisted', 'private'].includes(vis) ? vis : 'public';
         };
         if (hasOwn(req.body, 'unlisted')) fields.unlisted = !!cleanBooleanFlag(req.body.unlisted);
+        // Who came from where (migration 0111): counts each place once a minute while live; off to begin with.
+        if (hasOwn(req.body, 'where_from')) fields.where_from = !!cleanBooleanFlag(req.body.where_from);
         // An unlisted slot keeps its name, and one with none is named, in the write itself (db.updateManagedStream): a
         // check here would read the slot as it was before a save running beside this one named it.
         if (hasOwn(req.body, 'default_vod_visibility')) fields.default_vod_visibility = slotVisibility(req.body.default_vod_visibility);
