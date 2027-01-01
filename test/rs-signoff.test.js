@@ -80,8 +80,12 @@ async function fakeRobotStreamer() {
             robot.pages++;
             const robotId = JSON.parse(body).robot_id;
             // On RobotStreamer last_online moves every 30 s while the robot shows online; here it is now.
-            const entry = { robot_id: robotId, status: robot.online ? 'online' : 'offline', last_online: Math.floor((robot.online ? Date.now() : robot.lastOnline) / 1000) };
-            const answer = () => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ rtc_sfu: { host: '127.0.0.1', port: sfu.address().port }, robots: [{ robots: [entry] }] })); };
+            // The shape it answers (12-31): last_online beside the list, in microseconds; the list holds who is on air or was
+            // lately (robot.listed false: in no list, as a robot long offline).
+            const entry = { robot_id: robotId, robot_name: 'A robot', status: robot.online ? 'online' : 'offline', viewers: 0, video_type: 'webrtc' };
+            const last = robot.noTicks ? null : new Date(robot.online ? Date.now() : robot.lastOnline).toISOString().replace('Z', '000Z');
+            const answer = () => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ rtc_sfu: { host: '127.0.0.1', port: sfu.address().port }, status: true, last_online: last,
+                title_data: { owner_id: '9', owner_name: 'alex', robot_id: robotId, robot_name: 'A robot' }, robots: robot.listed === false ? [] : [{ robots: [entry] }] })); };
             if (robot.pageDelayMs) setTimeout(answer, robot.pageDelayMs); else answer();
         });
     });
@@ -110,7 +114,7 @@ async function until(what, fn, ms = 15000) {
     const drill = require('../server/drill');
     relay._sfu = { ready: false, closePlainConsumer() {} };   // no SFU of ours: a start fails, as before its source comes
     relay._sourceLiveOverride = async () => true;
-    Object.assign(signoff.times, { firstMs: 40, again: [60, 80, 100, 120, 140, 160], viewMs: 250, holdMs: 250 });
+    Object.assign(signoff.times, { firstMs: 40, again: [60, 80, 100, 120, 140, 160], viewMs: 250, holdMs: 250, goneMs: 55 });
 
     await raw.prepare("INSERT INTO users (id, username, display_name, email, password_hash, role) OVERRIDING SYSTEM VALUE VALUES (901, 'rsbye', 'rsbye', 'rsbye@x', 'x', 'streamer')").run();
     const slot = async (slug) => Number((await raw.prepare('INSERT INTO managed_streams (user_id, slug, title, stream_key) VALUES (901, ?, ?, ?) RETURNING id').run(slug, slug, `key-${slug}`)).lastInsertRowid);
@@ -119,7 +123,7 @@ async function until(what, fn, ms = 15000) {
     const endedAt = async (id) => (await raw.prepare('SELECT passthrough_ended_at FROM robotstreamer_integrations WHERE id = ?').get(id)).passthrough_ended_at;
     const before = (robotId) => ({ robotId, token: `tok-${robotId}`, userId: 901, endedAt: Date.now() - 120000 });
     const produced = () => fake.calls.filter((c) => c.method === 'produce').length;
-    const reset = () => { fake.calls.length = 0; Object.assign(fake.robot, { online: true, lose: 0, sender: false, pages: 0, pageDelayMs: 0 }); };
+    const reset = () => { fake.calls.length = 0; Object.assign(fake.robot, { online: true, lose: 0, sender: false, pages: 0, pageDelayMs: 0, listed: true, noTicks: false, lastOnline: Date.now() }); };
     let streamIds = 100;
     /** A go-live for this robot, as robotstreamer-service starts it; its session is then taken away again. */
     const goLive = async (robotId) => {
@@ -172,6 +176,23 @@ async function until(what, fn, ms = 15000) {
             await until('done', async () => signoff.jobs.size === 0 && (await endedAt(id)) == null);
             assert.equal(fake.calls.length, 0, 'no line to the video server');
             assert.equal(signoff.noteFor(901), null);
+        }
+
+        // ── In no list: offline by its ticks, and nothing to tell the streamer when the page says nothing at all ──
+        {
+            reset(); fake.robot.online = false; fake.robot.listed = false; fake.robot.lastOnline = Date.now() - 10 * 60 * 1000;
+            await signoff.start({ ...before('36'), endedAt: Date.now() - 10 * 60 * 1000 }).done;
+            assert.equal(fake.robot.pages, 1, 'one look: no tick for ten minutes is offline');
+            assert.equal(fake.calls.length, 0);
+            reset(); fake.robot.listed = false; fake.robot.noTicks = true;
+            await signoff.start(before('37')).done;
+            assert.equal(fake.calls.length, 0, 'no sign-off on no answer');
+            assert.equal(signoff.noteFor(901), null, 'the streamer is not told something nobody knows');
+            reset(); fake.robot.listed = false;   // stuck and in no list: still freed
+            const job = signoff.start(before('38'));
+            await job.done;
+            assert.equal(job.tries, 1);
+            assert.equal(fake.robot.online, false);
         }
 
         // ── Stuck, nobody there: freed on the first try ─────────────────────────────────────────────────────

@@ -24,6 +24,7 @@ const times = {
     again: [150000, 300000, 600000, 1200000, 2400000, 2400000],   // the next look, growing with each try
     maxTries: 6,        // sign-offs again at most
     tickMs: 60000,      // last_online newer than our end by more than this: RobotStreamer still ticks
+    goneMs: 90000,      // no tick for this long (they come every 30 s): a robot its page no longer lists is offline
     viewMs: 5000,       // the viewer look
     holdMs: 10000,      // joined as the broadcaster this long, then closed
     recentMs: 24 * 60 * 60 * 1000,
@@ -161,7 +162,11 @@ async function look(job) {
         if (job.tries) log(job.robotId, `offline on RobotStreamer after ${job.tries} sign-off(s) again`);
         return 'offline';
     }
-    if (!online || !lastOnline || lastOnline - job.endedAt <= times.tickMs) return 'later';
+    if (!lastOnline) return 'later';
+    // No tick for a while: it is off, or about to be. The list names who is on air and who was lately, so a robot missing
+    // from it says nothing (measured 12-31: an offline robot is often in no list at all); its ticks do.
+    if (Date.now() - lastOnline > times.goneMs) return online === null ? 'offline' : 'later';
+    if (lastOnline - job.endedAt <= times.tickMs) return 'later';
     const sends = await someoneSends(job, page.rtc_sfu);
     if (job.cancelled) return 'cancelled';
     if (sends) { log(job.robotId, 'somebody else sends to this robot: left alone'); return 'sender'; }
@@ -191,8 +196,9 @@ async function run(job) {
         if (job.cancelled || step === 'cancelled') return drop(job);
         if (step === 'offline' || step === 'sender') return finish(job);
         if (step === 'gave-up' || (step === 'later' && ++job.misses > times.maxTries)) {
-            log(job.robotId, `RobotStreamer still shows this robot online after ${job.tries} sign-off(s) again: giving up`);
-            return finish(job, GAVE_UP);
+            // Never seen ticking after our end: nothing was wrong that we know of, so the streamer is told nothing.
+            log(job.robotId, job.tries ? `RobotStreamer still shows this robot online after ${job.tries} sign-off(s) again: giving up` : 'no clear answer from RobotStreamer: not asked again');
+            return finish(job, job.tries ? GAVE_UP : null);
         }
         if (step !== 'capacity') job.wait = againMs(job.tries + job.misses - 1);
     }
