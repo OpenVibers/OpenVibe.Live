@@ -4197,17 +4197,17 @@ function _dvrPreviewPaint(clientX, fingerY) {
         const lo = Math.max(box.left, wrapRect.left) - wrapRect.left + half;
         const hi = Math.min(box.right, wrapRect.right) - wrapRect.left - half;
         prev.style.left = `${Math.max(lo, Math.min(clientX - wrapRect.left, Math.max(lo, hi)))}px`;
-        if (dvrState.previewFingerY == null) return true;
+        const r = prev.getBoundingClientRect();
+        if (dvrState.previewFingerY == null) return r.top >= box.top + 2;
         // A finger covers the bar under it, and a fingertip is about 44 px across: the card ends 24 px above where it
         // touches, and fits in the player above that.
-        const r = prev.getBoundingClientRect();
         const raise = Math.max(0, r.bottom - (dvrState.previewFingerY - 24));
         if (raise) prev.style.bottom = `calc(100% + ${8 + Math.ceil(raise)}px)`;
         return r.top - raise >= box.top + 2;
     };
     prev.classList.remove('is-small', 'is-tight');
     prev.hidden = false;
-    // A phone's player is short: a smaller picture, else the time alone, rather than a card cut off by the player's top.
+    // A short player: a smaller picture, else the time alone, rather than a card cut off by the player's top.
     if (!place()) { prev.classList.add('is-small'); if (!place()) { prev.classList.replace('is-small', 'is-tight'); place(); } }
     const thumb = prev.querySelector('.dvr-preview-thumb');
     if (thumb && cell && cell.url) {
