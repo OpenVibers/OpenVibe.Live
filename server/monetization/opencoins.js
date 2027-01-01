@@ -141,10 +141,12 @@ class OpenCoins {
     async awardFollow(userId, streamerId) {
         if (!userId) return null;
 
-        // Check if user already got follow bonus for this streamer
+        // Check if user already got follow bonus for this streamer. The whole message must match:
+        // a pattern would let a bonus for streamer 12 count as one for streamer 1. Rows from before
+        // the follow key existed carry this same message, so they still count.
         const existing = await db.get(
-            `SELECT id FROM coin_transactions WHERE user_id = ? AND type = 'follow_bonus' AND message ILIKE '%streamer:' || ? || '%'`,
-            [userId, streamerId]
+            `SELECT id FROM coin_transactions WHERE user_id = ? AND type = 'follow_bonus' AND message = ?`,
+            [userId, `Followed streamer:${streamerId}`]
         );
         if (existing) return null;
         if (!streamerId || streamerId === userId) return null;
