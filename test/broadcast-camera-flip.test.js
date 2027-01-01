@@ -185,7 +185,7 @@ function fakeStream(tracks) {
             _getCameraFacingHint: (d) => (d && /front/.test(d.label) ? 'user' : 'environment'),
             getBroadcastFrameRate: () => 30,
             _getUserMediaWithTimeout: async (c) => { asked.push(c); order.push('new camera opened'); return fakeStream([fakeTrack('video', { deviceId: 'back', width: 720, height: 1280 })]); },
-            syncRobotStreamerTracks: async () => {}, _syncSfuProducerTracks: async () => {},
+            _syncSfuProducerTracks: async () => {},
             document: { getElementById: () => null },
             _detectBroadcastVerticalPreview: () => {}, attachLocalStreamRecoveryHandlers: () => {}, _warnDeviceMismatch: () => {}, _syncCameraSelectionUI: () => {},
             uploadVodRecording: async (id, opts) => { order.push(`segment closed (${id}, finalize ${opts.finalizeStream})`); ss.vodRecorder = null; },

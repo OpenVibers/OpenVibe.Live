@@ -81,7 +81,7 @@
         await new Promise((res, rej) => { ws.addEventListener('open', res, { once: true }); ws.addEventListener('error', () => rej(new Error('camera: socket failed')), { once: true }); });
         ws.addEventListener('close', (ev) => { if (!sess.closing && ev.code !== 4010 && ev.code !== 4011) retry(sess); });
         const send = (m) => ws.readyState === 1 && ws.send(JSON.stringify(m));
-        const mod = await loadRobotStreamerMediasoup();
+        const mod = await loadStudioMediasoup();
         const Device = mod.Device || mod.default?.Device;
         const device = new Device();
         send({ type: 'sfu-get-capabilities' });

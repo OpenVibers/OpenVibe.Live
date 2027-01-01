@@ -48,13 +48,6 @@
         document.head.appendChild(st);
     }
 
-    /** 12345 → "12,345"; big numbers keep the compact form the rest of the site uses. */
-    function format(n) {
-        n = Number(n) || 0;
-        if (n >= 1_000_000) return (n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1).replace(/\.0$/, '') + 'M';
-        if (n >= 100_000) return Math.round(n / 1000) + 'k';
-        return n.toLocaleString('en-US');
-    }
     const shapeOf = (text) => text.replace(/\d/g, '#');
 
     // Whether each number is on screen. A number nobody can see changes as plain text: rolling it would build its
@@ -102,7 +95,8 @@
     const rolls = new WeakMap();
 
     function apply(el, value, animate) {
-        if (!el) return;
+        const format = window.OVHomeHeroCopy?.board?.fmt;
+        if (!el || !format) return;   // leave the printed number until the shared formatter arrives
         ensure();
         el.classList.add('ovnum');
         if (io && !seen.has(el)) { seen.set(el, false); io.observe(el); }
@@ -141,6 +135,6 @@
     window.OVNum = {
         mount: (el, v) => apply(el, v, false),
         set: (el, v) => apply(el, v, true),
-        format,
+        get format() { return window.OVHomeHeroCopy?.board?.fmt; },
     };
 })();
