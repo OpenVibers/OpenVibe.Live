@@ -1084,8 +1084,10 @@ class StreamRecorder {
      * → true when the start waits for media
      */
     _awaitRtmpMedia(streamId, flow, stillWanted) {
+        // No publisher's flow to ask (a start without one): nothing to wait for, and first-media is not loaded for it.
+        if (!flow) { this._awaitingMedia.delete(streamId); return false; }
         const { mediaFlowing, MEDIA_FRESH_MS } = require('./first-media');
-        if (!flow || mediaFlowing(flow)) { this._awaitingMedia.delete(streamId); return false; }
+        if (mediaFlowing(flow)) { this._awaitingMedia.delete(streamId); return false; }
         if (!this._awaitingMedia.has(streamId)) console.log(`[VOD] No media from RTMP stream ${streamId} for ${MEDIA_FRESH_MS / 1000} s: no new part until it sends again`);
         this._awaitingMedia.set(streamId, () => mediaFlowing(flow) && stillWanted());
         return true;
