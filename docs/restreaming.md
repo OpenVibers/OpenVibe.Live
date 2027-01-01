@@ -104,6 +104,52 @@ The stream-slot settings form (`broadcast-workspace.js`) exposes per destination
 quality preset, video/audio bitrate, fps, x264 encoder speed, and for `srt://` URLs the latency
 and passphrase.
 
+## A person on OpenRestream
+
+For a person whose restreams go through OpenRestream (`LIVE_RESTREAM_BY`, `users.restream_by`:
+`server/openre/restream-by.js`), the Restream sheet, the Go live panel, the slot settings and every
+`/api/restream/*` route read and write their destinations at OpenRestream, as that person
+(`server/openre/destinations.js`, through `openvibe-sdk/openre`). The answers keep Live's shape: each
+destination keeps a number (`openre_destination_refs`: the id of the Live row it was moved from, or a
+new one), the key shows only its last four, and `/status` is the stream's outputs there in the words
+of Live's own status. Live's own switches of a destination (chat relay, keep the title, PowerChat)
+stay in that table, and what acts on them reads them there: the chat relay's bridges, keep the title
+and its error, the slot's linked account, and PowerChat's relay and count switches
+(`destinations.ownOf`). Live's old rows of a person who moved are read by none of them. Turning a destination on, or pressing Start, during a stream hands the stream's
+one feed over (`server/openre/live-feed.js`); the feed's plain transports are tagged
+`appData.openreFeed`, so a Live restart takes them back and no platform reconnects.
+
+A stream that comes in by RTMP (OBS) or JSMPEG goes there too: Live announces its loopback copy
+(`source: { kind: 'flv' | 'mpegts', url }`, the RTMP server's HTTP-FLV or the JSMPEG relay's MPEG-TS, the
+addresses Live's own restream reads) and OpenRestream reads it from there (it takes one only on the ports
+named in its `OPENRE_LIVE_FEED_SOURCES`). The url holds the stream key and is never logged or listed. When
+OpenRestream takes none, or the JSMPEG stream sends its sound to a second port, Live restreams the stream
+itself as before and only the log says so. After a Live restart the OBS stream's feed waits for OBS to
+reconnect and keeps the same session; a JSMPEG one is announced anew. A Start pressed while a feed still
+waits (OBS not connected yet, the studio's first producer) goes out once the feed is up.
+
+The viewer counts (`getExternalViewerCountsForUser`, `POST /viewer-counts`) and the channel page's
+"also live on" links read the person's destinations there and their outputs (`destinations.slotRows`,
+`channelView`), each answer kept 15 s so a busy channel page asks OpenRestream a few times a minute; a
+change through the tab is seen at once.
+
+### Moving everybody over
+
+OpenRestream's `scripts/migrate-from-live.js` copies the destinations; Live's half is
+`server/openre/move.js`. The owner runs the check before the switch with
+`POST /api/admin/openre/move-check` (`{}` is a dry run, `{ "apply": true }` moves): for every person with
+destinations it compares Live's rows with OpenRestream's field by field and answers numbers and user ids
+only. The same and not live: `restream_by = 'openre'`. Different: kept on `live` and listed by id, with
+the names of the fields that differed (`restream_moves`). Live now: left for the next run. While a
+person is moved, `/api/restream/*` waits and a move waits for the requests in flight, and a stream that
+starts waits for its owner's move, so a change lands on one side only and is never lost.
+
+The first three streams of each moved person are watched: 90 s after the feed, every destination Live
+would have started (on, auto start, a key, not paused) must be live there. If one is not, the person goes
+back by themselves: the feed stops and Live restreams from its kept rows at once. `GET
+/api/admin/openre/status` → `moves` lists who is kept, watched and back, and why. A person who went back
+is moved again only by hand.
+
 ## Your page there
 
 `server/profiles-elsewhere/` keeps your page on another site in step with what you set on OpenVibe.Live: one small
