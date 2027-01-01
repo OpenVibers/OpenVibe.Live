@@ -22,7 +22,7 @@ function _spSharedRowOn() {
     if (_spShared) return;
     const sp = _spShared = { gone: false, off: null, player: null, tl: null, key: '', zero: null, drawn: null };
     const core = (window.ov && ov.url) ? ov.url('/shared/ov-player-core.js') : '/shared/ov-player-core.js';
-    loadExternalScriptOnce(core).then(() => {
+    loadExternalScriptOnce(core, () => !!window.OVPlayer).then(() => {
         if (sp.gone) return;
         // A core that loads but brings no OVPlayer is a failed load: Live's row stays, and a later on starts over.
         if (!window.OVPlayer) return _spSharedRowOff();

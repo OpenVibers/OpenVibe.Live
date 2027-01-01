@@ -48,11 +48,12 @@ const html = '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta n
     + '<section id="page-channel" class="page active">' + fragment + '</section>'
     + '<script src="/shared/ov-timeline.js"></script><script src="/js/dvr-time.js"></script><script src="/js/stream-player.js"></script></body></html>';
 const SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900"><rect width="1600" height="900" fill="#468"/></svg>';
+let emptyCoreLoads = 0;
 const server = http.createServer((req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1');
     const type = (p) => (p.endsWith('.css') ? 'text/css' : p.endsWith('.svg') ? 'image/svg+xml' : 'application/javascript');
     if (u.pathname === '/') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); return res.end(html); }
-    if (u.pathname === '/empty-core.js') { res.writeHead(200, { 'content-type': type(u.pathname) }); return res.end('// a core with no OVPlayer'); }
+    if (u.pathname === '/empty-core.js') { emptyCoreLoads++; res.writeHead(200, { 'content-type': type(u.pathname) }); return res.end('// a core with no OVPlayer'); }
     if (u.pathname === '/frames/rec.svg') { res.writeHead(200, { 'content-type': type(u.pathname) }); return res.end(SVG); }
     if (/^\/shared\/[a-z-]+\.(js|css)$/.test(u.pathname) && fs.existsSync(path.join(SHARED, u.pathname.slice(8)))) {
         res.writeHead(200, { 'content-type': type(u.pathname) });
@@ -126,8 +127,10 @@ const inPage = [setup, session, bar].map((f) => `window.__${f.name} = ${f.toStri
             await p.evaluate(inPage);
             // empty core: a shared core that loads but brings no OVPlayer is a failed load. Live's row stays, and a later
             // on (here the next setup, with the real core) brings the shared row up.
+            // The failed load forgets its tag as well as its promise, so the same URL can be fetched again.
+            const emptyBefore = emptyCoreLoads;
             await p.evaluate(`window.ov = { url: (u) => (u === '/shared/ov-player-core.js' ? '/empty-core.js' : u) }; window.__setup(${START})`);
-            await h.eventually(async () => assert.ok(await p.evaluate('!!document.querySelector(\'script[src="/empty-core.js"]\') && _spShared === null'), `${W}: a core with no OVPlayer is a failed load`), { timeout: 5000, every: 50 });
+            await h.eventually(async () => assert.ok(emptyCoreLoads > emptyBefore && await p.evaluate('!document.querySelector(\'script[src="/empty-core.js"]\') && _spShared === null'), `${W}: a core with no OVPlayer is a failed load`), { timeout: 5000, every: 50 });
             assert.ok(await p.evaluate('!document.querySelector("#video-overlay .ov-player") && getComputedStyle(document.querySelector("#video-overlay > .video-controls")).display !== "none"'), `${W}: and Live's row stays`);
             await p.evaluate('delete window.ov; setupVideoControls()');
             let b;
