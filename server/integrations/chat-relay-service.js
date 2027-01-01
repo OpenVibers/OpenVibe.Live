@@ -131,13 +131,16 @@ class ChatRelayService {
         if (!stream?.id || !stream?.user_id) return;
 
         // Load destinations scoped to this stream's managed_stream_id (slot),
-        // falling back to all user destinations if stream has no slot
+        // falling back to all user destinations if stream has no slot. Read where the owner's
+        // destinations are: on OpenRestream for a person restreaming there, with Live's own
+        // switches (chat relay, channel) from its ref rows (server/openre/destinations.js).
+        const store = await require('../openre/destinations').forUser(stream.user_id);
         let destinations;
         if (stream.managed_stream_id) {
-            destinations = await db.getRestreamDestinationsByManagedStream(stream.managed_stream_id) || [];
+            destinations = await store.ofSlot(stream.managed_stream_id) || [];
         } else {
             // Legacy: un-slotted destinations only
-            const all = await db.getRestreamDestinationsByUserId(stream.user_id) || [];
+            const all = await store.ofUser(stream.user_id) || [];
             destinations = all.filter(d => !d.managed_stream_id);
         }
         for (const dest of destinations) {
@@ -270,7 +273,7 @@ class ChatRelayService {
         const liveStreams = await db.getLiveStreamsByUserId(userId) || [];
         if (!liveStreams.length) return;
 
-        const allDests = await db.getRestreamDestinationsByUserId(userId) || [];
+        const allDests = await (await require('../openre/destinations').forUser(userId)).ofUser(userId) || [];
 
         for (const stream of liveStreams) {
             // Filter destinations to those matching this stream's slot

@@ -166,8 +166,9 @@ function move(streamId, { sessionId } = {}) {
 /**
  * After Live (re)attaches to a media plane: the feed's tagged transports the plane still holds ({ roomId, transport,
  * info } each, info as createPlainConsumer's) are this process's feed again, on the same session there. A feed with a
- * kind missing is closed (the boot's resume announces it anew); one of a stream no longer live is closed and its
- * session there ended. A failed read closes it too: the resume decides then, as after a restart without a plane.
+ * kind missing is closed (the boot's resume announces it anew); one of a stream no longer live, or of a person whose
+ * restreams no longer go through OpenRestream, is closed and its session there ended. A failed read closes it too: the
+ * resume decides then, as after a restart without a plane.
  */
 async function adopt(carried = []) {
     const byStream = new Map();
@@ -191,6 +192,12 @@ async function adopt(carried = []) {
         const feed = { streamId: id, userId: stream && stream.user_id, slotId: stream && stream.managed_stream_id, roomId, subject, state: 'fed',
             sessionId, transports: parts.map(({ c }) => c.info), lastError: null, attempts: 0, since: Date.now(), timer: null };
         if (!stream || !stream.is_live || !subject) { close(); await endThere(feed, subject ? sessionId : null, 'stream_ended'); continue; }
+        // The person's restreams went back to Live meanwhile (LIVE_RESTREAM_BY set back, or restream_by 'live'): the boot's
+        // resume restreams the stream from Live, so this feed is closed and its session there ended, or both would
+        // publish to the same keys.
+        let by = 'live';
+        try { by = await require('./restream-by').restreamBy(stream.user_id); } catch { /* unread: as Live */ }
+        if (by !== 'openre') { close(); await endThere(feed, sessionId, 'feed_failed'); continue; }
         feeds.set(id, feed);
         console.log(`[OpenRe.Stream] stream ${id} feeds session ${sessionId} again after the restart (${kinds.join('+')}): the platforms stay connected`);
     }

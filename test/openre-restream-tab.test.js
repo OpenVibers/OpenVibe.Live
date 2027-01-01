@@ -51,7 +51,9 @@ let server;
     };
     // What differs by nature: when it was last changed, and how many ms of a pause are left at the moment of reading.
     const same = (list) => list.map(({ updated_at, cooldown_ms, ...d }) => ({ ...d, paused: cooldown_ms > 0 }));
-    const rowsBefore = (await db.getRestreamDestinationsByUserId(userId)).map((r) => JSON.stringify(r)).sort();
+    // Live's rows, but for what an edit of Live's own switches writes there too (the way back keeps them).
+    const kept = async () => (await db.getRestreamDestinationsByUserId(userId)).map(({ chat_relay, updated_at, revision, ...r }) => JSON.stringify(r)).sort();
+    const rowsBefore = await kept();
 
     // ── Before: Live's rows, as today ────────────────────────────────────────────────
     const before = await api('GET', `/destinations?managed_stream_id=${slotId}`);
@@ -61,7 +63,7 @@ let server;
     assert.strictEqual(ore.calls.length, 0, 'switch off: OpenRestream is not asked');
 
     // ── After: the person is on OpenRestream, their destinations moved there ─────────
-    await ore.move(slotId);
+    await ore.move(slotId, { failures: true });
     process.env.LIVE_RESTREAM_BY = 'person';
     await db.run("UPDATE users SET restream_by = 'openre' WHERE id = ?", [userId]);
     const after = await api('GET', `/destinations?managed_stream_id=${slotId}`);
@@ -97,7 +99,8 @@ let server;
     assert.deepStrictEqual([lan.status, lan.body.error], [400, 'That address is inside a private network. OpenRe.Stream cannot send there.'], 'OpenRestream\'s refusal, in its words');
     assert.strictEqual((await api('DELETE', `/destinations/${made.body.destination.id}`)).status, 200);
     assert.strictEqual((await api('GET', `/destinations?managed_stream_id=${slotId}`)).body.destinations.length, 6);
-    assert.deepStrictEqual((await db.getRestreamDestinationsByUserId(userId)).map((r) => JSON.stringify(r)).sort(), rowsBefore, 'Live\'s rows: not written');
+    assert.deepStrictEqual(await kept(), rowsBefore, 'Live\'s rows: nothing of OpenRestream\'s written');
+    assert.strictEqual(Number((await db.getRestreamDestinationById(ids.twitch)).chat_relay), 0, 'Live\'s own switch: on its row too, for the way back');
     quiet('  ✓ edits, new destinations and deletes go to OpenRestream in its fields');
 
     // ── During a stream: turning a destination on hands the feed over; Start and the status ──

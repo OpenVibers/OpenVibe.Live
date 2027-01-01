@@ -343,9 +343,10 @@ router.post('/destinations', requireAuth, async (req, res) => {
 
         // Auto-start chat relay if enabled on a live stream
         if (dest.chat_relay && dest.channel_url) {
-            try { chatRelayService.syncForUser(req.user.id); } catch (err) {
+            // It may read OpenRestream (a person restreaming there): a refusal there is a line in the log, never an unhandled one.
+            chatRelayService.syncForUser(req.user.id).catch((err) => {
                 console.warn('[ChatRelay] Sync after create failed:', err.message);
-            }
+            });
         }
 
         res.json({ destination: sanitizeDest(dest) });

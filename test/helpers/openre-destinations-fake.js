@@ -81,8 +81,12 @@ function install() {
         ofSession: async (sessionId) => outputs.filter((o) => o.session_id === sessionId),
     };
 
-    /** A Live slot's rows moved there as OpenRestream's migration does (scripts/migrate-from-live.js): the same fields. */
-    async function move(slotId) {
+    /**
+     * A Live slot's rows moved there as OpenRestream's migration does (its server/migrate-live.js input): the same
+     * settings, and none of Live's run state (failures, pause, last error). `failures`: and the same failures recorded
+     * there since (the Restream tab's tests draw a paused destination on both sides).
+     */
+    async function move(slotId, { failures = false } = {}) {
         const streamId = `str_${slotId}`;
         defs.set(Number(slotId), streamId);
         for (const r of await db.getRestreamDestinationsByManagedStream(slotId)) {
@@ -91,8 +95,9 @@ function install() {
                 id, stream_id: streamId, platform: r.platform, name: r.name, server_url: r.server_url, key: r.stream_key, pass: r.srt_passphrase,
                 srt_latency_ms: r.srt_latency_ms, enabled: !!r.enabled, auto_start: !!r.auto_start, quality_preset: r.quality_preset,
                 custom_video_bitrate: r.custom_video_bitrate, custom_audio_bitrate: r.custom_audio_bitrate, custom_fps: r.custom_fps,
-                custom_encoder_preset: r.custom_encoder_preset, consecutive_failures: r.consecutive_failures, cooldown_until: iso(r.cooldown_until),
-                last_error: r.last_error, last_failed_at: iso(r.last_failed_at), created_at: at(), updated_at: at(),
+                custom_encoder_preset: r.custom_encoder_preset, created_at: at(), updated_at: at(),
+                ...(failures ? { consecutive_failures: r.consecutive_failures, cooldown_until: iso(r.cooldown_until),
+                    last_error: r.last_error, last_failed_at: iso(r.last_failed_at) } : {}),
             });
         }
     }

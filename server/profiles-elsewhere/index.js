@@ -204,8 +204,8 @@ function check({ site: name, field, value }) {
 }
 
 /**
- * A title the streamer saved on OpenVibe, to each other site switched on for the slot (restream_destinations
- * keep_title, off to begin with). by: who set it. Only the slot's owner's own title (theirs, or their Auto title)
+ * A title the streamer saved on OpenVibe, to each other site switched on for the slot (the destination's
+ * keep_title, off to begin with; on OpenRestream for a person restreaming there: server/openre/destinations.js). by: who set it. Only the slot's owner's own title (theirs, or their Auto title)
  * goes there: staff who edit someone's slot change it on OpenVibe, never on the streamer's account elsewhere, which
  * the page editor does not let them change either. Each site alone: its result is written on its own row (page_error, null when it
  * took it), and one failing stops no other.
@@ -213,12 +213,12 @@ function check({ site: name, field, value }) {
  */
 const titleTurn = new Map();   // slot → the newest keepTitle call: an older one still looking up its link stands down
 async function keepTitle(slot, title, { by } = {}) {
-    const db = require('../db/database');
     const text = String(title || '').trim();
     if (!slot?.id || !slot.user_id || !text || by == null || Number(by) !== Number(slot.user_id)) return [];
     const turn = (titleTurn.get(slot.id) || 0) + 1;
     titleTurn.set(slot.id, turn);
-    const rows = (await db.getRestreamDestinationsForSlot(slot.user_id, slot.id) || [])
+    const store = await require('../openre/destinations').forUser(slot.user_id);
+    const rows = (await store.forSlot(slot.user_id, slot.id) || [])
         .filter(d => Number(d.keep_title) === 1 && d.connection_id != null && Object.hasOwn(SITES, d.platform));
     return Promise.all(rows.map(async (d) => {
         const site = SITES[d.platform];
@@ -234,7 +234,7 @@ async function keepTitle(slot, title, { by } = {}) {
             // No YouTube broadcast yet is not a failure: going live makes one with the slot's title.
             if (err?.code !== 'no-broadcast') error = String(err?.message || err).slice(0, 300);
         }
-        try { await db.setRestreamDestinationPageError(d.id, error); } catch { /* the row shows the last one */ }
+        try { await store.setPageError(d, error); } catch { /* the row shows the last one */ }
         return { platform: d.platform, destination_id: d.id, error };
     }));
 }

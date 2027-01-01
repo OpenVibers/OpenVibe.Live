@@ -42,6 +42,9 @@ let server;
     const { userId, slotId, ids } = await fake.person();
     // A stream with two destinations: YouTube (linked, keeps the title) and Twitch (chat relay, high quality).
     await db.run('DELETE FROM restream_destinations WHERE user_id = ? AND id NOT IN (?, ?)', [userId, ids.youtube, ids.twitch]);
+    // An old error on a Live row is Live's run state, not a setting: OpenRestream's migration does not copy it (its
+    // server/migrate-live.js input), and the two sides are the same without it.
+    await db.run("UPDATE restream_destinations SET last_error = 'Twitch refused the stream key (403 Forbidden)' WHERE id = ?", [ids.twitch]);
     const other = async (id, { live = false } = {}) => {
         await d.prepare(`INSERT INTO users (id, username, display_name, password_hash) OVERRIDING SYSTEM VALUE VALUES (${id}, 'u${id}', 'U', 'x')`).run();
         await d.prepare(`INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (${id}, 'network', '${id}', 'usr_01J00000000000000000000${id}')`).run();
@@ -155,6 +158,7 @@ let server;
     const twitchThere = [...ore.dests.values()].find((x) => x.stream_id === `str_${slotId}` && x.platform === 'twitch');
     assert.strictEqual(twitchThere.quality_preset, 'ultra', 'the change made during the move is on OpenRestream, where the person now is');
     assert.strictEqual(Number((await db.get('SELECT chat_relay FROM openre_destination_refs WHERE id = ?', [ids.twitch])).chat_relay), 0, 'Live\'s own field too');
+    assert.strictEqual(Number((await db.getRestreamDestinationById(ids.twitch)).chat_relay), 0, 'and on Live\'s row of the same number, for the way back');
     const outs = ore.outputs.filter((o) => o.session_id === feed.sessionOf(streamId));
     assert.deepStrictEqual([outs.length, outs.every((o) => o.state === 'live'), byLive.length], [2, true, 0], 'both destinations live there; Live started no FFmpeg');
     assert.ok(move._watching.has(streamId), 'the first stream is watched');
@@ -176,6 +180,7 @@ let server;
     assert.ok(ended.some(([, reason]) => reason === 'feed_failed'), 'its session there ends');
     assert.strictEqual(await move.look(second, userId), null, 'sent back once');
     assert.deepStrictEqual(byLive.map(([s, id]) => [s, id]).sort(), [[second, ids.youtube], [second, ids.twitch]].sort(), 'Live restreams both again, from its kept rows');
+    assert.strictEqual(Number((await db.getRestreamDestinationById(ids.twitch)).chat_relay), 0, 'with the chat relay the person turned off while there');
     const status = await api('GET', '/api/admin/openre/status', null, 950).catch(() => null);
     assert.strictEqual(status.status, 401, 'not a person: no status');
     await d.prepare("INSERT INTO users (id, username, display_name, password_hash, role) OVERRIDING SYSTEM VALUE VALUES (950, 'admin', 'Admin', 'x', 'admin'), (951, 'owner', 'Owner', 'x', 'admin')").run();

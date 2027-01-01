@@ -8,10 +8,14 @@
  * below. Both answer Live's row shape, so restream-routes.js sanitizeDest and the pages see no difference:
  *   id               the number a page names it by (openre_destination_refs): the Live row it was moved from when
  *                    exactly one matches (same slot, platform, name, address, the key's last four), else a new number
- *                    from restream_destinations' own sequence. Nothing else reads Live's old rows.
+ *                    from restream_destinations' own sequence.
  *   stream_key       only its last four: OpenRestream never gives a key back (a key is write-only there).
  *   Live's own       the chat relay switch and channel, keep the title, PowerChat's switches and the linked account
- *                    stay in the ref row: they are features of Live, not of OpenRestream.
+ *                    stay in the ref row: they are features of Live, not of OpenRestream. A change of them is written to
+ *                    the Live row of the same number too (when there is one), so the way back (move.js look(), or
+ *                    LIVE_RESTREAM_BY set back) finds them as the person last set them. Their readers (the chat relay,
+ *                    keep the title, the linked account, PowerChat) read them through forUser() or ownOf(), never
+ *                    from Live's rows alone.
  * statusOf(stream) is restream-manager getStreamStatus for the stream's outputs there; start() hands the stream's one
  * feed over first (live-feed.js) when it is not yet, so a destination turned on during a stream goes live.
  */
@@ -106,7 +110,13 @@ function split(fields) {
 }
 async function saveOwn(ref, own) {
     const keys = Object.keys(own);
-    if (keys.length) await db.run(`UPDATE openre_destination_refs SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`, [...keys.map((k) => own[k]), ref.id]);
+    if (!keys.length) return;
+    const set = keys.map((k) => `${k} = ?`).join(', ');
+    const values = keys.map((k) => own[k]);
+    await db.run(`UPDATE openre_destination_refs SET ${set} WHERE id = ?`, [...values, ref.id]);
+    // The Live row it was moved from: the same number, the same person (a number made here has no row there).
+    await db.run(`UPDATE restream_destinations SET ${set}, updated_at = ov_now(), revision = revision + 1 WHERE id = ? AND user_id = ?`,
+        [...values, ref.id, ref.user_id]);
 }
 
 // Output id → the attempt number Live's pages order runs by (restream-manager's own counter: one order per boot).
@@ -200,8 +210,11 @@ function storeFor(userId, subject) {
             await db.run('DELETE FROM openre_destination_refs WHERE id = ?', [hit.ref.id]);
         },
         clearCooldown: async () => {},   // OpenRestream lifts it itself on a Start (outputs.startDestination)
-        setPageError: async (dest, text) => db.run('UPDATE openre_destination_refs SET page_error = ? WHERE id = ? AND user_id = ?',
-            [text == null ? null : String(text).slice(0, 300), dest.id, userId]),
+        async setPageError(dest, text) {
+            const words = text == null ? null : String(text).slice(0, 300);
+            await db.run('UPDATE openre_destination_refs SET page_error = ? WHERE id = ? AND user_id = ?', [words, dest.id, userId]);
+            await db.run('UPDATE restream_destinations SET page_error = ? WHERE id = ? AND user_id = ?', [words, dest.id, userId]);   // as saveOwn
+        },
         /** Start: the stream's feed first (it may not have been handed over: nothing was on), then this output. */
         async start(dest, stream) {
             const hit = await find(dest.id);
@@ -264,4 +277,19 @@ async function forUser(userId) {
     return subject ? storeFor(Number(userId), subject) : live;
 }
 
-module.exports = { forUser, live, settings, sameRow, _defs: defs };
+/**
+ * Live's own fields of one destination by its number (PowerChat's relay and view-count switches, asked per line and per
+ * count): the ref row when its person's restreams go through OpenRestream, else Live's row. No call to OpenRestream.
+ */
+async function ownOf(destId) {
+    const id = Number(destId);
+    if (!Number.isSafeInteger(id) || id < 1) return null;
+    const by = require('./restream-by');
+    if (by.mode() !== 'live') {
+        const ref = await db.get('SELECT * FROM openre_destination_refs WHERE id = ?', [id]);
+        if (ref && await by.restreamBy(ref.user_id) === 'openre') return ref;
+    }
+    return db.get('SELECT * FROM restream_destinations WHERE id = ?', [id]);
+}
+
+module.exports = { forUser, ownOf, live, settings, sameRow, _defs: defs };

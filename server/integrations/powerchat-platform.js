@@ -169,8 +169,9 @@ async function channelRelayEnabled(channelUserId, streamId) {
 async function destRelayEnabled(destId) {
     if (!destId) return true;
     try {
-        const d = await db.get('SELECT powerchat_relay FROM restream_destinations WHERE id = ?', [destId]);
-        return !d || d.powerchat_relay !== 0;
+        // Live's own switch, where it is kept for the person (server/openre/destinations.js ownOf).
+        const d = await require('../openre/destinations').ownOf(destId);
+        return !d || Number(d.powerchat_relay) !== 0;
     } catch { return true; }
 }
 
@@ -463,8 +464,8 @@ async function totalViewersForStream(s) {
         const ext = await restreamManager.getExternalViewerCountsForUser(s.user_id, slotId);
         for (const b of ext.breakdown || []) {
             if (!b.count) continue;
-            const d = b.destId ? await db.get('SELECT powerchat_count_views FROM restream_destinations WHERE id = ?', [b.destId]) : null;
-            if (d && d.powerchat_count_views === 0) continue;
+            const d = b.destId ? await require('../openre/destinations').ownOf(b.destId) : null;
+            if (d && Number(d.powerchat_count_views) === 0) continue;
             total += b.count;
         }
     } catch { /* restream manager unavailable — OpenVibe count only */ }

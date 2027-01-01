@@ -79,7 +79,8 @@ const THERE = {
     custom_encoder_preset: (r, d) => [text(r.custom_encoder_preset), text(d.custom_encoder_preset)],
     srt_latency_ms: (r, d) => [num(r.srt_latency_ms), num(d.srt_latency_ms)],
     srt_passphrase: (r, d) => [Boolean(r.srt_passphrase), Boolean(d.has_srt_passphrase)],
-    last_error: (r, d) => [text(r.last_error), text(d.last_error)],
+    // Not Live's run state (last_error, failures, pause): OpenRestream's migration does not copy it, and a person's
+    // settings are the same without it.
 };
 // Live row → its ref (Live's own fields of a destination on OpenRestream), once the Restream tab made one.
 const OWN = {
