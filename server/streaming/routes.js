@@ -722,8 +722,6 @@ async function channelPage(req, res) {
             // This endpoint is public, so everyone gets the public projection; the owner reads keys
             // from /api/streams/managed/:id/profile.
             managed_streams: managedStreams.map(publicManagedStream),
-            // Always null now; the previous release's page still reads it (test/n-1.test.js), so it stays one release.
-            rs_restream: null,
             restream_links: restreamLinks,
             external_viewers: externalViewers,
             vods,
