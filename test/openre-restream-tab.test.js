@@ -99,7 +99,10 @@ let server;
     assert.deepStrictEqual([lan.status, lan.body.error], [400, 'That address is inside a private network. OpenRe.Stream cannot send there.'], 'OpenRestream\'s refusal, in its words');
     assert.strictEqual((await api('DELETE', `/destinations/${made.body.destination.id}`)).status, 200);
     assert.strictEqual((await api('GET', `/destinations?managed_stream_id=${slotId}`)).body.destinations.length, 6);
-    assert.deepStrictEqual(await kept(), rowsBefore, 'Live\'s rows: nothing of OpenRestream\'s written');
+    // Only the key typed in the tab (OpenRestream never gives it back), for the way back (way-back.js); the place made and
+    // removed here is gone from Live's rows too.
+    assert.deepStrictEqual(await kept(), rowsBefore.map((r) => r.replace('"stream_key":"fake-fake-fake-0077"', '"stream_key":"fake-fake-fake-0042"')).sort(),
+        'Live\'s rows: nothing else of OpenRestream\'s written');
     assert.strictEqual(Number((await db.getRestreamDestinationById(ids.twitch)).chat_relay), 0, 'Live\'s own switch: on its row too, for the way back');
     quiet('  ✓ edits, new destinations and deletes go to OpenRestream in its fields');
 
@@ -157,7 +160,7 @@ let server;
     // Somebody else still on Live: their rows, not OpenRestream.
     process.env.LIVE_RESTREAM_BY = 'live';
     const reads = ore.calls.length;
-    assert.strictEqual((await api('GET', `/destinations?managed_stream_id=${slotId}`)).body.destinations.length, 6, 'the way back: Live\'s rows, as they were');
+    assert.strictEqual((await api('GET', `/destinations?managed_stream_id=${slotId}`)).body.destinations.length, 5, 'the way back: Live\'s rows, as the tab left them (Kick removed there and here)');
     assert.strictEqual(ore.calls.length, reads);
     quiet('  ✓ the switch back reads Live\'s rows again, untouched');
 
