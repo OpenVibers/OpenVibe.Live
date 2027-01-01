@@ -409,6 +409,38 @@ async function broadcastUnderThePlane() {
         // Who is watching is known at once: the held player with its consumer counts before its page is back (the one
         // who left has no consumer and does not), and its page joining before it takes the transport back is not a second.
         assert.equal(broadcast.getViewerCount(5), 1, 'right after the attach the stream still has its one viewer, not 0');
+        // Only a held player that still watches counts, by the same test as one on its socket (_sfuViewerWatching): ICE
+        // that drops, DTLS not connected or its consumer closed take it out at once, and the studio's count is sent again
+        // then, not 30 s later at the time limit; back up, it counts again.
+        const counts = [], changed = [];
+        const studioWs = { readyState: 1, bufferedAmount: 0, send: (m) => { const x = JSON.parse(m); if (x.type === 'viewer-count') counts.push(x.count); } };
+        broadcast.rooms.set(5, { broadcaster: studioWs, viewers: new Map() });
+        const onChanged = (e) => { changed.push(`${e.roomId} ${e.role}`); broadcast._onHeldCountChanged(e); };
+        sfu.on('held-changed', onChanged);
+        const settle = () => new Promise((resolve) => setImmediate(resolve));
+        const stateTo = async (k, v) => {
+            viewerT[k] = v;
+            viewerT.emit(k === 'iceState' ? 'icestatechange' : 'dtlsstatechange', v);
+            await settle();
+            return [sfu.heldViewers('stream-5'), broadcast.getViewerCount(5)];
+        };
+        assert.deepEqual(await stateTo('iceState', 'disconnected'), [0, 0], 'a held player whose ICE dropped is not watching');
+        assert.deepEqual(await stateTo('iceState', 'completed'), [1, 1], 'its ICE back: watching again');
+        assert.deepEqual(await stateTo('dtlsState', 'connecting'), [0, 0], 'DTLS not connected: not watching');
+        assert.deepEqual(await stateTo('dtlsState', 'connected'), [1, 1], 'DTLS back: watching again');
+        consumer.closed = true;
+        consumer.observer.emit('close');
+        await settle();
+        assert.deepEqual([sfu.heldViewers('stream-5'), broadcast.getViewerCount(5)], [0, 0], 'its consumer closed: nothing to watch');
+        assert.deepEqual(counts, [0, 1, 0, 1, 0], 'the studio hears each change when it happens');
+        assert.equal(changed.length, 5, 'each state change of the held player is told');
+        assert.ok(changed.every((c) => c === 'stream-5 viewer'));
+        consumer.closed = false;
+        assert.equal(broadcast.getViewerCount(5), 1);
+        sfu.off('held-changed', onChanged);
+        broadcast.rooms.delete(5);
+        const bound = broadcast._bindSfuEvents.toString();
+        assert.ok(bound.includes("webrtcSFU.on('held-changed'") && bound.includes("webrtcSFU.on('held-released'"), 'Live recounts on both');
         const pageWs = { readyState: 1, bufferedAmount: 0, send() {} };
         broadcast.rooms.set(5, { broadcaster: null, viewers: new Map([['peer-1', pageWs]]) });
         broadcast.clients.set(pageWs, { role: 'viewer', streamId: 5, peerId: 'peer-1' });
@@ -429,6 +461,12 @@ async function broadcastUnderThePlane() {
         const viewer = sfu.claimTransport('stream-5', 'tv', keys.viewer, 'viewer', 'peer-1');
         assert.ok(viewer && viewer.transport === viewerT, 'its own key takes it back');
         assert.equal(sfu.heldViewers('stream-5'), 0, 'taken back, it counts on its socket, no longer as held');
+        const afterClaim = [];
+        const onAfterClaim = (e) => afterClaim.push(e);
+        sfu.on('held-changed', onAfterClaim);
+        viewerT.emit('icestatechange', 'connected');
+        sfu.off('held-changed', onAfterClaim);
+        assert.deepEqual(afterClaim, [], 'taken back, its state changes are its socket\'s to count, not told as held');
         assert.deepEqual(viewer.consumers.map((c) => c.id), ['c1']);
         assert.equal(room.consumers.get('c1').peerId, 'peer-1');
         assert.ok(room.transports.get('peer-1-tv') === viewerT, 'under the new socket\'s peer id');

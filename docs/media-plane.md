@@ -349,10 +349,13 @@ the plane. So the transports stay, and each page takes its own back after its so
   A viewer's transport that has no consumer left (its producer went while Live was away) is closed and answered
   `ok: false`: it would show nothing. A page that wakes while its socket is dead leaves such a transport to this ask
   and sends no watch beside it (`OVWake.wakeAction` `take-back`, 12-30).
-- **The count.** While a player's transport is held, with a consumer on it, that player counts as watching
-  (`heldViewers`): from the new Live's first answer, the channel page, `/api/streams` and the studio say the same number as
-  before the restart, never 0 on the way. A page that joins before it takes its transport back is not counted twice; one
-  that never comes back leaves the count when its transport is let go (`held-released`).
+- **The count.** While a player's transport is held, that player counts as watching by the same test as a player on
+  its socket (`heldViewers`, `_sfuViewerWatching`): the transport open, DTLS connected, ICE connected or completed, and an
+  open consumer on it. From the new Live's first answer, the channel page, `/api/streams` and the studio say the same
+  number as before the restart, never 0 on the way. A page that joins before it takes its transport back is not counted
+  twice; one that never comes back leaves the count when its transport is let go (`held-released`). A held player whose
+  ICE or DTLS drops, or whose consumer closes, leaves the count at that moment and comes back when they do; each such
+  change sends the count again (`held-changed`).
 - **The answer** is `sfu-viewer-resumed` or `sfu-resumed`, `{ ok }`. With `ok: true` nothing is made again: the picture
   never stops, no spinner shows, the player keeps its consumer and is counted once, and the studio keeps its
   producers (viewers stay on them). With `ok: false` (the plane no longer holds it, the key is wrong, no consumer is

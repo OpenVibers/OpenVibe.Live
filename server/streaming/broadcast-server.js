@@ -266,11 +266,10 @@ class BroadcastServer extends EventEmitter {
             }
         });
 
-        // A player held over a restart that never came back (or whose transport died meanwhile) leaves the count.
-        webrtcSFU.on('held-released', ({ roomId, role }) => {
-            const m = role === 'viewer' && /^stream-(\d+)$/.exec(String(roomId || ''));
-            if (m) this._queueViewerCount(Number(m[1]));
-        });
+        // A player held over a restart that never came back (or whose transport died meanwhile) leaves the count; one whose
+        // ICE or DTLS drops (or comes back), or whose consumer closes, while it is held is counted again at once.
+        webrtcSFU.on('held-released', (e) => this._onHeldCountChanged(e));
+        webrtcSFU.on('held-changed', (e) => this._onHeldCountChanged(e));
 
         // When a WHIP producer is removed (ICE timeout / DELETE), notify active SFU viewers
         // so they learn the source is gone and can wait cleanly instead of showing frozen video.
@@ -1170,6 +1169,12 @@ class BroadcastServer extends EventEmitter {
     getViewerCount(streamId) {
         const room = this.rooms.get(streamId);
         return room ? this._watchingViewers(room, streamId) : this._heldViewers(streamId);
+    }
+
+    /** A held player's watching changed (webrtc-sfu 'held-changed', 'held-released'): the room's count is sent again. */
+    _onHeldCountChanged({ roomId, role } = {}) {
+        const m = role === 'viewer' && /^stream-(\d+)$/.exec(String(roomId || ''));
+        if (m) this._queueViewerCount(Number(m[1]));
     }
 
     /** Players still watching over a media plane while Live restarts, whose pages have not taken their transports back yet. */

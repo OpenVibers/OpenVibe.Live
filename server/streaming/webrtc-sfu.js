@@ -277,6 +277,11 @@ class WebRTCSFU extends EventEmitter {
                 if (o._t === 'producer' && at.held) at.held.producers.push(o);
                 o.on('transportclose', () => list.delete(o.id));
                 if (o._t === 'consumer') o.on('producerclose', () => list.delete(o.id));
+                // A held player's consumer that closes (its producer went) leaves the count then.
+                if (o._t === 'consumer' && at.held && at.held.changed) {
+                    o.on('producerclose', at.held.changed);
+                    if (o.observer && typeof o.observer.once === 'function') o.observer.once('close', at.held.changed);
+                }
             }
         }
         for (const still of stills) this._keepStill(still);
@@ -316,6 +321,18 @@ class WebRTCSFU extends EventEmitter {
         if (held.timer.unref) held.timer.unref();
         // A held transport the plane closes on its own (its DTLS died during the restart): let go of it now, not later.
         if (transport.observer) transport.observer.once('close', () => this._releaseHeld(held));
+        // A held player counts as watching only while its ICE and DTLS are up (heldViewers): when they drop or come back,
+        // the count is sent again then, not only when the page takes the transport back or the time limit lets it go.
+        held.changed = () => { if (this._held && this._held.get(transport.id) === held) this.emit('held-changed', { roomId: held.roomId, role: transport.appData.broadcast.role }); };
+        if (transport.appData.broadcast.role === 'viewer' && typeof transport.on === 'function') {
+            transport.on('icestatechange', held.changed);
+            transport.on('dtlsstatechange', held.changed);
+            held.unfollow = () => {
+                if (typeof transport.off !== 'function') return;
+                transport.off('icestatechange', held.changed);
+                transport.off('dtlsstatechange', held.changed);
+            };
+        }
         this._held.set(transport.id, held);
         return peerId;
     }
@@ -328,6 +345,7 @@ class WebRTCSFU extends EventEmitter {
     _releaseHeld(held) {
         if (!this._held || this._held.get(held.transport.id) !== held) return;   // taken back, or a later attach
         clearTimeout(held.timer);
+        if (held.unfollow) held.unfollow();
         this._held.delete(held.transport.id);
         const { room, roomId, transport, peerId } = held;
         const key = `${peerId}-${transport.id}`;
@@ -355,13 +373,19 @@ class WebRTCSFU extends EventEmitter {
 
     /**
      * The site's players of a room still watching across a restart while their pages come back: a held viewer
-     * transport, not closed, with a consumer on it. Its page takes it back within a second or two, or it is let go.
+     * transport, the same test as a player on its socket (broadcast-server _sfuViewerWatching): not closed, DTLS
+     * connected, ICE connected or completed, and an open consumer on it. Its page takes it back within a second or
+     * two, or it is let go. A held player whose ICE or DTLS drops leaves the count then ('held-changed').
      */
     heldViewers(roomId) {
         let n = 0;
         for (const held of (this._held || new Map()).values()) {
-            if (held.roomId !== roomId || held.transport.closed || held.transport.appData.broadcast.role !== 'viewer') continue;
-            for (const e of held.room.consumers.values()) if (e.transportId === held.transport.id) { n++; break; }
+            const t = held.transport;
+            if (held.roomId !== roomId || t.closed || t.appData.broadcast.role !== 'viewer') continue;
+            if (t.dtlsState !== 'connected' || (t.iceState !== 'connected' && t.iceState !== 'completed')) continue;
+            for (const e of held.room.consumers.values()) {
+                if (e.transportId === t.id && e.consumer && !e.consumer.closed) { n++; break; }
+            }
         }
         return n;
     }
@@ -394,6 +418,7 @@ class WebRTCSFU extends EventEmitter {
         const got = crypto.createHash('sha256').update(key).digest();
         if (want.length !== got.length || !crypto.timingSafeEqual(want, got)) return null;
         clearTimeout(held.timer);
+        if (held.unfollow) held.unfollow();
         this._held.delete(held.transport.id);
         const { room, transport } = held;
         room.transports.delete(`${held.peerId}-${transport.id}`);
