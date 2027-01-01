@@ -397,6 +397,31 @@ function rewriteHtml(html, themed = true) {
  * styled) and its scripts after the core scripts (so they have run before the router does). Every
  * other route's code stays out of the document until someone navigates there.
  */
+// The server inlines this small, self-contained fit after the headline, before the first paint. The later
+// app-home.js fit uses the same sizes, ruler styles and line-height test, and can still remeasure on font/width
+// or copy changes. Put every candidate in one ruler before reading, so there is no layout per size.
+function firstFit() {
+    const authored = document.getElementById('hero-tagline-static'), generated = document.getElementById('hero-tagline-generated');
+    if (!authored || !generated) return;
+    const place = authored.parentElement, line = generated.hidden ? authored : generated;
+    const ruler = place.appendChild(Object.assign(document.createElement('div'), { className: 'hero-tagline hero-ruler', inert: true }));
+    try {
+        const sizes = Array.from({ length: 16 }, (_, k) => {
+            const copy = ruler.appendChild(line.cloneNode(true));
+            for (const n of [copy, ...copy.querySelectorAll('[id]')]) n.removeAttribute('id');
+            copy.removeAttribute('hidden'); copy.removeAttribute('style'); copy.classList.remove('is-standby');
+            copy.style.fontSize = `max(1.05rem, 1em - ${2 * k}px)`;
+            return copy;
+        });
+        if (!place.clientWidth) return;
+        const floor = parseFloat(getComputedStyle(document.documentElement).fontSize) * 1.05 + .01;
+        let k = 0, size, style;
+        while ((size = parseFloat((style = getComputedStyle(sizes[k])).fontSize)) > floor && sizes[k].offsetHeight > 2.5 * parseFloat(style.lineHeight) && k < 15) k++;
+        line.style.fontSize = k ? size + 'px' : '';
+    } finally { ruler.remove(); }
+}
+
+
 function renderRoute(html, urlPath) {
     if (!html.includes(ROUTE_CSS_MARK) && !html.includes(ROUTE_JS_MARK)) return html;
     const { features: names, css, js, deferred } = routeAssets(urlPath);
@@ -447,6 +472,10 @@ function renderRoute(html, urlPath) {
         out = out.slice(0, start) + body + out.slice(end + '<!--/ov:fragment-->'.length);
         out = out.replace(`data-fragment="${frag}">`, `data-fragment="${frag}" data-fragment-loaded="1">`);
     }
+    // Only the first home document needs the parser-time fit (the later client fit handles soft visits). The words may
+    // be filled by the SEO renderer after this; the script measures the actual line when the browser parses it.
+    if (names.includes('home')) out = out.replace('<!--ov:hero-first-fit-->', () =>
+        `<script>(${firstFit.toString()})();</script>`);
     // The network's footer, printed for this path (server/web/site-footer.js): every page carries every site's link.
     return siteFooter.fill(activePage(out, names, reg), urlPath);
 }
