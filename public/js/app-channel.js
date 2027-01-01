@@ -944,11 +944,18 @@ function _channelPasteCardHTML(p, canManage) {
     const thumb = (isShot && p.screenshot_url)
         ? `<div class="ch-paste-thumb"><img src="${esc(p.screenshot_url)}" alt="" loading="lazy"></div>`
         : `<div class="ch-paste-thumb ch-paste-thumb-icon"><i class="fa-solid ${isShot ? 'fa-image' : 'fa-code'}"></i></div>`;
-    return `<a class="ch-paste-card" href="${esc(pasteHref(p.slug))}" data-paste="${esc(p.slug)}"${pasteViewAttr(p)}>
+    const ref = pasteViewAttr(p);
+    const count = typeof p.views === 'number' ? p.views : typeof p.views === 'string' && /^\d+$/.test(p.views) ? Number(p.views) : null;
+    const known = Number.isSafeInteger(count) && count >= 0;
+    // The count place belongs to the card's existing Community ref. Keep a known number as the fallback before Shared
+    // draws it; an unknown number is empty, not zero. An unlinked card gets no count place for Shared to fill.
+    const countAttr = ref ? ` data-ov-view-count${known ? ` data-ov-views="${count}"` : ''}` : '';
+    const viewCount = (ref || known) ? `<span${countAttr}>${known ? `<i class="fa-solid fa-eye" aria-hidden="true"></i> ${count}` : ''}</span>` : '';
+    return `<a class="ch-paste-card" href="${esc(pasteHref(p.slug))}" data-paste="${esc(p.slug)}"${ref}>
         ${thumb}
         <div class="ch-paste-info">
             <div class="ch-paste-title">${esc(p.title || 'Untitled')} ${vis}</div>
-            <div class="ch-paste-meta muted"><span>${timeAgo(p.created_at)}</span> · <span><i class="fa-solid fa-eye"></i> ${p.views || 0}</span></div>
+            <div class="ch-paste-meta muted"><span>${timeAgo(p.created_at)}</span>${viewCount}</div>
             ${(typeof _cardAiHTML === 'function') ? _cardAiHTML(p.ai_summary) : ((p.ai_summary && p.ai_summary.trim()) ? `<div class="card-ai-overview"><i class="fa-solid fa-sparkles"></i> ${esc(p.ai_summary)}</div>` : '')}
         </div>
     </a>`;

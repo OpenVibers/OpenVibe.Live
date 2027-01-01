@@ -9,6 +9,7 @@
 // here: /vod/:id, /clip/:id and /p/:slug 301 to OpenVibe.Video and OpenVibe.Community (mounted before this).
 // The docs (/docs/<name>.md) are their own Markdown files, served by server/docs/routes.js sendTwin.
 const pages = require('./seo/pages');
+const aiTraining = require('./auth/ai-training');
 const { setRobotsHeader } = require('./web/robots-header');
 
 const HANDED_OVER_RE = /^\/(?:vod|clip|p)\//;
@@ -34,7 +35,7 @@ function createAgentPages(parseQuery = require('express')().get('query parser fn
         // A channel or stream report whose owner said no to AI training: the twin says ai-train=no (as its page does).
         const train = pages._train(meta);
         const html = pages.render(train === undefined ? meta : { ...meta, train }, p);
-        return html ? { html, title: meta.title, updated: null, ...(train === undefined ? {} : { train }) } : null;
+        return html ? { html, title: meta.title, updated: null, ...(train === undefined ? {} : { train, authors: [meta.trainSubject ?? null] }) } : null;
     }
 
     return { renderPublicPage };
@@ -66,6 +67,7 @@ function mount(app) {
     require('openvibe-shared/agent-layer').mount(app, {
         descriptor: require('./agent-descriptor'),
         render: createAgentPages(parseQuery).renderPublicPage,
+        aiTraining: aiTraining.readerForAgentLayer(),
     });
     // A page whose read did not answer reaches here through the agent layer's next(error), its twin and a HEAD of the
     // page alike: a channel whose account the database did not answer in time (pages.ChannelAccountTimeout), or a

@@ -48,6 +48,9 @@ const ctx = vm.createContext({
 });
 vm.runInContext(js('ov-odometer.js'), ctx, { filename: 'ov-odometer.js' });
 ctx.OVNum = window.OVNum;
+// The board's cells and pills are home-hero-copy.js's (`board`), loaded before app-home.js as on the page.
+vm.runInContext(js('home-hero-copy.js'), ctx, { filename: 'home-hero-copy.js' });
+ctx.OVHomeHeroCopy = window.OVHomeHeroCopy;
 vm.runInContext(js('app-home.js'), ctx, { filename: 'app-home.js' });
 const flush = () => { while (frames.length) frames.shift()(); };
 const later = () => { const due = timers.splice(0); due.forEach((t) => t.fn()); };

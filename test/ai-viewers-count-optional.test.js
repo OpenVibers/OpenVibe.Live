@@ -208,21 +208,14 @@ const path = require('path');
     assert.strictEqual(hctx._homeWatchTitle(12, 4), 'Viewers watching right now · includes 4 of 12 AI viewers');
     assert.ok(homeJs.includes('aiViewersIncludedNow'), 'initial and refreshed hero labels read the included count');
     assert.ok(!/tip\.title = `Viewers watching right now\$\{aiNow > 0 \? ` · includes \$\{aiNow\}/.test(homeJs), 'refreshed tooltip no longer uses raw AI as included');
-    assert.ok(homeJs.includes('_baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h'), 'initial hero baseline compares the analytics total');
+    const boardJs = fs.readFileSync(path.join(__dirname, '..', 'public/js/home-hero-copy.js'), 'utf8');
+    assert.ok(boardJs.includes('baseline(s.viewersAnalyticsNow ?? s.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h'), 'initial hero baseline compares the analytics total');
     assert.ok(homeJs.includes("['viewersNow', d.viewersAnalyticsNow ?? d.viewersNow, cc.viewersAvg24h, cc.viewersPeak24h, d.viewersNow]"), 'refreshed hero baseline compares the analytics total');
     const homeRoutesSrc = fs.readFileSync(path.join(__dirname, '..', 'server/home/routes.js'), 'utf8');
     assert.ok(homeRoutesSrc.includes('viewersAnalyticsNow = Number.isFinite(b.sampleTotal) ? b.sampleTotal : b.total'), 'hero stats carry the analytics comparison total separately');
     assert.ok(homeRoutesSrc.includes('viewersAnalyticsNow: s.viewersAnalyticsNow'), 'stats-live returns the analytics comparison total');
     // Like-for-like comparison: 8 people + 12 excluded AI is 20 for analytics; against a 20 average it is flat, not -60%.
-    const fnSource = (name) => {
-        const startIdx = homeJs.indexOf(`function ${name}(`);
-        assert.ok(startIdx >= 0, name);
-        let i = homeJs.indexOf('{', startIdx), depth = 0;
-        for (; i < homeJs.length; i++) { if (homeJs[i] === '{') depth++; else if (homeJs[i] === '}' && --depth === 0) break; }
-        return homeJs.slice(startIdx, i + 1);
-    };
-    const baseline = new Function('_fmtCount', 'esc',
-        `${['_heroHalf', '_heroPairHTML', '_baselineDeltaHTML'].map(fnSource).join('\n')}; return _baselineDeltaHTML;`)((n) => String(n), (s) => String(s));
+    const baseline = require('../public/js/home-hero-copy').board.baseline;
     const compared = baseline(20, 20, 30, '24h', 8);
     assert.match(compared, /is-flat"><i><\/i>0%/, 'hero compares the analytics total with its baseline like for like');
     assert.match(compared, /title="8 right now \(20 with all AI viewers\) · 20 on average over the last 24h · peak 30"/,

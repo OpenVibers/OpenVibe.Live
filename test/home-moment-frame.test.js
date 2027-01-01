@@ -104,6 +104,11 @@ async function main() {
         return true;
     };
 
+    // The home page waits 1.5 s for its first hero frame and is sent without one after that. Here every read behind the
+    // frame runs in this process, and on a busy machine they took longer (12-31): the page was sent without the frame
+    // and each first-paint check below was a check of the clock. They wait for the frame itself instead; a frame that is
+    // not there answers at once, so the checks that one is left out still ask the page.
+    seo._homeFrameWait.ms = 60000;
     const app = express();
     // The old application mounted an open static directory at this exact prefix.
     let serving;

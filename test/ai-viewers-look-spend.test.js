@@ -54,9 +54,10 @@ require.cache[sfuPath] = { id: sfuPath, filename: sfuPath, loaded: true, exports
 } };
 
 const turn = () => new Promise((r) => setImmediate(r));
+// Asked until it holds, for up to a minute: a count of turns was a clock, and on a busy machine it ran out first.
 async function until(cond, what) {
-    for (let i = 0; i < 5000; i++) { if (cond()) return; await turn(); }
-    throw new Error(`never happened: ${what}`);
+    for (const end = Date.now() + 60000; Date.now() < end;) { if (cond()) return; await turn(); }
+    if (!cond()) throw new Error(`never happened: ${what}`);
 }
 
 (async () => {
@@ -138,10 +139,22 @@ async function until(cond, what) {
     const realCapture = memoryJob.captureMemoryNow;
     const captures = [];
     memoryJob.captureMemoryNow = (...a) => { const p = realCapture(...a); captures.push(p); return p; };
-    const capturesDone = async () => { for (let i = 0; i < 20; i++) await turn(); while (captures.length) await captures.shift(); };
+    // A look is over when the engine says so: a periodic look runs in the background, and the engine keeps it in
+    // pendingLooks until it has settled. It used to be 20 turns, and on a busy machine the look's first database reads
+    // took longer, so a look still to come was taken for none (seen 12-31).
+    const capturesDone = async () => {
+        while (engine.pendingLooks.size || captures.length) {
+            await Promise.all([...engine.pendingLooks]);
+            while (captures.length) await captures.shift();
+        }
+    };
 
     const settingsMod = require('../server/ai/viewers/settings');
     const engine = require('../server/ai/viewers/engine');
+    // A look may take 12 s before it is aborted. Here every read it makes goes to a database in this process (PGlite),
+    // and on a busy machine one look took 17 s (12-31): aborted half way, it ran its frame and not its overview. The test
+    // waits for each look to be over (capturesDone), so the limit is set where only a look that hangs reaches it.
+    engine.visionDeadlineMs = 60000;
     const hourAgo = new Date(Date.now() - 3600000).toISOString().replace('T', ' ').slice(0, 19);
     const liveStream = async (uid, protocol = 'webrtc') => {
         const id = (await db.run('INSERT INTO streams (user_id, is_live, title, started_at, protocol) VALUES (?, 1, ?, ?, ?) RETURNING id', [uid, 'cooking', hourAgo, protocol])).lastInsertRowid;
