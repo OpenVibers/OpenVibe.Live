@@ -217,6 +217,23 @@ the accounts, One chat everywhere, One title everywhere and Ban once ("Post when
   turned off even while its account needs connecting again. Its Start (and Retry) during a stream goes to
   OpenRestream, which fills the key from the account; with the account no longer giving one, the same
   `restream.key_needed` answer, and nothing starts.
+- **Also in:** under One chat everywhere, while it is on, one quiet row for a Discord channel and one for a Telegram
+  group of the chosen slot (OpenRestream's chat places, `/api/v1/streams/:id/chat-places`, on with its
+  `OPENRE_CHAT_RELAY_OUT`; a 404 or 503 there draws no rows). Set up shows three short steps and a password field
+  (Discord: the channel's webhook address; Telegram: the bot's token and the group). Save sends the secret once and
+  empties the field; the row then shows the name and the secret's last 4, a switch, "Send a test line" with what came
+  back, and Remove after one question. Live's server (`server/openre/chat-places.js`) asks in the person's name, for
+  their own slot only, passes the secret on as pasted and keeps, answers and logs nothing of it; an API token gets 403.
+
+  | Route | Body | Answer |
+  |---|---|---|
+  | `GET /api/restream/chat-places?managed_stream_id=N` | | `{ chat_places: null }` or `{ chat_places: { places: [{ id, platform, name, on, room, hint, state, writes, message }] } }` |
+  | `POST /api/restream/chat-places` | `{ managed_stream_id, platform, secret, room? }` | 201 `{ place }` |
+  | `PATCH /api/restream/chat-places/:id` | `{ on?, secret?, room? }` | `{ place }` |
+  | `DELETE /api/restream/chat-places/:id` | | `{ removed: true }` |
+  | `POST /api/restream/chat-places/:id/test` | | `{ ok, said, place }` |
+
+  Lines from Discord and Telegram in the chat carry their mark and name, as Twitch's do (`public/js/chat.js` RELAY_BADGE).
 
 ### Post when I go live
 
@@ -343,6 +360,11 @@ never a real site).
 - `test/openre-live-post.test.js`: `/api/restream/live-post` off, away, on, switched, refused, Nostr, Disconnect, an API token
   and a person on Live; a change saved but not read again; a place without a key while connected, not connected,
   connected on Live only, or away, its Start during a stream, and its edit without a key.
+- `test/openre-chat-places.test.js`: `/api/restream/chat-places` not there, off, away, on; another person's slot; add,
+  switch, a new secret, test, remove, gone; an API token on each route; no secret answered or logged; the chat's marks.
+- `test/chat-places-chrome.test.js`: "Also in" in Chrome at 390 and 1280 px, light and dark: absent while the route is
+  404, the two rows, set up by keyboard, the secret gone from the page after Save, the switch, a test line, Remove,
+  Telegram's group, 44 px targets on touch.
 - `test/live-post-chrome.test.js`: "Post when I go live" and the key field in Chrome at 390 and 1280 px, light and
   dark: absent (the same tab) while off, the places, the switch, words and end, a switch saved but not read again,
   Connect, Nostr, Disconnect, and a keyless place, made and then edited while its account needs connecting again.

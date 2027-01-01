@@ -899,6 +899,31 @@ router.post('/live-post/nostr', requireAuth, (req, res) => livePostAnswer(req, r
 router.put('/live-post/:place', requireAuth, (req, res) => livePostAnswer(req, res, (lp) => lp.set(req.user.id, req.params.place, req.body || {})));
 router.delete('/live-post/:place', requireAuth, (req, res) => livePostAnswer(req, res, (lp) => lp.remove(req.user.id, req.params.place)));
 
+// ── /chat-places — "Also in" under One chat everywhere (server/openre/chat-places.js): a Discord channel or a Telegram
+// group of the person's own slot, on OpenRestream in their name. GET ?managed_stream_id=N → { chat_places: null | { places } };
+// POST { managed_stream_id, platform, secret, room? } → 201 { place }; PATCH /:id { on?, secret?, room? }; DELETE /:id;
+// POST /:id/test → { ok, said, place }. Never with an API token. The pasted secret goes on once: nothing here keeps it,
+// answers it or logs it (the log line below names the person only).
+const chatPlacesAnswer = async (req, res, run, status = 200) => {
+    res.set('Cache-Control', 'private, no-store');
+    if (req.authSource === 'api_token') return res.status(403).json({ error: 'Change this on the Go live page while signed in.' });
+    const places = require('../openre/chat-places');
+    try {
+        res.status(status).json(await run(places));
+    } catch (err) {
+        if (err instanceof places.ChatPlaceError) return res.status(err.status).json({ error: err.message, code: err.code });
+        console.error(`[OpenRe.Stream] chat places: a call failed for user ${req.user.id}`);
+        res.status(500).json({ error: 'That did not work. Nothing changed. Try again soon.' });
+    }
+};
+const slotOf = (v) => parseInt(v, 10);
+router.get('/chat-places', requireAuth, (req, res) => chatPlacesAnswer(req, res, async (cp) => ({
+    chat_places: await cp.placesOf(req.user.id, slotOf(req.query.managed_stream_id)).catch(() => null) })));
+router.post('/chat-places', requireAuth, (req, res) => chatPlacesAnswer(req, res, (cp) => cp.add(req.user.id, slotOf(req.body && req.body.managed_stream_id), req.body || {}), 201));
+router.patch('/chat-places/:id', requireAuth, (req, res) => chatPlacesAnswer(req, res, (cp) => cp.change(req.user.id, req.params.id, req.body || {})));
+router.delete('/chat-places/:id', requireAuth, (req, res) => chatPlacesAnswer(req, res, (cp) => cp.remove(req.user.id, req.params.id)));
+router.post('/chat-places/:id/test', requireAuth, (req, res) => chatPlacesAnswer(req, res, (cp) => cp.test(req.user.id, req.params.id)));
+
 // ── GET /oauth/:platform/start — begin authorization (opened in a popup)
 router.get('/oauth/:platform/start', requireAuth, async (req, res) => {
     const { platform } = req.params;

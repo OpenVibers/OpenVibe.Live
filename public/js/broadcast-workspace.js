@@ -5789,7 +5789,7 @@ let _glOneBusy = 0;     // saves not answered yet, either switch
 let _glOneMissed = false;   // one failed: once every save is answered, read what the server has
 let _glOneAway = false;
 let _glOneBanOff = false;   // Chat said Ban once is not on for OpenVibe yet: not drawn again on this page
-const _glOne = { chat: null, accounts: null, title: null, post: null };
+const _glOne = { chat: null, accounts: null, title: null, post: null, places: null };
 
 function _glOneEl(tag, props = {}, ...kids) {
     const n = document.createElement(tag);
@@ -5806,11 +5806,12 @@ function _glOneEl(tag, props = {}, ...kids) {
 
 async function _glOneDraw() {
     const seq = ++_glOneSeq;
-    const [chat, accounts, title, post] = await Promise.all([
+    const [chat, accounts, title, post, places] = await Promise.all([
         api('/chat/one-chat').catch(() => null),
         api('/restream/accounts').then((r) => (r && Array.isArray(r.accounts) && r.accounts.length ? r.accounts : null)).catch(() => null),
         api('/restream/one-title').then((r) => (r && r.one_title) || null).catch(() => null),
         api('/restream/live-post').then((r) => (r && r.live_post && r.live_post.places ? r.live_post : null)).catch(() => null),
+        _glOnePlacesRead(),
     ]);
     if (seq !== _glOneSeq) return;
     if (!_glOneTitleSaving) _glOneTitleSeq++;   // a title read begun before this one draws nothing (a save under way keeps its answer)
@@ -5821,6 +5822,7 @@ async function _glOneDraw() {
     _glOne.accounts = accounts;
     _glOne.title = accounts ? (_glOneTitleSaving ? _glOne.title : title) : null;   // beside the accounts only; a save under way draws its own answer
     _glOne.post = post;
+    _glOne.places = places;
     _glOneRender();
     _glPostRender();
     _glOneCameBack();
@@ -5877,6 +5879,7 @@ function _glOneChat(chat, accounts) {
         part.append(_glOneEl('p', { class: 'gl-one-where', text: list ? `It writes to ${list} now.`
             : 'It writes nowhere yet. Connect an account above and allow chat.' }));
     }
+    if (chat.on && _glOne.places) part.append(_glOnePlaces(_glOne.places.places));
     return part;
 }
 
@@ -5885,6 +5888,130 @@ function _glOneBan(chat) {
     return _glOneEl('div', { class: 'gl-one-ban', role: 'group', 'aria-label': 'Ban once' },
         _glOneSwitch('gl-one-ban', 'Ban once', 'A ban or time-out in your chat here also counts on your Twitch and Kick.',
             chat.ban_once === true, (e) => _glOneSave({ ban_once: e.target.checked }, e.target), _glOneLanes.ban_once && _glOneLanes.ban_once.busy));
+}
+
+/* ── Also in (/api/restream/chat-places, server/openre/chat-places.js): a Discord channel and a Telegram group the one
+ * chat writes in too, one quiet row each under One chat everywhere, only while OpenRestream answers for them. The pasted
+ * secret is a password field, sent once and then cleared: the row shows the place's name and the secret's last 4. */
+const _GL_ONE_PLACES = {
+    discord: { name: 'Discord', icon: 'fa-brands fa-discord', secret: 'Webhook address', steps: [
+        'In Discord, open the channel\'s settings, then Integrations.',
+        'Press New Webhook.',
+        'Press Copy Webhook URL and paste it here.'] },
+    telegram: { name: 'Telegram', icon: 'fa-brands fa-telegram', secret: 'Bot token', room: true, steps: [
+        'In Telegram, open @BotFather, send /newbot and copy the token it gives you.',
+        'Add your new bot to the group.',
+        'In @BotFather send /mybots, pick the bot, then Bot Settings, Group Privacy, Turn off.'] },
+};
+const _glOnePlaceOpen = new Set();   // the rows whose setup is open, kept across redraws
+const _glOnePlaceSaid = {};          // place id → { ok, said }: what its last test line came back with
+
+async function _glOnePlacesRead() {
+    const slot = typeof _wsState !== 'undefined' && _wsState.selectedId;
+    if (!slot) return null;
+    const r = await api(`/restream/chat-places?managed_stream_id=${encodeURIComponent(slot)}`).catch(() => null);
+    return r && r.chat_places && Array.isArray(r.chat_places.places) ? r.chat_places : null;
+}
+
+function _glOnePlaces(places) {
+    return _glOneEl('div', { class: 'gl-one-also' }, _glOneEl('p', { class: 'gl-one-also-t', text: 'Also in' }),
+        _glOneEl('ul', { class: 'gl-one-accts', 'aria-label': 'Also in' },
+            ...Object.keys(_GL_ONE_PLACES).map((platform) => _glOnePlace(platform, places.find((p) => p.platform === platform) || null))));
+}
+
+function _glOnePlace(platform, p) {
+    const k = _GL_ONE_PLACES[platform];
+    const state = !p ? 'Not added' : [p.name !== k.name ? p.name : '', p.hint ? `ends in ${p.hint}` : ''].filter(Boolean).join(' · ') || 'Saved';
+    const li = _glOneEl('li', { class: `gl-one-acct gl-one-place is-${p ? p.state : 'none'}`, 'data-platform': platform },
+        _glOneEl('span', { class: 'gl-one-acct-name' }, _glOneEl('i', { class: k.icon, 'aria-hidden': 'true' }), ` ${k.name}`),
+        _glOneEl('span', { class: 'gl-one-acct-state', text: state }));
+    const open = !p ? _glOnePlaceOpen.has(platform) : p.state === 'connect_again';
+    if (!p) li.append(_glOneEl('button', { type: 'button', class: 'btn btn-small btn-outline gl-one-off', id: `gl-one-place-add-${platform}`, text: 'Set up',
+        'aria-expanded': String(open), 'aria-label': `Set up ${k.name}`, onclick: () => { _glOnePlaceOpen[open ? 'delete' : 'add'](platform); _glOnePlacesDrawn(`gl-one-place-add-${platform}`); } }));
+    if (p && p.message) li.append(_glOneEl('p', { class: 'gl-one-line gl-one-place-full', text: p.message }));
+    if (open) li.append(_glOnePlaceForm(platform, p));
+    if (!p) return li;
+    const said = _glOnePlaceSaid[p.id];
+    li.append(_glOneSwitch(`gl-one-place-on-${platform}`, `Write in ${k.name}`, 'Lines from your chat go there too.', p.on,
+        (e) => _glOnePlaceCall(platform, 'PATCH', p.id, { on: e.target.checked }, e.target)),
+    _glOneEl('span', { class: 'gl-one-place-acts gl-one-place-full' },
+        _glOneEl('button', { type: 'button', class: 'btn btn-small btn-outline gl-one-off', id: `gl-one-place-test-${platform}`, text: 'Send a test line',
+            onclick: (e) => _glOnePlaceCall(platform, 'POST', `${p.id}/test`, undefined, e.currentTarget) }),
+        _glOneEl('button', { type: 'button', class: 'btn btn-small btn-outline gl-one-off', text: 'Remove', 'aria-label': `Remove ${k.name}`,
+            onclick: (e) => _glOnePlaceRemove(platform, p, e.currentTarget) })),
+    _glOneEl('p', { class: `gl-one-line gl-one-place-full gl-one-place-said${said && !said.ok ? ' is-not' : ''}`, role: 'status', text: said ? said.said : '' }));
+    return li;
+}
+
+function _glOnePlaceForm(platform, p) {
+    const k = _GL_ONE_PLACES[platform];
+    const field = (label, input) => _glOneEl('label', { class: 'gl-post-field' }, label, input);
+    const form = _glOneEl('form', { class: 'gl-one-place-form gl-one-place-full', novalidate: true,
+        onsubmit: (e) => { e.preventDefault(); _glOnePlaceSave(platform, p, e.currentTarget); } },
+    _glOneEl('ol', { class: 'gl-one-line gl-one-steps' }, ...k.steps.map((t) => _glOneEl('li', { text: t }))),
+    field(k.secret, _glOneEl('input', { type: 'password', name: 'secret', id: `gl-one-place-secret-${platform}`, class: 'form-input form-input-sm',
+        autocomplete: 'off', spellcheck: 'false', required: true })));
+    if (k.room && !p) form.append(field('Group', _glOneEl('input', { type: 'text', name: 'room', class: 'form-input form-input-sm',
+        placeholder: '@yourgroup or -1001234567890', autocomplete: 'off', spellcheck: 'false', maxlength: '80' })));
+    form.append(_glOneEl('button', { type: 'submit', class: 'btn btn-small btn-primary gl-one-go', text: 'Save' }));
+    return form;
+}
+
+async function _glOnePlaceSave(platform, p, form) {
+    const secret = form.elements.secret.value.trim();
+    if (!secret) { form.elements.secret.focus(); return; }
+    form.elements.secret.value = '';   // sent once, never kept on the page
+    const body = p ? { secret } : { managed_stream_id: _wsState.selectedId, platform, secret, ...(form.elements.room ? { room: form.elements.room.value.trim() } : {}) };
+    await _glOnePlaceCall(platform, p ? 'PATCH' : 'POST', p ? p.id : '', body, form.querySelector('button[type="submit"]'));
+}
+
+/** One change of a place there; what it has now is drawn, the focus back where it was. */
+async function _glOnePlaceCall(platform, method, tail, body, control) {
+    control.disabled = true;
+    try {
+        const r = await api(`/restream/chat-places${tail ? `/${tail}` : ''}`, { method, body });
+        if (r && r.said) { _glOnePlaceSaid[r.place ? r.place.id : tail.split('/')[0]] = { ok: r.ok === true, said: r.said }; if (r.ok) toast('The test line went.', 'success'); }
+        if (r && r.place) _glOnePlaceTake(r.place);
+        if (method === 'POST' && !tail) { _glOnePlaceOpen.delete(platform); toast(`${_GL_ONE_PLACES[platform].name} is saved. Switch it on to write there.`, 'success'); }
+    } catch (e) {
+        toast((e && e.message) || 'Could not save that. Try again.', 'error');
+        if (control.type === 'checkbox') control.checked = !control.checked;
+        if (e && e.data && e.data.code === 'chat_places.off') _glOne.places = null;
+        if (e && e.data && e.data.code === 'chat_places.gone') { _glOneDraw(); return; }
+    } finally {
+        control.disabled = false;
+    }
+    _glOnePlacesDrawn(control.id || `gl-one-place-test-${platform}`);
+}
+
+async function _glOnePlaceRemove(platform, p, button) {
+    const name = _GL_ONE_PLACES[platform].name;
+    if (!await _glOneAsk(`Remove ${name}?`, `Your chat stops writing in ${p.name}. You can set it up again later.`, 'Remove')) return;
+    button.disabled = true;
+    try {
+        await api(`/restream/chat-places/${p.id}`, { method: 'DELETE' });
+        if (_glOne.places) _glOne.places = { ..._glOne.places, places: _glOne.places.places.filter((x) => x.id !== p.id) };
+        toast(`${name} is removed.`, 'success');
+    } catch (e) {
+        toast((e && e.message) || 'Could not remove it. Try again.', 'error');
+        if (button.isConnected) button.disabled = false;
+        return;
+    }
+    _glOnePlacesDrawn(`gl-one-place-add-${platform}`);
+}
+
+function _glOnePlaceTake(place) {
+    _glOneSeq++;   // a read still under way may have been answered before this change
+    if (!_glOne.places) return;
+    const rest = _glOne.places.places.filter((x) => x.id !== place.id);
+    _glOne.places = { ..._glOne.places, places: [...rest, place] };
+}
+
+function _glOnePlacesDrawn(focusId) {
+    _glOneRender();
+    const again = document.getElementById(focusId);
+    if (again) again.focus();
+    else { const box = document.getElementById('gl-one'); if (box) box.querySelector('summary').focus(); }
 }
 
 async function _glOneSave(body, input) {
@@ -5995,8 +6122,8 @@ async function _glOneDisconnect(a, button) {
     _glOneRedraw();
 }
 
-function _glOneAsk(title, message) {
-    return typeof _wsConfirmAction === 'function' ? _wsConfirmAction(message, { title, okLabel: 'Disconnect' }) : Promise.resolve(confirm(`${title} ${message}`));
+function _glOneAsk(title, message, okLabel = 'Disconnect') {
+    return typeof _wsConfirmAction === 'function' ? _wsConfirmAction(message, { title, okLabel }) : Promise.resolve(confirm(`${title} ${message}`));
 }
 
 /** Drawn again as it is, kept open or closed; the focus on its summary, for the button it was on is gone. */
