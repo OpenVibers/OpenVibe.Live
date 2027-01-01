@@ -22,6 +22,11 @@ const checked = (async () => {
     assert.equal(quiet([], []).still, false, 'nothing folded, nothing measured: not still');
     assert.equal(quiet(names, []).still, false, 'folded but not measured: not still');
     assert.equal(quiet(names, [['openvibe', 2]]).still, false, 'one of two measured: not still');
+    // quiet-counts-distinct-names: repeated measurements cannot stand in for a missing block.
+    assert.equal(quiet(names, [['openvibe', 2], ['openvibe', 2]]).still, false, 'two measurements of one of two folded blocks: not still');
+    assert.equal(quiet(names, [['openvibe', 2], ['openvibe', -3], ['updates', 3]]).still, true, 'both distinct names measured, including a repeated in-bound measurement');
+    assert.equal(quiet(names, [['openvibe', 2], ['openvibe', 4], ['updates', 0]]).still, false, 'a repeated measurement outside the bound still fails');
+    assert.equal(quiet(['openvibe', 'openvibe'], [['openvibe', 2], ['openvibe', 2]]).still, false, 'duplicate folded names are ambiguous, not still');
     assert.equal(quiet(names, [['openvibe', 2], ['updates', 0], ['hero', 50]]).still, true, 'each folded block within 3 px; one open at load is not counted');
     const runs = async (first, ...after) => { let n = 0; return (await settled(async () => first, async () => after[n++])).still; };
     assert.equal(await runs(quiet(names, two), quiet([], []), quiet([], [])), false, 'retries with everything open already do not pass');

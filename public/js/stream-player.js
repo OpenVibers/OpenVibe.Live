@@ -1654,6 +1654,10 @@ async function initWebRTC(stream, options = {}) {
         const _takeBackSfuViewer = () => {
             const held = player && player._sfuResume;
             if (!_takeBackDue() || held.ws === player.ws) return false;
+            // A cleared watchSent armed the open handler's fallback. Only the take-back
+            // (or its refusal) should decide whether this connected transport needs a watch.
+            _watchOnWelcome = false;
+            if (_viewerRewatchTimer) { clearTimeout(_viewerRewatchTimer); _viewerRewatchTimer = null; }
             held.ws = player.ws;
             if (sendPlayerSignal({ type: 'sfu-viewer-resume', transportId: held.transportId, key: held.key })) return true;
             // The ask could not go (the socket is backed up or closing): no answer will come, so watch again now.
@@ -1888,13 +1892,13 @@ async function initWebRTC(stream, options = {}) {
                             hint: 'If this takes a while, the live feed may still be warming up on the server.',
                             showDiagnostics: true,
                         });
+                        _takeBackSfuViewer();
                         // The server sends this as it starts listening, so the open handler's ask goes now. A studio
                         // that is connected said 'broadcaster-ready' first and that ask already went: never a second.
                         if (_watchOnWelcome) {
                             _watchOnWelcome = false;
                             if (_viewerRewatchTimer && !_watchedJustNow(2000)) scheduleViewerRewatch(0);
                         }
-                        _takeBackSfuViewer();
                         break;
                     case 'sfu-viewer-resumed':
                         // The answer to the take-back: kept, the picture never stopped; not kept, watch again as today.
