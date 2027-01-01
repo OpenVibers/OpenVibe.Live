@@ -7,7 +7,7 @@
  * stream like a stale one. A new producer starts from 0, so any change counts as media.
  *
  *   const dead = createDeadAir({ limitMs });
- *   dead.observe(streamId, bytes)   → true once the count has not changed for limitMs (then forgets the stream)
+ *   dead.observe(streamId, mark)    → true once the mark has not changed for limitMs (then forgets the stream)
  *   dead.keep(liveIds)              forget the streams that are no longer live
  *
  * OBS (RTMP) and JSMPEG too (12-31: an OBS connection stayed open 15 to 35 minutes sending nothing, the picture frozen):
@@ -31,13 +31,14 @@ function createDeadAir({ limitMs = 30 * 60 * 1000, now = Date.now } = {}) {
 }
 
 /**
- * What a stream has received so far, as one number that changes whenever media comes; null: nothing to measure here
- * (no connected RTMP publisher, no JSMPEG channel).
+ * What a stream has received so far, as one value that changes whenever media comes; null: nothing to measure here
+ * (no connected RTMP publisher, no JSMPEG channel). An RTMP publisher's count starts again at each publication, so its
+ * mark names the publication too: OBS back on the same stream with as many messages as before is new media, not silence.
  */
 async function mediaMark(stream, { sfu, rtmp, jsmpeg, streamKeyOf }) {
     if (stream.protocol === 'rtmp') {
         const found = rtmp.publisherOf(stream.id);
-        return found && found.info.mediaFlow ? found.info.mediaFlow.count : null;
+        return found && found.info.mediaFlow ? `${found.info.publicationId || found.info.sessionId}:${found.info.mediaFlow.count}` : null;
     }
     if (stream.protocol === 'jsmpeg') {
         const ch = jsmpeg.channels.get(await streamKeyOf(stream));

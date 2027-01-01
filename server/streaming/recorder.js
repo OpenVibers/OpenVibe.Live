@@ -315,6 +315,8 @@ class StreamRecorder {
             if (await this._recordedElsewhere(streamId)) return;
             // A stop can cancel this claim, and an external or chunk recording can claim the active slot meanwhile.
             if (!stillWanted() || this._startClaims.get(streamId) !== claim || this.activeRecordings.has(streamId)) return;
+            // The lookups waited: an RTMP publisher can have gone quiet meanwhile (no part; the 15 s check waits for it).
+            if (protocol === 'rtmp' && this._awaitRtmpMedia(streamId, opts.mediaFlow, stillWanted)) return;
         } finally {
             // A canceled caller must not clear a replacement caller's claim.
             if (this._startClaims.get(streamId) === claim) this._startClaims.delete(streamId);
@@ -469,6 +471,9 @@ class StreamRecorder {
         const config = require('../config');
         await this._createVod(streamId, stream, rec, rec);
         if (rec._cancel || (opts.stillWanted && !opts.stillWanted())) return this._abort(streamId, rec);
+        // Media's answer waited too: a publisher that sent nothing meanwhile gets no pull of the server's cached last
+        // seconds. The empty part goes and the 15 s check waits for media again.
+        if (this._awaitRtmpMedia(streamId, opts.mediaFlow, opts.stillWanted || (() => true))) return this._abort(streamId, rec);
         const rtmpUrl = `rtmp://127.0.0.1:${config.rtmp.port}/live/${endpoint.streamKey}`;
         await media.ingestRtmp(rec.vodId, rtmpUrl);
         if (rec._cancel) return; // The old part is already being finalized; do not announce it as started.

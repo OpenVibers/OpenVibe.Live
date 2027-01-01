@@ -48,8 +48,17 @@ async function waitFor(fn, what, ms = 20000) {
     const made = [];            // the parts Media was asked to make: [vodId, streamId]
     const notRecording = new Set();
     media.listVods = async () => ({ vods: [] });
-    media.createVod = async (vod) => { made.push([`vod-${made.length + 1}`, vod.stream_id]); return { id: `vod-${made.length}` }; };
-    media.ingestRtmp = async () => {};
+    media.createVod = async (vod) => {
+        made.push([`vod-${made.length + 1}`, vod.stream_id]);
+        const id = `vod-${made.length}`;
+        if (createGate) await createGate();
+        return { id };
+    };
+    const pulled = [];          // the parts Media was told to pull
+    const deleted = [];         // the empty parts dropped before a pull
+    let createGate = null;      // a test holds Media's answer to createVod here
+    media.ingestRtmp = async (id) => { pulled.push(id); };
+    media.deleteVod = async (id) => { deleted.push(id); };
     media.ingestMpegts = async () => {};
     media.ingestStatus = async (id) => ({ recording: !notRecording.has(id), row_recording: false });
     media.finalizeVod = async () => {};
@@ -62,7 +71,8 @@ async function waitFor(fn, what, ms = 20000) {
 
     const recorder = require('../server/streaming/recorder');
     recorder._installProducerWatch = () => {};
-    recorder._recordedElsewhere = async () => false;
+    let elsewhere = async () => false;   // a test holds the OpenRestream lookup here
+    recorder._recordedElsewhere = (...a) => elsewhere(...a);
     const first = require('../server/streaming/first-media');
     const { createDeadAir, sweep } = require('../server/streaming/dead-air');
     const rtmp = require('../server/streaming/rtmp-server');
@@ -82,13 +92,13 @@ async function waitFor(fn, what, ms = 20000) {
 
     const NodeRtmpClient = require('node-media-server/src/node_rtmp_client');
     let n = 0;
-    async function obs() {
-        const key = `silentobs${++n}${Math.random().toString(36).slice(2, 8)}`;
-        const uid = (await db.createUser({ username: key.slice(0, 20), display_name: 'OBS ' + n, stream_key: key })).lastInsertRowid;
+    async function obs(again = null) {
+        const key = again ? again.key : `silentobs${++n}${Math.random().toString(36).slice(2, 8)}`;
+        const uid = again ? again.uid : (await db.createUser({ username: key.slice(0, 20), display_name: 'OBS ' + n, stream_key: key })).lastInsertRowid;
         const c = new NodeRtmpClient(`rtmp://127.0.0.1:${port}/live/${key}`);
         c.on('error', () => {});
         c.startPush();
-        const info = await waitFor(() => rtmp.activeStreams.get(key), 'OBS publishing');
+        const info = await waitFor(() => { const i = rtmp.activeStreams.get(key); return i && (!again || i.sessionId !== again.info.sessionId) && i; }, 'OBS publishing');
         await waitFor(() => c.streamId > 0, 'the client publishing');
         let ts = 0;
         const send = async (kind, body) => {
@@ -266,6 +276,83 @@ async function waitFor(fn, what, ms = 20000) {
     assert.strictEqual(Number((await row(next.streamId)).is_live), 1);
     again.stop();
     console.info('  ✓ dead air ends the stream before closing the connection: a reconnect never lands on the ended stream');
+
+    // ── equal-count-reconnect: OBS back on the same stream with as many messages as before is media, not 30 minutes of
+    // silence (review of 65265a28: its count starts again, so one picture before and one after read as unchanged) ───
+    const e1 = await obs();
+    await e1.send('video', video.config);
+    await e1.picture();
+    assert.deepStrictEqual(await pass(), [], 'first sight');
+    t += 29 * MIN;
+    e1.c.stop();   // OBS stops and starts again: donePublish, the stream kept for its reconnect
+    await waitFor(() => !rtmp.activeStreams.has(e1.key), 'Live to see OBS stop');
+    t += 59 * 1000;
+    const e2 = await obs(e1);
+    assert.strictEqual(Number(e2.streamId), Number(e1.streamId), 'the same stream goes on');
+    await e2.picture();
+    assert.strictEqual(e2.info.mediaFlow.count, e1.info.mediaFlow.count, 'as many media messages as before the reconnect');
+    t += 1000;
+    assert.deepStrictEqual(await pass(), [], 'media 1 s old on a new publication: live');
+    assert.strictEqual(Number((await row(e2.streamId)).is_live), 1);
+    await e2.picture();
+    t += 1000;
+    assert.deepStrictEqual(await pass(), [], 'two pictures on return: live');
+    t += 30 * MIN;
+    assert.deepStrictEqual(await pass(), [e2.streamId], 'the same publication silent for 30 minutes: dead air');
+    await waitFor(() => e2.c.socket.destroyed, 'its connection to close');
+    console.info('  ✓ dead air: a reconnect with the same count is new media; the same silent publication still ends');
+
+    // ── age-during-start: the recorder's lookups and Media's answer wait; nothing came meanwhile → no part ──────────
+    async function heldStart(ageMs, hold) {
+        const x = await obs();
+        await x.send('video', video.config);
+        let release, entered = false;
+        const gate = new Promise((r) => { release = r; });
+        if (hold === 'lookup') elsewhere = async () => { entered = true; await gate; return false; };
+        else createGate = async () => { entered = true; await gate; };
+        const before = made.length;
+        await x.picture();
+        await waitFor(() => entered, `the start to wait on ${hold}`);
+        elsewhere = async () => false;
+        createGate = null;
+        t += ageMs;   // no media while it waited
+        release();
+        await waitFor(() => recorder._awaitingMedia.has(x.streamId) || recorder.activeRecordings.get(x.streamId)?.mediaStartedAt
+            || pulled.includes(made.slice(before).find(([, sid]) => sid === x.streamId)?.[0]), 'the start to decide');
+        return { x, before };
+    }
+    const ofStream = (before, id) => made.slice(before).filter(([, sid]) => sid === id).map(([vid]) => vid);
+    {
+        const { x, before } = await heldStart(10001, 'lookup');
+        assert.deepStrictEqual(ofStream(before, x.streamId), [], '10001 ms without media during the lookup: no part');
+        assert.ok(recorder._awaitingMedia.has(x.streamId), 'the check waits for media again');
+        await x.picture();
+        await recorder.checkActiveRecordings({ now: later });
+        await waitFor(() => ofStream(before, x.streamId).length === 1, 'the part once media came');
+        await waitFor(() => pulled.includes(ofStream(before, x.streamId)[0]), 'Media pulls it');
+        await db.endStream(x.streamId, 'ended'); x.c.stop();
+    }
+    {
+        const { x, before } = await heldStart(10000, 'lookup');
+        await waitFor(() => pulled.includes(ofStream(before, x.streamId)[0]), 'Media pulls it');
+        assert.strictEqual(ofStream(before, x.streamId).length, 1, 'media 10000 ms old is still fresh: one part');
+        await db.endStream(x.streamId, 'ended'); x.c.stop();
+    }
+    {
+        const { x, before } = await heldStart(10001, 'create');
+        const [shell] = ofStream(before, x.streamId);
+        assert.ok(shell, 'the part was being made');
+        await waitFor(() => deleted.includes(shell), 'the empty part to be dropped');
+        assert.ok(!pulled.includes(shell), 'no pull of the cached last seconds');
+        assert.strictEqual(recorder.activeRecordings.has(x.streamId), false);
+        assert.ok(recorder._awaitingMedia.has(x.streamId), 'the check waits for media again');
+        await x.picture();
+        await recorder.checkActiveRecordings({ now: later });
+        await waitFor(() => ofStream(before, x.streamId).length === 2, 'the next part once media came');
+        await waitFor(() => pulled.includes(ofStream(before, x.streamId)[1]), 'Media pulls it');
+        await db.endStream(x.streamId, 'ended'); x.c.stop();
+    }
+    console.info('  ✓ recorder: media that aged while the start waited makes no part (and no pull); fresh media does');
 
     console.log = console.info;
     console.info('rtmp-silent-obs: all checks passed');
