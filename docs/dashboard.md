@@ -6,6 +6,18 @@ The dashboard is your control center for managing your channel. Access it by log
 
 When a line in your chat reads like its writer is not safe, OpenVibe.Chat tells you, and a calm notice sits at the very top of the dashboard while it is open: who wrote it, the whole line, the two lines before it, the time and help numbers to pass on (with Copy). **Answer in chat** opens your channel, **Open the line** opens it in the Moderation tab, scrolled to and marked, and **Done** closes it for you and the room's moderators, who see "Done by NAME" for a moment (with a Chat that cannot do that yet, or when the call fails, Done puts it away on this device until the same person writes more). A line from Twitch, Kick or YouTube says so ("NightOwl on Twitch may need help"), and since Live only reads those chats, the notice says an answer in your chat does not reach them. Your moderators see your room's notices on their own dashboard, marked with whose chat it is; a moderator you remove sees none from then on. A new notice comes in without a reload, and one sent while the dashboard's connection was down shows once it is back. It makes no sound, and it shows only on your own dashboard, never on a page your viewers see or in an overlay. The Moderation tab has the switch: "Tell me and my moderators here when somebody in the chat may need help." A notice somebody else marked Done, or that Chat closed, goes from the dashboard too. Switched off, the notices go from the dashboard at once; signed out or signed in as somebody else, in this tab or another, they go too, and they show again only for the person whose dashboard it is. Until Chat offers it, nothing shows. Live from a phone, the browser studio shows the same card at the top of its chat, for your own room, from the studio's own chat connection; while you share a screen or a tab it waits, so viewers never see it.
 
+## Where from: who came from where
+
+Turn on **Who came from where** for a slot in Go live (its own fold, off to begin with). Then, once a minute while that
+slot is live, Live keeps how many watch on each place: people on OpenVibe (never AI viewers) and each platform you
+restream to, as that platform counts them (Twitch, Kick and YouTube through OpenRestream). The dashboard's **Where from**
+tab (`/dashboard/wherefrom`, `GET /api/analytics/where-from`) shows one sentence on top ("Kick brought the most people:
+16 at a time on average, 20 at most."), viewers on each place minute by minute with the stream's title and category
+changes under them, each place's average and peak, and the last 30 days side by side by title, category and hour (your
+own clock). While you are live it reads again every minute. A place that gives no number says "no number", never 0.
+Only numbers are kept, for 180 days, and only you see them: how long people stayed, who chats and who came back are not
+on the page yet, since the platforms count viewers, not people.
+
 ## Schedule
 
 The home tab's Schedule card lists your next streams from [OpenVibe.Today](https://openvibe.today/) and links to its
