@@ -1,7 +1,7 @@
 'use strict';
-// The dashboard's tabs (eight since 12-16's Overlays: two even rows of four) on a narrow phone (12-13, Codex's note #718 at 360 px): they went 3 / 3 / 1, Points on a
-// row of its own. Real Chrome, the real style.css and the dashboard's own tab markup, at 320, 360 and 390 px: two rows
-// (four and three), every tab at least 44 px tall, no tab's words wider than the tab, no sideways scroll.
+// The dashboard's tabs (nine since 2027-01-01's Where from: three even rows of three) on a narrow phone (12-13, Codex's note #718 at 360 px): they went 3 / 3 / 1, Points on a
+// row of its own. Real Chrome, the real style.css and the dashboard's own tab markup, at 320, 360 and 390 px: three rows
+// of three, every tab at least 44 px tall, no tab's words wider than the tab, no sideways scroll.
 //   node test/dashboard-tabs-rows-chrome.test.js
 const assert = require('assert');
 const fs = require('fs');
@@ -37,8 +37,8 @@ const server = http.createServer((req, res) => {
                 return { n: t.length, rows: rows.length, minH: Math.min(...t.map((x) => x.getBoundingClientRect().height)),
                     spill: t.filter((x) => x.scrollWidth > x.clientWidth + 1).map((x) => x.textContent.trim()), doc: document.documentElement.scrollWidth };
             })()`);
-            assert.strictEqual(m.n, 8, `${width} px: eight tabs, Overlays among them (12-16)`);
-            assert.strictEqual(m.rows, 2, `${width} px: two rows (${m.rows})`);
+            assert.strictEqual(m.n, 9, `${width} px: nine tabs, Where from among them (2027-01-01)`);
+            assert.strictEqual(m.rows, 3, `${width} px: three rows, none with one tab alone (${m.rows})`);
             assert.ok(m.minH >= 44, `${width} px: every tab 44 px tall (${m.minH})`);
             assert.deepStrictEqual(m.spill, [], `${width} px: no tab's words spill`);
             assert.strictEqual(m.doc, width, `${width} px: no sideways scroll`);
@@ -58,7 +58,7 @@ const server = http.createServer((req, res) => {
         assert.ok(w.rows.every((hs) => hs.every((x) => x === hs[0])), `every tab in a row is as tall: ${JSON.stringify(w.rows)}`);
         // Breaking anywhere split it as Moderati / on; break-word breaks only a word that has no other place (the soft hyphens).
         assert.notStrictEqual(w.wrap, 'anywhere', 'a tab name never breaks anywhere');
-        console.log('dashboard-tabs-rows-chrome: two rows at 320, 360 and 390 px, every tab whole; Moderation breaks at its hyphen, rows aligned');
+        console.log('dashboard-tabs-rows-chrome: three rows at 320, 360 and 390 px, every tab whole; Moderation breaks at its hyphen, rows aligned');
     } finally {
         await browser.close();
         server.close();

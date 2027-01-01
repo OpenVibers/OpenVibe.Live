@@ -135,8 +135,6 @@ const CHAT_PREVIEW_RELAYS = {
     kick: { platform: 'kick', color: '#53fc18' },
     youtube: { platform: 'youtube', color: '#ff0000' },
     yt: { platform: 'youtube', color: '#ff0000' },
-    rs: { platform: 'rs', color: '#7dd3fc' },
-    robotstreamer: { platform: 'rs', color: '#7dd3fc' },
 };
 const CHAT_PREVIEW_ROLE_COLORS = { owner: '#f39c12', admin: '#f39c12', streamer: '#e74c3c', global_mod: '#2ecc71', mod: '#2ecc71', moderator: '#2ecc71', subscriber: '#3498db' };
 const CHAT_PREVIEW_ADMIN_ROLES = new Set(['owner', 'admin']);
