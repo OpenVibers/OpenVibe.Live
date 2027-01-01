@@ -93,8 +93,8 @@ async function check(name, fn) {
     await check('any eight cards in a row hold at most two of one recording, the 6-column home\'s second row too', async () => {
         // 12-23: one stream's six newest clips. The first load of a 6-column home is twelve cards; with the held-back
         // clips put right after the first eight, its second row was ". . S S S S": four of one stream side by side.
-        rows = Array.from({ length: 6 }, (_, i) => ({ id: 800 + i, stream_id: 10, vod_id: 100 }))
-            .concat(Array.from({ length: 54 }, (_, i) => ({ id: 900 + i, stream_id: 3000 + i, vod_id: 7000 + i })));
+        rows = Array.from({ length: 6 }, (_, i) => ({ id: 800 + i, stream_id: 10, vod_id: 100, visibility: 'public' }))
+            .concat(Array.from({ length: 54 }, (_, i) => ({ id: 900 + i, stream_id: 3000 + i, vod_id: 7000 + i, visibility: 'public' })));
         const first = (await page(0, 12)).clips;
         const ofStream = (list) => list.filter((c) => c.stream_id === 10).length;
         assert.ok(ofStream(first.slice(6, 12)) <= 2, `second row: ${first.slice(6, 12).map((c) => c.id)}`);
@@ -128,8 +128,8 @@ async function check(name, fn) {
     await check('a stream and a VOD of one recording are one group whatever order the clips come in', async () => {
         // The review's order (12-23): the clip that ties stream 10 to VOD 100 comes after both were first seen apart.
         const shapes = [[10, 101], [null, 100], [10, 100], [null, 100], [10, 100]];
-        rows = shapes.map(([s, v], i) => ({ id: 600 + i, stream_id: s, vod_id: v }))
-            .concat(Array.from({ length: 10 }, (_, i) => ({ id: 700 + i, stream_id: 2000 + i, vod_id: 6000 + i })));
+        rows = shapes.map(([s, v], i) => ({ id: 600 + i, stream_id: s, vod_id: v, visibility: 'public' }))
+            .concat(Array.from({ length: 10 }, (_, i) => ({ id: 700 + i, stream_id: 2000 + i, vod_id: 6000 + i, visibility: 'public' })));
         const first = ids(await page(0, 8));
         assert.deepStrictEqual(first, [600, 601, 700, 701, 702, 703, 704, 705]);
         assert.strictEqual(first.filter((id) => id < 700).length, 2, 'two clips of the one recording, not four');
@@ -142,15 +142,15 @@ async function check(name, fn) {
     });
 
     await check('a window of one broadcast keeps the same first cards on a long page as on a short one', async () => {
-        rows = Array.from({ length: 50 }, (_, i) => ({ id: 200 + i, stream_id: 10, vod_id: 100 }))
-            .concat(Array.from({ length: 10 }, (_, i) => ({ id: 300 + i, stream_id: null, vod_id: null })));
+        rows = Array.from({ length: 50 }, (_, i) => ({ id: 200 + i, stream_id: 10, vod_id: 100, visibility: 'public' }))
+            .concat(Array.from({ length: 10 }, (_, i) => ({ id: 300 + i, stream_id: null, vod_id: null, visibility: 'public' })));
         const short = ids(await page(0, 8));
         assert.deepStrictEqual(short, [200, 201, 202, 203, 204, 205, 206, 207], 'only the window decides');
         assert.deepStrictEqual(ids(await page(0, 60)).slice(0, 8), short);
     });
 
     await check('clips made before Media kept a stream or a VOD are each their own', async () => {
-        rows = Array.from({ length: 10 }, (_, i) => ({ id: 400 + i }));
+        rows = Array.from({ length: 10 }, (_, i) => ({ id: 400 + i, visibility: 'public' }));
         assert.deepStrictEqual(ids(await page(0, 8)), [400, 401, 402, 403, 404, 405, 406, 407]);
     });
 
