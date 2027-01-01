@@ -15,19 +15,18 @@
  *   noApi                       optional: one line on what the site has no API for ("Twitch has no way to edit panels …")
  * What every site shares is here:
  *  - only the slot's owner reads or writes its page;
- *  - one write at a time per account there (two slots on one RobotStreamer account write the same account);
+ *  - one write at a time per account there (two slots on one account write the same account);
  *  - read, change only what differs, write back, read again and compare; nothing is written when nothing differs;
  *  - a refused field is an error in the site's own words; a save that changed some fields there before one was
  *    refused keeps what stood there before each changed field, so Take back undoes what people already see;
  *  - the last five versions of each field are kept (page_elsewhere_versions, migration 0098) so a change can be taken
  *    back after a restart too; they are the slot owner's rows and go with the account (server/auth/account-data.js);
- *  - at most one save a minute per account; the title mirror is outside it (every new title reaches the robot, as before);
+ *  - at most one save a minute per account; the title mirror is outside it (every new title goes there);
  *  - a field that needs a scope the link was not given is refused before any call (needsScope), so a link keeps
  *    working without it until the person switches that field on;
  *  - tokens stay on the server: answers carry the fields only, and an error never names a token.
  */
 const SITES = {
-    robotstreamer: require('./robotstreamer'),
     twitch: require('./twitch'), youtube: require('./youtube'), kick: require('./kick'),
 };
 const { hasScope } = require('./linked');
@@ -217,7 +216,7 @@ async function mirrorTitle(name, connection, title) {
  * keep_title, off to begin with). by: who set it. Only the slot's owner's own title (theirs, or their Auto title)
  * goes there: staff who edit someone's slot change it on OpenVibe, never on the streamer's account elsewhere, which
  * the page editor does not let them change either. Each site alone: its result is written on its own row (page_error, null when it
- * took it), and one failing stops no other. RobotStreamer is not in this list: syncRobotName mirrors it as before.
+ * took it), and one failing stops no other.
  * → [{ platform, destination_id, error }]
  */
 const titleTurn = new Map();   // slot → the newest keepTitle call: an older one still looking up its link stands down
@@ -228,7 +227,7 @@ async function keepTitle(slot, title, { by } = {}) {
     const turn = (titleTurn.get(slot.id) || 0) + 1;
     titleTurn.set(slot.id, turn);
     const rows = (await db.getRestreamDestinationsForSlot(slot.user_id, slot.id) || [])
-        .filter(d => Number(d.keep_title) === 1 && d.connection_id != null && d.platform !== 'robotstreamer' && Object.hasOwn(SITES, d.platform));
+        .filter(d => Number(d.keep_title) === 1 && d.connection_id != null && Object.hasOwn(SITES, d.platform));
     return Promise.all(rows.map(async (d) => {
         const site = SITES[d.platform];
         let error = null;

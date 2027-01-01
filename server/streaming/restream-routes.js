@@ -577,7 +577,6 @@ router.get('/status', requireAuth, async (req, res) => {
     try {
         const liveStreams = await db.getLiveStreamsByUserId(req.user.id) || [];
         const allStatuses = {};
-        const robotstreamer = {};
         // Each live stream's slot, so a destination's row shows only its own slot's attempt (never one borrowed from
         // a second slot or an unbound older row), and the server's clock, so retry countdowns use the same clock.
         const slots = {};
@@ -586,14 +585,10 @@ router.get('/status', requireAuth, async (req, res) => {
         for (const stream of liveStreams) {
             allStatuses[stream.id] = restreamManager.getStreamStatus(stream.id);
             slots[stream.id] = stream.managed_stream_id || null;
-            // Server-side RobotStreamer passthrough state for the same streams (null = no session).
-            try { robotstreamer[stream.id] = require('../integrations/rs-passthrough-relay').status(stream.id); } catch { robotstreamer[stream.id] = null; }
         }
         res.set('Cache-Control', 'no-store');
-        // After a RobotStreamer restream ended: "still shows you live" while Live signs off there again, else null.
-        // `_pending`: the end is still being looked at, so a note may come yet and the page asks again.
-        const signoff = require('../integrations/rs-signoff');
-        res.json({ statuses: allStatuses, robotstreamer, robotstreamer_signoff: signoff.noteFor(req.user.id), robotstreamer_signoff_pending: signoff.pendingFor(req.user.id), slots, serverTime: Date.now(), ...sample });
+        // `robotstreamer` is always empty now; the previous release's page still reads it (test/n-1.test.js), so it stays one release.
+        res.json({ statuses: allStatuses, robotstreamer: {}, slots, serverTime: Date.now(), ...sample });
     } catch (err) {
         console.error('[Restream] Status error:', err.message);
         res.status(500).json({ error: 'Failed to get restream status' });
