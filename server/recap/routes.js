@@ -393,9 +393,14 @@ router.get('/:streamId', optionalAuth, async (req, res) => {
             const cut = () => { complete = false; };
             const { rows: others, complete: allShown } = await recap.everyoneOnlyWithin((await recap.listRecaps(r.streamer.id, recap.lookAt(6), { budgetMs: LIST_BUDGET_MS, onLate: cut })).filter((y) => y.stream_id !== reportId), 6, { budgetMs: LIST_BUDGET_MS });
             if (!allShown) cut();
-            const more = await recap.storedNow(await recap.listPicturesNow(others, { budgetMs: LIST_BUDGET_MS, onLate: cut }), { onChanged: cut });
-            // Last: the report is still the one stored. Changed during the waits: made again from the new version.
-            if (!await recap.unchangedSince(stored)) continue;
+            const pictured = await recap.listPicturesNow(others, { budgetMs: LIST_BUDGET_MS, onLate: cut });
+            // Last, in one read with no wait after it (recap.settledNow): the report and every "more" row still stored as
+            // they were read. The report changed during the waits: made again from the new version. A "more" row changed
+            // (its AI words removed while the report was checked): left out, and the reply is not cached publicly
+            // (review of ed7db062: the rows were checked before the report, and the wait between them served a removed one).
+            const settled = await recap.settledNow(stored, pictured, { onChanged: cut });
+            if (!settled.unchanged) continue;
+            const more = settled.rows;
             // `everyone` was decided before the report was built and its picture read: a shared cache keeps the reply only when
             // Media's answer for the picture just sent says Everyone too. The streamer gets the picture at whatever audience the
             // recording has, and one made private meanwhile has a signed private name that no stranger's cache may hold.

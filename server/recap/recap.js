@@ -763,10 +763,33 @@ function listed(row, userId, j, json) { listedVod.set(row, { userId: Number(user
  */
 async function storedNow(rows, { onChanged = null } = {}) {
     const list = Array.isArray(rows) ? rows : [];
-    const ids = [...new Set(list.map((r) => Number(r && r.stream_id)).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    const now = await storedJsonOf(list.map((r) => r && r.stream_id));
+    return keptAsStored(list, now, onChanged);
+}
+/**
+ * The report storedRecap read and the list rows sent beside it ("more nights like this"), checked in ONE read of the
+ * stored reports right before the reply, with no wait after it: `{ unchanged, rows }`. `unchanged` is false when the
+ * report was rewritten or is gone (the caller makes it again from the new version); a row whose report changed is left
+ * out and `onChanged()` is told, so the shorter list is not kept in a shared cache. Two reads (the rows, then the report)
+ * left a wait between them in which a row's AI words could be removed and still be served (review of ed7db062). A failed
+ * read throws (never "unchanged").
+ */
+async function settledNow(stored, rows, { onChanged = null } = {}) {
+    const list = Array.isArray(rows) ? rows : [];
+    const own = stored && Number(stored.id);
+    const now = await storedJsonOf([own, ...list.map((r) => r && r.stream_id)]);
+    const unchanged = Boolean(stored) && typeof stored.json === 'string' && now.get(own) === stored.json;
+    return { unchanged, rows: keptAsStored(list, now, onChanged) };
+}
+// The stored text of each report, by stream id, in one read; a failed read throws.
+async function storedJsonOf(streamIds) {
+    const ids = [...new Set(streamIds.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
     const found = ids.length ? await db.all('SELECT stream_id, json FROM stream_recaps WHERE stream_id = ANY(?::bigint[])', [ids]) : [];
     if (!Array.isArray(found)) throw new Error('stream_recaps could not be read');
-    const now = new Map(found.map((x) => [Number(x.stream_id), String(x.json)]));
+    return new Map(found.map((x) => [Number(x.stream_id), String(x.json)]));
+}
+// The list rows still stored as they were made (listed()), against one read of the stored reports.
+function keptAsStored(list, now, onChanged) {
     let changed = false;
     const out = list.filter((r) => {
         const ref = r && listedVod.get(r);
@@ -958,5 +981,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, storedRecap, unchangedSince, storedNow, SETTLE_TRIES, aiRecapIds, dropAiWriteup, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, withClipsNow, withoutGoneClips, vodPictureNow, vodPictureAt, listRecaps, listPicturesNow, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, everyoneOnlyWithin, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
+module.exports = { buildRecap, getRecap, storedRecap, unchangedSince, storedNow, settledNow, SETTLE_TRIES, aiRecapIds, dropAiWriteup, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, withClipsNow, withoutGoneClips, vodPictureNow, vodPictureAt, listRecaps, listPicturesNow, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, everyoneOnlyWithin, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
     terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };

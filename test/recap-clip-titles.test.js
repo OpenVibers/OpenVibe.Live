@@ -11,8 +11,9 @@
  *     nights like this", the channel's list and the home's Discover list (a silent Media there: no title, not kept);
  *   - the Moments card is made from the report as stored after its waits: the AI's words removed meanwhile, no card;
  *   - so is every other reader (the report page, its "more", the channel list, Discover, the crawler head, the recording
- *     page): the AI's words removed while Media's clip list was asked are not served (review of 16c8ca15), and the
- *     channel list waits on Media's clip lists only within its budget;
+ *     page): the AI's words removed while Media's clip list was asked are not served (review of 16c8ca15), nor those of
+ *     a "more" row removed while the report page makes its last check of the stored versions (review of ed7db062), and
+ *     the channel list waits on Media's clip lists only within its budget;
  *   - a report stored before clips were kept, and a gone clip whose title a shown one shares, are left as they are.
  *
  *   node --import ./test/helpers/pg-preload.mjs test/recap-clip-titles.test.js
@@ -280,6 +281,61 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
         const moreItem = itemR(moreR.json.more);
         assert.ok(!moreItem || !moreItem.headline.includes(AI_WORDS), '"more" does not serve the removed AI headline');
         if (!moreItem) assert.ok(!/public/.test(moreR.cache), 'a "more" left short is not kept publicly');
+
+        // ── remove-during-final-version-read (review of ed7db062): the report page of sidT held at its last check of the
+        // stored versions, after "more" was made with sidR in it. The hold is at the entry of that check (settledNow, or
+        // unchangedSince where there is no batch check): a change made then must still be seen by it.
+        const finalRead = async (during) => {
+            clipsOf.set(sidR, [winR, failR]);
+            assert.strictEqual((await recap.buildRecap(sidR, { ai: true })).ai, true, 'the AI report is made again');
+            const saved = {};
+            let release; const held = new Promise((ok) => { release = ok; });
+            let reached; const reachedP = new Promise((ok) => { reached = ok; });
+            let entries = 0;
+            for (const name of ['settledNow', 'unchangedSince']) {
+                if (typeof recap[name] !== 'function') continue;
+                saved[name] = recap[name];
+                recap[name] = async (stored, ...rest) => {
+                    if (stored && Number(stored.id) === sidT) {
+                        entries++;
+                        if (reached) { const tell = reached; reached = null; tell(); await held; }
+                    }
+                    return saved[name](stored, ...rest);
+                };
+            }
+            try {
+                const pending = fetch(`http://127.0.0.1:${server.address().port}/api/recap/${sidT}`)
+                    .then(async (res) => ({ status: res.status, cache: res.headers.get('cache-control') || '', json: await res.json() }));
+                await reachedP;
+                await during();
+                release();
+                return { ...(await pending), entries };
+            } finally { Object.assign(recap, saved); release(); }
+        };
+        // No change while held: sidR stays in "more" with its AI headline.
+        const keepF = await finalRead(async () => {});
+        assert.strictEqual(keepF.status, 200, JSON.stringify(keepF.json));
+        assert.ok(itemR(keepF.json.more), 'unchanged: the report is in "more"');
+        assert.strictEqual(itemR(keepF.json.more).headline, AI_WORDS, 'unchanged: "more" keeps the AI headline');
+        // The AI's words of sidR removed while held: "more" leaves it out (or shows its stats headline), and a "more" left
+        // short is not kept publicly.
+        const dropF = await finalRead(async () => { assert.strictEqual(await recap.dropAiWriteup(sidR, host), 'removed'); });
+        assert.strictEqual(dropF.status, 200, JSON.stringify(dropF.json));
+        const dropItem = itemR(dropF.json.more);
+        assert.ok(!dropItem || !dropItem.headline.includes(AI_WORDS), '"more" does not serve the headline removed during the last check');
+        if (!dropItem) assert.ok(!/public/.test(dropF.cache), 'a "more" left short at the last check is not kept publicly');
+        // sidT itself rewritten while held: the report is made again from its new version.
+        const rowT = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [sidT]);
+        const changedF = await finalRead(async () => {
+            const j = JSON.parse(rowT.json);
+            j.write.headline = 'Quiet night, written again';
+            await db.run('UPDATE stream_recaps SET json = ? WHERE stream_id = ?', [JSON.stringify(j), sidT]);
+        });
+        try {
+            assert.strictEqual(changedF.status, 200, JSON.stringify(changedF.json));
+            assert.strictEqual(changedF.json.recap.write.headline, 'Quiet night, written again', 'a report changed at the last check is made again from its new version');
+            assert.ok(changedF.entries >= 2, 'the last check ran again for the new version');
+        } finally { await db.run('UPDATE stream_recaps SET json = ? WHERE stream_id = ?', [rowT.json, sidT]); }
         // The home's Discover list.
         let discoverCut = 0;
         const discoverR = itemR(await duringAsk(() => recap.listRecentRecaps(60, null, { budgetMs: 2000, onLate: () => { discoverCut++; } })));
