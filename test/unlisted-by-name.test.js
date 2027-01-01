@@ -9,7 +9,8 @@
 //     the name; the chat pop-out from /@u/<name> carries the name, so it still finds the stream;
 //   - by its name it is there, and the streamer (and their studio) sees it by any number;
 //   - a slot made unlisted before it had a name (born before #1888, and not saved since) opens by no number either:
-//     migration 0105 names it, and its streamer still sees it by any number.
+//     migration 0105 names it, and its streamer still sees it by any number (their chat pop-out's /live?stream=<number>
+//     too, before 0105 and after, answered private, no-store).
 //   node test/unlisted-by-name.test.js
 const assert = require('assert');
 const http = require('http');
@@ -167,6 +168,29 @@ const db = require('../server/db/database');
         }
         assert.deepStrictEqual(liveIds((await call('GET', `/streams/channel/${A}?slot=${old}`, { as: ann })).body), [oldSid], 'its streamer finds it by the number');
         assert.strictEqual((await call('GET', `/streams/${oldSid}`, { as: ann })).status, 200, 'and reads it');
+        // owner-legacy-popout: the streamer's own chat pop-out (/live?stream=<number>) still finds it, before 0105 names it and
+        // after; only for them, and never for a cache. Signed out and another account: nothing, before and after.
+        const popout = async (as, q) => {
+            const r = await fetch(`http://127.0.0.1:${server.address().port}/api/streams/channel/${A}/live?${q}`, { headers: as ? { 'x-test-user': String(as) } : {} });
+            return { ids: liveIds(await r.json()), cache: String(r.headers.get('cache-control')), vary: String(r.headers.get('vary')) };
+        };
+        const ownPopout = async (when) => {
+            const own = await popout(ann, `stream=${oldSid}`);
+            assert.deepStrictEqual(own.ids, [oldSid], `${when}: the streamer's pop-out finds their unlisted stream by its number`);
+            assert.strictEqual(own.cache, 'private, no-store', `${when}: the streamer's answer is not for a cache`);
+            for (const as of [null, bob]) {
+                const other = await popout(as, `stream=${oldSid}`);
+                assert.deepStrictEqual(other.ids, [], `${when}, ${as ? 'another account' : 'signed out'}: the pop-out by the number finds nothing`);
+                assert.match(other.vary, /Cookie/, `${when}: a shared cache keys the answer by the sign-in`);
+            }
+        };
+        await ownPopout('no name yet');
+        const sql0105 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0105_unlisted_slots_named.sql'), 'utf8');
+        await db.run(sql0105.split('\n').filter((l) => !l.startsWith('--')).join('\n'));
+        const oldName = (await db.get('SELECT slug FROM managed_streams WHERE id = ?', [old])).slug;
+        assert.ok(oldName, 'migration 0105 named it');
+        await ownPopout('after 0105');
+        assert.deepStrictEqual((await popout(null, `stream=${oldSid}&slot=${oldName}`)).ids, [oldSid], 'after 0105: by its new name, anybody');
         // A listed stream reads by its number as before.
         const open = await slot(bob, 'open', 'Open');
         const openSid = await live(bob, open, 'Open stream');
@@ -177,6 +201,8 @@ const db = require('../server/db/database');
             assert.match(String(r.headers.get('cache-control')), /^public/, 'a listed stream\'s PIPs stay shared-cacheable');
         }
         assert.deepStrictEqual(liveIds((await call('GET', `/streams/channel/${B}/live?stream=${openSid}`)).body), [openSid]);
+        for (const as of [bob, ann]) assert.deepStrictEqual(liveIds((await call('GET', `/streams/channel/${B}/live?stream=${openSid}`, { as })).body), [openSid], 'a listed stream\'s pop-out, signed in');
+        assert.match(String((await fetch(`http://127.0.0.1:${server.address().port}/api/streams/channel/${B}/live?stream=${openSid}`)).headers.get('cache-control')), /^public/, 'a listed pop-out read stays shared-cacheable signed out');
         assert.strictEqual((await call('GET', `/streams/channel/${B}/resolve/${open}`)).body.live_stream_id, openSid, 'a listed slot resolves by its number');
         quiet('unlisted-by-name: a named unlisted slot opens by its name only, never by its number or its stream\'s');
         process.exit(0);
