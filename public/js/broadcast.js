@@ -356,7 +356,7 @@ function updateRsRestreamSlotUI() {
         html += `<button class="bc-ctrl-btn bc-ctrl-btn-sm" onclick="startOrRetryRsRestream()"><i class="fa-solid fa-play"></i> Start</button>`;
     }
     html += '</div>';
-    if (rsSrv) html += rsDetailLine(rsSrv);
+    html += rsSrv ? rsDetailLine(rsSrv) : rsSignoffLine();
 
     panel.innerHTML = html;
 }
@@ -2618,6 +2618,7 @@ function cleanupStream(streamId) {
         clearGlobalDisplayTimers();
         releaseWakeLock();
         stopRestreamStatusPolling();
+        followRsSignoff();
         // Close any background broadcast chat WS now that we're no longer live
         if (typeof destroyBgBroadcastChat === 'function') destroyBgBroadcastChat();
     }
@@ -4746,6 +4747,7 @@ async function stopRestreamDest(destId) {
 let _lastRestreamStatuses = {};
 /** streamId → server-side RobotStreamer passthrough status (null when no relay session). */
 let _lastRsServerStatuses = {};
+let _rsSignoffNote = null, _rsSignoffPending = false, _rsSignoffTimer = null;
 /** streamId → its slot (null for none), from the same answer; null when the server sent none. */
 let _lastRestreamSlots = null;
 /** Server clock minus this browser's, so retry countdowns follow the server's clock. */
@@ -4877,6 +4879,8 @@ async function pollRestreamStatus() {
         // A RobotStreamer Start or Stop that settled after this poll was sent is newer than its relay state.
         if (action === _rsServerActionVersion) {
             _lastRsServerStatuses = data.robotstreamer || {};
+            _rsSignoffNote = typeof data.robotstreamer_signoff === 'string' ? data.robotstreamer_signoff : null;
+            _rsSignoffPending = data.robotstreamer_signoff_pending === true;
             const streamId = rsServerStreamIdFor(null);
             if (rsServerPassthrough() && streamId) showRsServerState(streamId, _lastRsServerStatuses[streamId]);
         }
@@ -4963,8 +4967,27 @@ function restreamRsRowHtml() {
             <div class="bc-restream-actions">
                 ${actions}
             </div>
-            ${rsDetailLine(rsSrv)}
+            ${rsSrv ? rsDetailLine(rsSrv) : rsSignoffLine()}
         </div>`;
+}
+
+/** What the server says after a RobotStreamer restream ended (rs-signoff.js), or nothing once RobotStreamer shows it off. */
+function rsSignoffLine() {
+    return _rsSignoffNote ? `<div class="bc-restream-detail"><span class="bc-restream-warn">${esc(_rsSignoffNote)}</span></div>` : '';
+}
+
+/**
+ * After the last stream ended the status poll stops; RobotStreamer is looked at 2.5 minutes later. So ask again every
+ * 30 s for 3 minutes, and on while the server still looks or has something to say (2 hours at most).
+ */
+function followRsSignoff(n = 0) {
+    clearTimeout(_rsSignoffTimer);
+    if (isStreaming() || n >= 240 || !canUseRobotStreamerRestream()) return;
+    _rsSignoffTimer = setTimeout(async () => {
+        if (isStreaming()) return;
+        await pollRestreamStatus();
+        if (n < 6 || _rsSignoffPending || _rsSignoffNote) followRsSignoff(n + 1);
+    }, 30000);
 }
 
 function fmtUptime(ms) {

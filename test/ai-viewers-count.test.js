@@ -156,9 +156,14 @@ const path = require('path');
     assert.match(read('public/kiosk.html'), /watching\$\{ai>0\?/, 'kiosk cards show · N AI');
     assert.match(read('public/js/channel-embed.js'), /aiViewers/, 'embed state carries the AI viewers');
     assert.match(read('public/obs/viewers.html'), /· \$\{fmt\(ai\)\} AI/, 'OBS overlay shows the AI breakdown visibly');
-    assert.match(read('public/js/app-home.js'), /includes up to \$\{aiPeak\} AI viewers/, 'home 24h chart names the AI viewers');
-    assert.match(read('public/js/app-home.js'), /hero-stat-ai[\s\S]*aiNow = Number\(d\.aiViewersNow\)/, 'home poll updates the visible AI split and disclosure');
-    assert.ok(!/People watching over the last/.test(read('public/js/app-home.js')), 'home 24h chart no longer calls the AI-inclusive total people watching');
+    // The stat board is drawn by public/js/home-hero-copy.js for the server and the browser alike; app-home.js
+    // keeps the poll that updates it in place.
+    assert.match(read('public/js/home-hero-copy.js'), /includes up to \$\{aiPeak\} AI viewers/, 'home 24h chart names the AI viewers');
+    assert.match(read('public/js/home-hero-copy.js'), /class="hero-stat-ai"/, 'home board draws the visible AI split');
+    assert.match(read('public/js/app-home.js'), /aiNow = Number\(d\.aiViewersNow\)[\s\S]*querySelector\('\.hero-stat-ai'\)[\s\S]*_homeWatchTitle\(aiNow/, 'home poll updates the visible AI split and disclosure');
+    for (const f of ['public/js/app-home.js', 'public/js/home-hero-copy.js']) {
+        assert.ok(!/People watching over the last/.test(read(f)), `home 24h chart no longer calls the AI-inclusive total people watching (${f})`);
+    }
     assert.match(read('server/menu-card.js'), /ai_viewer_count/, 'menu card shows watching · N AI');
     assert.match(read('server/home/digest.js'), /ai_viewer_count/, 'digest shows · N AI');
 

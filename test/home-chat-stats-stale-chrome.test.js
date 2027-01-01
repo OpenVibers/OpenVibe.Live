@@ -75,7 +75,7 @@ async function measure() {
                 <section class="active" id="page-home"><div class="hero"><div id="hero-stats" class="hero-stats">
                     <div class="hero-stat" data-stat="chatMessages"><span class="hero-stat-num" data-n="123456789">123M</span></div>
                 </div></div></section>
-                <script>(${responseFixture.toString()})();</script><script src="${asset('js/app-home.js')}"></script>`);
+                <script>(${responseFixture.toString()})();</script><script src="${asset('js/home-hero-copy.js')}"></script><script src="${asset('js/app-home.js')}"></script>`);
             for (const width of [390, 1280]) {
                 const page = await h.openPage(browser, context, { width, height: 900, block: ['https://*', 'http://*'] });
                 try {

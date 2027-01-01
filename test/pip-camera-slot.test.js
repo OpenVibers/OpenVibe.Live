@@ -77,8 +77,8 @@ const put = routes.slice(routes.indexOf("router.put('/managed/:id'"), routes.ind
 assert.ok(/cannot be its own picture-in-picture camera/.test(put), 'self-reference must be rejected with a clear error');
 assert.ok(/That slot belongs to someone else/.test(put), 'cross-owner references must be rejected');
 assert.ok(/stream\.pip_overlay = first \?/.test(routes), 'the viewer endpoints still expose the first live PIP for the N-1 player');
-assert.ok(/await attachPips\(liveStream\);/.test(routes), 'the channel page\'s live streams carry their PIPs (they never did)');
-assert.ok(/router\.get\('\/:id', optionalAuth[\s\S]{0,4000}await attachPips\(stream\);/.test(routes), 'and GET /:id');
+assert.ok(/await attachPips\(liveStream[,)]/.test(routes), 'the channel page\'s live streams carry their PIPs (they never did)');
+assert.ok(/router\.get\('\/:id', optionalAuth[\s\S]{0,4000}await attachPips\(stream[,)]/.test(routes), 'and GET /:id');
 console.log('OK G: the old single-PIP field keeps its checks; both stream routes carry PIPs');
 
 // ── H: the viewer overlay is an independent session, torn down with the player ───────

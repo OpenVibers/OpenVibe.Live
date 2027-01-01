@@ -49,9 +49,11 @@ async function runnerOf(robotId, userId) {
 
 /**
  * Stop the robot bound to this stream's channel, if there is one and Bot is configured. Resolves to
- * { stopped, robot_id } either way; a Bot failure is logged, never thrown into the stream's end.
+ * { stopped, robot_id } either way; a Bot failure is logged, never thrown into the stream's end. timeoutMs is how long
+ * Bot's answer is waited for (2.5 s); a test whose Bot is in its own process, behind a database in that process too,
+ * gives it longer, since there the time measures the test's machine, not Bot.
  */
-async function stop(row, { fetchImpl = globalThis.fetch } = {}) {
+async function stop(row, { fetchImpl = globalThis.fetch, timeoutMs = TIMEOUT_MS } = {}) {
     const bound = await boundTo(row);
     if (!bound) return { stopped: false, robot_id: null };
     const { robotId } = bound;
@@ -66,7 +68,7 @@ async function stop(row, { fetchImpl = globalThis.fetch } = {}) {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-OV-Bot-Kill': SECRET() },
             body: JSON.stringify({ reason: 'agent_stream_ended', stream_id: row.public_id || null, subject: runner.subject }),
-            signal: AbortSignal.timeout(TIMEOUT_MS),
+            signal: AbortSignal.timeout(timeoutMs),
         });
         if (!res.ok) {
             console.warn(`[AgentStream] Bot did not stop ${robotId}: ${res.status}`);

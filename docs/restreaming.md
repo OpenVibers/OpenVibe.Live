@@ -104,6 +104,12 @@ viewers a live robot with a black picture. The session therefore ends on any of:
 3. an explicit stop: the broadcaster's **Stop** button (`POST /api/robotstreamer/restream/stop`),
    the integration being disabled, or any of the stream-end paths below.
 
+RobotStreamer now and then misses a sign-off and shows the robot live with nobody in its room, so 2.5 minutes after an
+end Live looks at the robot's page and, while it still shows online with nobody sending there, signs off again (at most
+six times, with growing waits; a new go-live ends the check at once; `server/integrations/rs-signoff.js`). The end is
+kept on the slot's row (`passthrough_ended_at`), so a restart of Live looks again, and the streamer's RobotStreamer row
+says "RobotStreamer still shows you live. Signing off again." until it is offline.
+
 ### Following a broadcaster who reconnects
 
 A broadcaster whose network drops produces again on a new transport while the old producers stay open on the dead one

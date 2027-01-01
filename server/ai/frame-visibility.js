@@ -29,25 +29,36 @@ async function itemNow(kind, id) {
     try { return stateOf(kind === 'clip' ? await media.getClip(id, fresh()) : await media.getVod(id, fresh())); } catch { return 'unknown'; }
 }
 
-/** What a live stream's recording is now (every part; a clips-only buffer is no recording anyone watches). */
-async function streamNow(stream) {
-    const sid = Number(stream && stream.id);
-    if (!Number.isSafeInteger(sid) || sid <= 0) return 'unknown';
+/**
+ * Every recording row Media has of one stream, private ones and every part, clips-only buffers too, read fresh; null when
+ * Media did not answer with a list. Also read by lineage/recording-visibility.js.
+ */
+async function streamRows(sid) {
+    if (!Number.isSafeInteger(sid) || sid <= 0) return null;
     // Every page: a stream with more rows than one page (reconnects, clips buffers) had its older parts unread, and a
     // private one among them let the frame go. A list that does not end within MAX_PAGES is not an answer.
     let rows = [];
     for (let page = 0; ; page++) {
-        if (page >= MAX_PAGES) return 'unknown';
+        if (page >= MAX_PAGES) return null;
         let got;
         try {
             const r = await media.listVods({ stream_id: sid, include_private: 1, include_recording: 1, include_parts: 1, limit: PAGE, offset: page * PAGE }, fresh());
             got = Array.isArray(r) ? r : (r && Array.isArray(r.vods) ? r.vods : null);
-        } catch { return 'unknown'; }
-        if (!got) return 'unknown';
+        } catch { return null; }
+        if (!got) return null;
         rows = rows.concat(got);
         if (got.length < PAGE) break;
     }
-    rows = rows.filter((v) => v && !v.clips_only && Number(v.stream_id ?? sid) === sid);
+    return rows.filter((v) => v && Number(v.stream_id ?? sid) === sid);
+}
+
+/** What a live stream's recording is now (every part; a clips-only buffer is no recording anyone watches). */
+async function streamNow(stream) {
+    const sid = Number(stream && stream.id);
+    if (!Number.isSafeInteger(sid) || sid <= 0) return 'unknown';
+    let rows = await streamRows(sid);
+    if (!rows) return 'unknown';
+    rows = rows.filter((v) => !v.clips_only);
     if (rows.length) {
         const states = rows.map(stateOf);
         return states.includes('unknown') ? 'unknown' : (states.includes('hidden') ? 'hidden' : 'public');
@@ -57,4 +68,4 @@ async function streamNow(stream) {
     return stateOf({ visibility: planned });
 }
 
-module.exports = { itemNow, streamNow, stateOf };
+module.exports = { itemNow, streamNow, streamRows, stateOf };

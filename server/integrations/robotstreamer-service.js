@@ -15,6 +15,7 @@ const delivery = require('../chat/chat-delivery');
 const { authenticateWs, wsTokenAllows } = require('../auth/auth');
 
 const rsOutbound = require('./rs-outbound-cap');
+const roomOwner = require('./room-owner');
 const RS_CAPACITY_CODE = rsOutbound.CODE;
 function knownViewerCount(value) {
     if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d+$/.test(value))) return null;
@@ -879,8 +880,11 @@ class RobotStreamerService {
                         : await db.getChannelByUserId(stream.user_id);
                     hidden = !!(channel && chatReads.isRelayUserHidden(channel.id, 'rs', rawUsername));
                 } catch { /* non-critical — allow message through on error */ }
+                // A log code: does its sender own this robot (room-owner.js, five seconds at most)? Other lines wait for nothing.
+                const ownsChannel = roomOwner.hasCode(msgText) ? await roomOwner.rsOwnsRoom({ robotId: bridge.robotId, senderId: data.user_id,
+                    senderName: data.username, text: msgText, token: bridge.token, load: (t, id, o) => this.robotPageLoad(t, id, o) }).catch(() => null) : null;
                 logRelay({ platform: 'rs', channel: data.robot_id ? String(data.robot_id) : bridge.robotId, channelName: data.stream_name || null,
-                    username: rawUsername, message: msgText, avatarUrl: data.avatar || null, streamId: stream.id, hidden });
+                    username: rawUsername, message: msgText, avatarUrl: data.avatar || null, streamId: stream.id, hidden, ownsChannel });
                 if (hidden) return; // Silently drop messages from hidden/banned relay users
 
                 // Record this relay user (first message = join date) so RobotStreamer
@@ -912,7 +916,7 @@ class RobotStreamerService {
                 // Chat persists, broadcasts, mirrors and reads it aloud in one call.
                 delivery.after(delivery.message({
                     stream_id: stream.id, username, message: msgText, message_type: 'chat', is_global: false,
-                    source_platform: 'rs', mirror: true,
+                    source_platform: 'rs', mirror: true, owns_channel: ownsChannel === true ? true : undefined,
                     frame: { role: 'external', profile_color: '#7dd3fc', avatar_url: data.avatar || undefined },
                     tts: { identity_key: `rs:${username}` },
                 }), async (id) => await rsFollowUps(stream, username, rawUsername, msgText, data.avatar, id));
@@ -1176,6 +1180,15 @@ class RobotStreamerService {
             return;
         }
 
+        // The browser's join goes upstream with the token: only to robotstreamer.com, its certificate checked (rs-tls.js).
+        let tlsOptions;
+        try { tlsOptions = await require('./rs-tls').prepare(upstreamUrl); } catch (err) {
+            console.warn('[RS Publish]', err.message);
+            if (ws.readyState === WebSocket.OPEN) ws.close(1011, 'video server not verified');
+            return;
+        }
+        if (ws.readyState !== WebSocket.OPEN) return;
+
         console.log('[RS Publish] Connecting upstream:', upstreamUrl);
         console.log('[RS Publish] Early messages buffered:', earlyMessages.length);
 
@@ -1186,7 +1199,7 @@ class RobotStreamerService {
                 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
             },
             maxPayload: 512 * 1024,
-            rejectUnauthorized: false,
+            ...tlsOptions,
             handshakeTimeout: 15000,
         });
         publishEntry.upstream = upstream;
