@@ -1,0 +1,147 @@
+'use strict';
+/**
+ * One title everywhere (the Go live panel's Restreams part, public/js/broadcast-workspace.js _glOneTitle): the title
+ * and category a streamer gives a slot also go to their Twitch and Kick, through OpenRestream's
+ * PUT /api/v1/streams/:id/channel-info (its server/channel/info.js), in their name (X-OV-Subject), with the connected
+ * account's `channel` right.
+ *
+ * Off behind the switches that already exist: OpenRestream configured here (OPENRE_URL), the person's restreams going
+ * through it (restream-by.js), and OPENRE_CHANNEL_INFO with OPENRE_ACCOUNTS there (it answers 404 while off). Then off
+ * for each person until they switch it on (users.one_title, migration 0112).
+ *  - Only the slot owner's own change goes (their edit, their Auto title, their API token, going live): never staff's.
+ *  - Sent as they wrote it: nothing is added (no site is named on Twitch: its simulcast rules).
+ *  - Once per change: what was sent is not sent again (the Go live page saves the title with every setting). Going live
+ *    sends again only what did not reach every platform; a call that got no answer is tried with the next change.
+ *    One person's sends go in order.
+ *  - A slot that is not on air while another of theirs is does not change the channel the live one is using.
+ *  - Never two writers: while it is on, Live's own Keep title rests on PLATFORMS (profiles-elsewhere keepTitle).
+ * What each platform said the last time is kept for the panel, in memory (a restart forgets it, nothing else).
+ */
+const db = require('../db/database');
+const client = require('./openre-client');
+
+const PLATFORMS = ['twitch', 'kick'];
+const NAMES = { twitch: 'Twitch', kick: 'Kick' };
+const STATES = ['set', 'unchanged', 'unsure', 'not_connected', 'no_right', 'connect_again', 'unavailable', 'failed'];
+const TTL_MS = { on: 5 * 60000, off: 60000, away: 15000 };
+let opened = null;            // { value: on | off | away, at }: whether OpenRestream has it switched on
+const sent = new Map();       // user → { title, category, complete }: what was sent, and whether every platform took it
+const last = new Map();       // user → { at, slot_id, title, category, platforms }
+const tails = new Map();      // user → the end of their queue of sends
+
+/** 'on', 'off' (OpenRestream's GET /api/v1/categories is 404 while it is off there) or 'away' (no answer just now:
+ *  not the same as off, so a person's switch stays on and Keep title keeps resting). */
+async function open() {
+    if (opened && Date.now() - opened.at < TTL_MS[opened.value]) return opened.value;
+    let value;
+    try { value = (await client.request('GET', '/api/v1/categories?q=')) ? 'on' : 'away'; } catch (err) { value = err && err.status === 404 ? 'off' : 'away'; }
+    opened = { value, at: Date.now() };
+    return value;
+}
+
+/** The person's subject when the switch is theirs to see at all (even while OpenRestream is away), else null. */
+async function reachable(userId) {
+    if (!client.enabled()) return null;
+    if (await require('./restream-by').restreamBy(userId) !== 'openre') return null;
+    const subject = await require('../auth/identity-sync').subjectOf(userId);
+    return subject && await open() !== 'off' ? subject : null;
+}
+
+async function switchedOn(userId) {
+    if (!client.enabled()) return false;
+    const row = await db.get('SELECT one_title FROM users WHERE id = ?', [Number(userId)]);
+    return !!(row && row.one_title);
+}
+
+/** The platforms One title writes for this person right now: there Keep title rests. [] while it is off. */
+async function rests(userId) {
+    return await switchedOn(userId) && await reachable(userId) ? [...PLATFORMS] : [];
+}
+
+/** For the panel: null when the switch is not shown, else { on, platforms, last, away }. */
+async function stateOf(userId) {
+    if (!await reachable(userId)) return null;
+    return { on: await switchedOn(userId), platforms: PLATFORMS.map((p) => NAMES[p]), last: last.get(Number(userId)) || null, away: await open() === 'away' };
+}
+
+async function setOn(userId, on) {
+    if (!await reachable(userId)) throw Object.assign(new Error('One title everywhere is not open yet.'), { status: 503, code: 'one_title.off' });
+    if (on && await open() === 'away') throw Object.assign(new Error('Twitch and Kick cannot be reached just now. Try again in a minute.'), { status: 503, code: 'one_title.away' });
+    await db.run('UPDATE users SET one_title = ? WHERE id = ?', [!!on, Number(userId)]);
+    if (!on) sent.delete(Number(userId));   // switched on again: the next change goes, even the same words
+    return stateOf(userId);
+}
+
+const text = (v, max) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
+
+/** What went wrong with the whole call, in plain words, for each platform. */
+function refused(err) {
+    const code = err && err.code;
+    const message = code === 'validation.title' ? 'It takes a title of 1 to 140 characters. Nothing changed there.'
+        : code === 'validation.category' ? 'It takes a category of 1 to 100 characters. Nothing changed there.'
+            : err && err.status === 404 ? 'One title everywhere is off just now. Nothing changed there.'
+                : 'It could not be reached just now. Nothing changed there; the next change tries again.';
+    return PLATFORMS.map((platform) => ({ platform, name: NAMES[platform], state: 'failed', message: `${NAMES[platform]}: ${message}`, connect_url: null }));
+}
+
+function rowsOf(answer) {
+    const theirs = Array.isArray(answer && answer.platforms) ? answer.platforms : [];
+    const { connectUrl } = require('./accounts');
+    return PLATFORMS.map((platform) => {
+        const a = theirs.find((x) => x && x.platform === platform);
+        if (!a) return null;
+        const state = STATES.includes(a.state) ? a.state : 'failed';
+        return { platform, name: NAMES[platform], state, message: text(a.message, 300) || `${NAMES[platform]} gave no answer.`,
+            connect_url: ['not_connected', 'no_right', 'connect_again'].includes(state) ? connectUrl(a.connect_url, platform) : null };
+    }).filter(Boolean);
+}
+
+async function sendNow(slot, change, again) {
+    const userId = Number(slot.user_id);
+    if (!await switchedOn(userId)) return null;
+    const subject = await reachable(userId);
+    if (!subject) return null;
+    const had = sent.get(userId) || {};
+    const body = {};
+    const title = text(change.title, 140);
+    const category = text(change.category, 100);
+    const fresh = (field, v) => v && (v !== had[field] || (again && had.complete === false));
+    if (fresh('title', title)) body.title = title;
+    if (fresh('category', category)) body.category = category;
+    if (!Object.keys(body).length) return null;
+    const onAir = await db.all('SELECT managed_stream_id FROM streams WHERE user_id = ? AND is_live = 1', [userId]);
+    if (onAir.length && !onAir.some((s) => Number(s.managed_stream_id) === Number(slot.id))) return null;
+    const def = await client.streamForSlot(slot.id).catch(() => null);
+    if (!def || typeof def.id !== 'string' || !def.id) return null;
+    let platforms;
+    try {
+        platforms = rowsOf(await client.request('PUT', `/api/v1/streams/${encodeURIComponent(def.id)}/channel-info`, { body, subject }));
+        const took = platforms.length === PLATFORMS.length && platforms.every((p) => p.state === 'set' || p.state === 'unchanged');
+        const covers = ['title', 'category'].every((f) => body[f] || !had[f]);
+        sent.set(userId, { ...had, ...body, complete: took && (covers || had.complete !== false) });
+    } catch (err) {
+        platforms = refused(err);
+    }
+    const out = { at: new Date().toISOString(), slot_id: Number(slot.id), title: body.title || null, category: body.category || null, platforms };
+    last.set(userId, out);
+    return out;
+}
+
+/**
+ * A change of a slot's title or category: { title?, category? }; by = who made it; again: going live. → what each
+ * platform said, or null when nothing was sent (not the owner, switched off, nothing new, another slot on air, no
+ * stream there).
+ */
+function send(slot, change = {}, { by, again = false } = {}) {
+    if (!slot || !slot.id || !slot.user_id || by == null || Number(by) !== Number(slot.user_id)) return Promise.resolve(null);
+    const key = Number(slot.user_id);
+    const run = (tails.get(key) || Promise.resolve()).then(() => sendNow(slot, change, again));
+    const tail = run.catch(() => {});
+    tails.set(key, tail);
+    tail.then(() => { if (tails.get(key) === tail) tails.delete(key); });
+    return run;
+}
+
+function _reset() { opened = null; sent.clear(); last.clear(); tails.clear(); }
+
+module.exports = { send, rests, stateOf, setOn, open, PLATFORMS, _reset };

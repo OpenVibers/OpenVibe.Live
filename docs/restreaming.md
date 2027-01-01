@@ -181,6 +181,16 @@ the same as before, pixel for pixel.
   while One chat everywhere is on) and comes back to `/broadcast?restreams=accounts`, which opens this part.
   A platform Live already has a connection for counts as connected, so nobody is asked twice. While this
   browser is live, the link opens a new tab so the stream goes on.
+- **One title everywhere** (`GET/PUT /api/restream/one-title`, `server/openre/one-title.js`) sits beside the
+  accounts while OpenRestream has it on (`OPENRE_CHANNEL_INFO` and `OPENRE_ACCOUNTS` there: its
+  `GET /api/v1/categories` answers 404 while off). Each streamer switches it on (`users.one_title`, off to begin
+  with). Then the title and category of a slot go to their Twitch and Kick through OpenRestream's
+  `PUT /api/v1/streams/:id/channel-info`, in their name: from the Go live panel, Auto title, the API and going
+  live. Only the owner's own change goes, as they wrote it (nothing added: Twitch's simulcast rules), once per
+  change; going live sends again only what did not reach every platform. A slot that is not on air while another
+  one is does not change the channel. The part says per platform what happened, with a "Connect again" link that
+  asks for `for=…,channel`. While it is on, Live's own Keep title rests on Twitch and Kick, so a channel never
+  has two writers. OpenRestream away (no answer) is not off: the switch stays and Keep title keeps resting.
 - **A key that comes by itself:** a destination on OpenRestream whose key the connected account gave at
   go-live (`OPENRE_ACCOUNT_KEYS`) says so on its card, and that a typed key wins. OpenRestream's
   `stream_key_note` says what the account could not do. Both fields are only in the answer when they
@@ -279,6 +289,9 @@ never a real site).
 
 - `test/openre-accounts.test.js`: `/api/restream/accounts` switched off, away, on, Live's own connection,
   connect addresses, and a key from the account or typed.
+- `test/openre-one-title.test.js`: One title everywhere off there, off for the person, on (one call, as written,
+  Keep title resting), the same title again, staff, going live, another slot on air, away, a refusal.
+- `test/one-title-chrome.test.js`: its switch and what each platform said, in Chrome at 390 and 1280 px.
 - `test/one-chat-accounts-chrome.test.js`: the part in Chrome at 390 and 1280 px, light and dark. It is
   absent and the tab is unchanged while switched off; it shows the switches, the accounts and the way back
   when on. It also covers Chat's "Keep mine on OpenVibe".

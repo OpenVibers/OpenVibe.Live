@@ -4154,6 +4154,7 @@ async function _wsSaveAll() {
 
         _wsRenderSidebar();
         _glSyncSummaries();
+        if (typeof _glOneTitleAfterSave === 'function') _glOneTitleAfterSave();
         _wsShowSaveStatus('Saved', 'bc-ws-saved');
         setTimeout(() => { if (!_wsState.dirty && !_wsState.saving) _wsShowSaveStatus(''); }, 2500);
 
@@ -5732,7 +5733,7 @@ const _GL_ONE_ICONS = { twitch: 'fa-brands fa-twitch', kick: 'fa-brands fa-kick'
 let _glOneSeq = 0;      // the newest read
 let _glOneSaveSeq = 0;  // the newest save
 let _glOneAway = false;
-const _glOne = { chat: null, accounts: null };
+const _glOne = { chat: null, accounts: null, title: null };
 
 function _glOneEl(tag, props = {}, ...kids) {
     const n = document.createElement(tag);
@@ -5749,13 +5750,16 @@ function _glOneEl(tag, props = {}, ...kids) {
 
 async function _glOneDraw() {
     const seq = ++_glOneSeq;
-    const [chat, accounts] = await Promise.all([
+    const [chat, accounts, title] = await Promise.all([
         api('/chat/one-chat').catch(() => null),
         api('/restream/accounts').then((r) => (r && Array.isArray(r.accounts) && r.accounts.length ? r.accounts : null)).catch(() => null),
+        api('/restream/one-title').then((r) => (r && r.one_title) || null).catch(() => null),
     ]);
     if (seq !== _glOneSeq) return;
+    _glOneTitleSeq++;   // a title read begun before this one draws nothing
     _glOne.chat = chat && chat.available === true ? chat : null;
     _glOne.accounts = accounts;
+    _glOne.title = accounts ? title : null;   // beside the accounts only
     _glOneRender();
     _glOneCameBack();
 }
@@ -5772,6 +5776,7 @@ function _glOneRender() {
     const sum = [];
     if (chat) sum.push(chat.on ? 'One chat on' : 'One chat off');
     if (accounts) sum.push(`${accounts.filter((a) => a.state === 'connected').length} of ${accounts.length} connected`);
+    if (accounts && _glOne.title && _glOne.title.on) sum.push('One title on');
     const title = chat && accounts ? 'One chat and your accounts' : (chat ? 'One chat everywhere' : 'Your accounts');
     box.replaceChildren(
         _glOneEl('summary', {}, _glOneEl('span', { class: 'gl-one-t', text: title }), _glOneEl('small', { class: 'gl-one-v', text: sum.join(' · ') }),
@@ -5828,7 +5833,8 @@ async function _glOneSave(body, input) {
 
 function _glOneConnectUrl(a, withChat) {
     const u = new URL(a.connect_url);
-    u.searchParams.set('for', withChat ? 'video,chat' : 'video');
+    // One title everywhere on: the account is asked for the right to change the channel as well.
+    u.searchParams.set('for', ['video', withChat && 'chat', _glOne.title && _glOne.title.on && 'channel'].filter(Boolean).join(','));
     u.searchParams.set('next', `${location.origin}/broadcast?restreams=accounts`);
     return u.toString();
 }
@@ -5850,7 +5856,75 @@ function _glOneAccounts(accounts, withChat) {
             _glOneEl('span', { class: 'gl-one-acct-state', text: state }), act));
     }
     return _glOneEl('div', { class: 'gl-one-accounts' },
-        _glOneEl('p', { class: 'gl-one-line', text: 'Connect each account once. Your places and your chat use it from then on.' }), list);
+        _glOneEl('p', { class: 'gl-one-line', text: 'Connect each account once. Your places and your chat use it from then on.' }), list,
+        _glOne.title ? _glOneTitle(_glOne.title, withChat, live) : null);
+}
+
+/* One title everywhere (/api/restream/one-title, server/openre/one-title.js): the person's switch, and what each
+ * platform said about the last title or category sent there. */
+let _glOneTitleSeq = 0;
+let _glOneTitleTimer = null;
+function _glOneTitle(t, withChat, live) {
+    const names = (t.platforms || []).join(' and ');
+    const part = _glOneEl('div', { class: 'gl-one-title', role: 'group', 'aria-label': 'One title everywhere' },
+        _glOneSwitch('gl-one-title-on', 'One title everywhere', `The title and category you set here also go to ${names}, just as you wrote them. Keep title rests there while this is on.`,
+            t.on, (e) => _glOneTitleSave(e.target)));
+    if (t.on && t.away) part.append(_glOneEl('p', { class: 'gl-one-line', text: `${names} cannot be reached just now. The next change tries again.` }));
+    const said = t.on && t.last && Array.isArray(t.last.platforms) ? t.last.platforms : [];
+    if (!said.length) return part;
+    const list = _glOneEl('ul', { class: 'gl-one-said', 'aria-label': 'What each platform said', 'aria-live': 'polite' });
+    for (const p of said) {
+        const ok = p.state === 'set' || p.state === 'unchanged';
+        const go = p.connect_url ? _glOneEl('a', { class: 'btn btn-small btn-outline gl-one-said-go', href: _glOneConnectUrl(p, withChat),
+            text: 'Connect again', 'aria-label': `Connect ${p.name} again`, ...(live ? { target: '_blank', rel: 'noopener', onclick: () => { _glOneAway = true; } } : {}) }) : null;
+        list.append(_glOneEl('li', { class: `gl-one-said-row ${ok ? 'is-ok' : 'is-not'}`, 'data-platform': p.platform },
+            _glOneEl('i', { class: `${_GL_ONE_ICONS[p.platform] || 'fa-solid fa-globe'} gl-one-said-mark`, 'aria-hidden': 'true' }),
+            _glOneEl('span', { class: 'gl-one-said-text', text: p.message }), go));
+    }
+    part.append(list);
+    return part;
+}
+
+async function _glOneTitleRead() {
+    const seq = ++_glOneTitleSeq;
+    const r = await api('/restream/one-title').catch(() => null);
+    if (seq !== _glOneTitleSeq || !_glOne.accounts) return;
+    _glOne.title = (r && r.one_title) || null;
+    const box = document.getElementById('gl-one');
+    const open = box ? box.open : false;
+    _glOneRender();
+    const again = document.getElementById('gl-one');
+    if (again) again.open = open;
+}
+
+/** After the slot is saved: what the platforms said comes a moment later. */
+function _glOneTitleAfterSave() {
+    if (!_glOne.title || !_glOne.title.on) return;
+    clearTimeout(_glOneTitleTimer);
+    _glOneTitleTimer = setTimeout(_glOneTitleRead, 2500);
+}
+
+async function _glOneTitleSave(input) {
+    input.disabled = true;
+    const on = input.checked;
+    const seq = ++_glOneTitleSeq;   // an older answer draws nothing
+    _glOneSeq++;                    // nor does a read of the whole part begun before this save
+    try {
+        const r = await api('/restream/one-title', { method: 'PUT', body: { on } });
+        if (seq === _glOneTitleSeq) _glOne.title = (r && r.one_title) || null;
+    } catch (e) {
+        input.checked = !on;
+        toast((e && e.message) || 'Could not save that. Try again.', 'error');
+        if (seq === _glOneTitleSeq && e && e.data && e.data.code === 'one_title.off') _glOne.title = null;
+    } finally {
+        input.disabled = false;
+    }
+    if (seq !== _glOneTitleSeq) return;
+    const box = document.getElementById('gl-one');
+    const open = box ? box.open : false;
+    _glOneRender();
+    const again = document.getElementById('gl-one');
+    if (again) { again.open = open; const same = document.getElementById(input.id); if (same) same.focus(); }
 }
 
 /** Back from a platform's sign-in: this tab opened on the part, and one word about how it went. */

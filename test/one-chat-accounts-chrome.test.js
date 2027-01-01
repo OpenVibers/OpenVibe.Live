@@ -56,6 +56,8 @@ const keepRows = section(chatJs, '<label class="csp-row" data-keep-mine', '<p cl
     // OpenRestream's accounts (OPENRE_ACCOUNTS) and Chat's one-chat (CHAT_OPENRE_OUT), each switched by the test.
     let accounts = null;
     client.request = async (method, p) => {
+        // One title everywhere off there (OPENRE_CHANNEL_INFO): test/one-title-chrome.test.js draws it on.
+        if (`${method} ${p}` === 'GET /api/v1/categories?q=') throw Object.assign(new Error('off'), { status: 404, code: 'openre.not_found' });
         assert.equal(`${method} ${p}`, 'GET /api/v1/accounts');
         if (!accounts) throw Object.assign(new Error('off'), { status: 404, code: 'openre.not_found' });
         return { accounts };
