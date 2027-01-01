@@ -1464,96 +1464,12 @@ function _homeHeroFrame(html, image) {
     return _heroLayer(html.replace(/<\/head>/i, () => `    <link rel="preload" as="image" href="${esc(image)}" fetchpriority="high">\n</head>`), image);
 }
 
-// The home stat board as the browser draws it (public/js/app-home.js, _renderHeroStats): "Right now" with its 24-hour
-// viewers line beside the grid of totals, each with its week. The server drew the older three-row board, so every load
-// redrew it in another shape and grew it about 100 px once the browser took over. Numbers and pills match app-home.js;
-// test/home-hero-first-paint.test.js compares the two boards. Charts and tooltips come with the browser's board.
-const _statCount = (n) => { n = Number(n) || 0; return n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k' : String(n); };
-function _statFmt(n) {
-    n = Math.max(0, Math.round(Number(n) || 0));
-    if (n >= 1000000) return (n / 1000000).toFixed(n >= 10000000 ? 0 : 1).replace(/\.0$/, '') + 'M';
-    return n >= 100000 ? Math.round(n / 1000) + 'k' : n.toLocaleString('en-US');
-}
-const _half = (cls, html) => ({ cls, html });
-const _pair = (tip, left, right) => `<span class="hero-stat-delta hero-stat-pair" title="${esc(tip)}">${[left, right].filter(Boolean).map((h) => `<span class="hsp ${h.cls}">${h.html}</span>`).join('')}</span>`;
-function _trendHalf(w, pw) {
-    w = Number(w); pw = Number(pw);
-    if (!Number.isFinite(w) || !Number.isFinite(pw)) return null;
-    if (pw === 0) return w > 0 ? _half('is-new', 'new') : null;
-    const pct = Math.round(((w - pw) / pw) * 100);
-    return pct === 0 ? _half('is-flat', '<i></i>0%') : _half(pct > 0 ? 'is-up' : 'is-down', `<i></i>${Math.abs(pct)}%`);
-}
-function _baselinePill(now, avg, peak, shownNow = now) {
-    const n = Number(now) || 0, a = Number(avg);
-    const shown = Number.isFinite(Number(shownNow)) ? Number(shownNow) : n;
-    const fmtAvg = (v) => (v < 10 ? String(Math.round(v * 10) / 10) : _statCount(Math.round(v)));
-    const words = `${_statCount(shown)} right now${shown !== n ? ` (${_statCount(n)} with all AI viewers)` : ''}`;
-    if (!Number.isFinite(a) || a <= 0) {
-        return _pair(n > 0 ? `${words} — nothing recorded in the last 24h` : 'Nothing in the last 24h', _half('is-flat', '24 h'), _half(n > 0 ? 'is-up' : 'is-flat', n > 0 ? 'first' : 'quiet'));
-    }
-    const tip = [words, `${fmtAvg(a)} on average over the last 24h`, ...(Number.isFinite(Number(peak)) ? [`peak ${_statCount(Math.round(peak))}`] : [])].join(' · ');
-    const left = _half('is-flat', `avg ${fmtAvg(a)}`);
-    if (n === 0) return _pair(tip, left, _half('is-flat', 'quiet'));
-    const pct = Math.round(((n - a) / a) * 100);
-    return _pair(tip, left, _half(pct > 0 ? 'is-up' : pct < 0 ? 'is-down' : 'is-flat', `<i></i>${Math.abs(pct)}%`));
-}
-function _windowPill(w, pw) {
-    if (w == null || pw == null || !Number.isFinite(Number(w)) || !Number.isFinite(Number(pw))) return '';
-    const trend = _trendHalf(w, pw);
-    return trend ? _pair(`${_statCount(w)} in the last 7 days, against ${_statCount(pw)} the seven days before`, _half('is-flat', '7 days'), trend) : '';
-}
-function _recentPill(rec, u = '') {
-    const w = rec?.w == null ? NaN : Number(rec.w), pw = rec?.pw == null ? NaN : Number(rec.pw);
-    if (!Number.isFinite(w) || (w === 0 && !Number.isFinite(pw))) return '';
-    const prev = Number.isFinite(pw) ? `, against ${_statCount(pw)}${u} the seven days before` : '';
-    const amount = w === 0 ? '0' : `${w > 0 ? '+' : '-'}${_statCount(Math.abs(w))}${u}`;
-    return _pair(`${_statCount(Math.abs(w))}${u} in the last 7 days${prev}`, _half(w === 0 ? 'is-flat' : w > 0 ? 'is-up' : 'is-down', `<b>${amount}</b>`), _trendHalf(w, pw));
-}
+// The home stat board's strip: "Right now" with its 24-hour viewers line beside the grid of totals, each with its week.
+// public/js/home-hero-copy.js `board` draws it, the browser's board (app-home.js) too, so the board the browser draws over
+// this one has the same cells in the same places (a second copy here drifted once, and every load redrew the board in
+// another shape). Tooltips and charts come with the browser's board; test/home-stat-board-shared.test.js holds both to it.
 function _homeStatBoard(stats) {
-    const R = stats.recent || {}, CC = stats.concurrency || {};
-    // A number at rest is plain text on the board's own line height, here as in the browser (ov-odometer.js), so nothing moves.
-    const cell = ({ key, icon, num, label, cls = '', pill, ai }) => {
-        const chat = key === 'chatMessages' || key === 'weeklyActive';
-        const unknown = chat && !Number.isFinite(num);
-        // A known Chat count carries its number, so the browser can keep it as the last confirmed count during an outage.
-        const count = unknown ? ' aria-label="Unavailable"' : `${chat ? ` data-n="${Math.max(0, Math.round(num))}"` : ''}`;
-        const aiSpan = ai == null ? '' : ` <span class="hero-stat-ai" data-ai="${ai}"${ai > 0 ? '' : ' hidden'}>· ${ai} AI</span>`;
-        return `<div class="hero-stat ${cls}"${key ? ` data-stat="${key}"` : ''}><i class="fa-solid ${icon}" aria-hidden="true"></i><div class="hero-stat-meta"><span class="hero-stat-num"${count}>${unknown ? '—' : _statFmt(num)}</span><span class="hero-stat-label">${label}${aiSpan}</span></div>${unknown ? '' : pill}</div>`;
-    };
-    const total = (key, icon, label, num, rec, unit = '') => cell({ key, icon, num, label, pill: _recentPill(rec, unit) });
-    const live = (n) => (n > 0 ? 'hero-stat--live' : '');
-    const ai = Number(stats.aiViewersNow) || 0;
-    const now = [
-        cell({ key: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', num: stats.liveNow, label: 'Live', cls: live(stats.liveNow), pill: _baselinePill(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) }),
-        cell({ key: 'viewersNow', icon: 'fa-user-group', num: stats.viewersNow, label: 'Watching', cls: live(stats.viewersNow), ai, pill: _baselinePill(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, stats.viewersNow) }),
-        cell({ key: 'weeklyActive', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', pill: _windowPill(stats.weeklyActive, stats.prevWeeklyActive) }),
-    ];
-    const trend = Array.isArray(stats.viewerTrend) ? stats.viewerTrend : [];
-    let spark = '';
-    if (trend.length >= 2 && trend.some((t) => (t.viewers || 0) > 0)) {
-        const max = Math.max(...trend.map((t) => t.viewers || 0), 1);
-        const aiNow = Math.max(0, Number(trend[trend.length - 1].ai_viewers) || 0);
-        const W = 220, H = 34;
-        const xy = trend.map((t, i) => [(i / (trend.length - 1) * W).toFixed(1), (H - 2 - ((t.viewers || 0) / max) * (H - 6)).toFixed(1)]);
-        spark = `<div class="hero-stat hero-stat--spark"><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><path d="M0,${H} L${xy.map((p) => p.join(',')).join(' L')} L${W},${H} Z" class="hero-spark-area"/><polyline points="${xy.map((p) => p.join(',')).join(' ')}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg><span class="hero-stat-label">Viewers · 24h · peak ${max}${aiNow > 0 ? ` · ${aiNow} AI now` : ''}</span></div>`;
-    }
-    // The economy cell: tips once there are any, else the coins the wallet reported, else channel points. While
-    // Billing says payments are closed the board carries no money figure, so the tips never stand there either.
-    const moneyOpen = stats.paymentsOpen === true;
-    const economy = (moneyOpen && Number(stats.vibesTipped) > 0) ? total('', 'fa-hand-holding-dollar', 'Vibes tipped', stats.vibesTipped, R.vibes)
-        : stats.coinsEarned != null ? total('', 'fa-circle-dollar-to-slot', 'Coins earned', stats.coinsEarned, R.coinsEarned)
-            : stats.pointsEarned != null ? total('', 'fa-coins', 'Points earned', stats.pointsEarned, R.points) : '';
-    const grid = [
-        total('anons', 'fa-user-plus', 'Visitors', stats.anons, R.anons), total('users', 'fa-user-group', 'Accounts', stats.users, R.users),
-        total('streamers', 'fa-satellite-dish', 'Streamers', stats.streamers, R.streamers), total('', 'fa-heart', 'Follows', stats.follows, R.follows),
-        total('chatMessages', 'fa-comments', 'Messages', stats.chatMessages, R.messages), total('hoursWatched', 'fa-couch', 'Watch hrs', stats.hoursWatched, R.hoursWatched, 'h'),
-        total('liveSessions', 'fa-tower-broadcast', 'Streams', stats.liveSessions, R.sessions), total('', 'fa-film', 'VODs', stats.vods, R.vods),
-        total('', 'fa-scissors', 'Clips', stats.clips, R.clips), total('', 'fa-brain', 'AI moments', stats.aiMemories, R.aiMoments),
-        total('', 'fa-clock', 'Hours archived', stats.streamHours, R.hours, 'h'), economy,
-    ];
-    // With nobody live the section tells what there is instead (home-hero-copy.js `now`, the browser's renderer too).
-    const nowSection = require('../../public/js/home-hero-copy').now.section(now.join(''), spark, stats.quiet || null);
-    return `<div class="hero-stat-strip hsd">${nowSection}<section class="hsd-grid" aria-label="People and all time">${grid.join('')}</section></div>`;
+    return require('../../public/js/home-hero-copy').board.strip(stats);
 }
 
 function _homeHero(html, batch, stats) {
