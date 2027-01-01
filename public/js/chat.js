@@ -1650,6 +1650,7 @@ async function _catchUpRejoinedStream(streamId, container) {
 
 /** Delta rows extend the cached global copy so the next cold open starts from them. */
 function _fcwCacheAppend(rows) {
+    if (!_chatCacheMayKeep()) return;
     try {
         const key = _chatCacheKey('global');
         const raw = localStorage.getItem(key);
@@ -1845,6 +1846,28 @@ function _chatCacheKey(room) {
     const who = (typeof currentUser !== 'undefined' && currentUser && currentUser.id) ? `u${currentUser.id}` : 'anon';
     return `${_CHAT_CACHE_PREFIX}${who}:${room}`;
 }
+// The sign-in this page's reader came with: its token's subject (the token itself when it is not a JWT), read when this file
+// loads and at each sign-in or sign-out in this page. A sign-out in another window of this browser (app.js logout(), the
+// /logout page) forgets every copy, and this page's currentUser never hears of it: a signed-in reader's copy is written only
+// while the browser still holds that same sign-in, so a late line, card, edit or read here does not put it back for whoever
+// is at the browser now. A token the other window renewed for the same sign-in keeps the copy going.
+function _chatSignInMark() {
+    let t = null;
+    try { t = localStorage.getItem('token'); } catch { return null; }
+    if (!t) return null;
+    try {
+        const claims = JSON.parse(atob(String(t).split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+        const sub = claims && (claims.sub ?? claims.id);
+        if (sub != null && sub !== '') return `sub:${sub}`;
+    } catch { /* not a JWT */ }
+    return `token:${t}`;
+}
+let _chatCacheSignIn = _chatSignInMark();
+window.addEventListener('openvibe-auth-changed', () => { _chatCacheSignIn = _chatSignInMark(); });
+function _chatCacheMayKeep() {
+    const signedIn = typeof currentUser !== 'undefined' && currentUser && currentUser.id;
+    return !signedIn || _chatSignInMark() === _chatCacheSignIn;
+}
 /**
  * Whose copy this is. A held line (`held`: Chat gives it only to who moderates the room) is kept in a copy stamped with
  * its reader's key. One without the stamp (written before it existed, or by a late write of the account that was here
@@ -1881,6 +1904,7 @@ function _chatCacheRead(room) {
     } catch { return null; }
 }
 function _chatCacheWrite(room, payload) {
+    if (!_chatCacheMayKeep()) { _chatCacheForget(); return; }
     try {
         const scope = payload.kind === 'global' ? 'global' : _chatActiveScope();
         const trim = (arr, source) => (Array.isArray(arr) ? arr.filter((m) => _chatKeep(m, source)).slice(-_CHAT_CACHE_ROWS) : []);
@@ -1914,7 +1938,7 @@ function _chatCacheForget() {
 /** The live entry, while it is still the copy of who is here now. */
 function _chatCacheLiveEntry() {
     const c = _chatCacheLive;
-    if (c.entry && c.key !== _chatCacheKey(c.room)) _chatCacheForget();
+    if (c.entry && (c.key !== _chatCacheKey(c.room) || !_chatCacheMayKeep())) _chatCacheForget();
     return c.entry;
 }
 function _chatCacheNoteLive(msg) {
