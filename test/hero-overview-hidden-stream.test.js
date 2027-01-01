@@ -98,6 +98,17 @@ const assert = require('assert');
     await slogans.tick();
     assert.doesNotMatch(last('live.hero.slogans'), /SECRET/, 'a stream made private while the job waited counts');
 
+    // Made private while the public Rundown take titles were checked, the read that comes after the overviews: Live hears
+    // of it (rundown/visibility.js noteVodChange → forgetRecording), and the overview is not sent.
+    audience.set(closed.vod, 'public');
+    await fresh();
+    const rundownRead = require('../server/rundown/read');
+    const noTitles = rundownRead.sloganTakeTitles;
+    rundownRead.sloganTakeTitles = async () => { audience.set(closed.vod, 'private'); await hidden.forgetRecording(closed.vod, closed.sid); return []; };
+    try { await slogans.tick(); } finally { rundownRead.sloganTakeTitles = noTitles; }
+    assert.match(last('live.hero.slogans'), /OPEN overview/, 'the open streamer\'s overview still goes');
+    assert.doesNotMatch(last('live.hero.slogans'), /SECRET/, 'a stream made private while the take titles were read counts');
+
     // Media not answering: no overview at all, not every one.
     audience.set(closed.vod, 'public');
     down = true;
