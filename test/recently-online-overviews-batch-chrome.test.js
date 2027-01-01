@@ -80,12 +80,12 @@ const server = http.createServer((req,res) => {
             const says=async(want)=>{let got;for(let t=Date.now();Date.now()-t<8000;await new Promise(r=>setTimeout(r,25))){got=await tab.evaluate(`[${button}.textContent,${button}.getAttribute('aria-expanded')]`);if(String(got)===String(want))return;}assert.deepEqual(got,want);};
             await says(['Less','true']);
             await new Promise(resolve=>setTimeout(resolve,100));
-            // The open summary pushes Less down: on a 390 px phone with the runner's fonts it ended below the screen, where a
-            // tap lands on nothing. A person scrolls to it first, and so does this (at once: the page scrolls smoothly).
-            const {h:high,w:wide,...point}=await tab.evaluate(`(()=>{${button}.scrollIntoView({block:'center',behavior:'instant'});const r=${button}.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2,h:innerHeight,w:innerWidth};})()`);
-            assert.ok(point.y>0&&point.y<high&&point.x>0&&point.x<wide,'Less is on the screen before it is pressed: '+JSON.stringify(point));
-            if(width===390){await tab.send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});await tab.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});await tab.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});}
-            else {await tab.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});await tab.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});}
+            // Opened, the summary can push Less below the window (CI's wider fonts wrap more lines): a person scrolls to it (at once:
+            // html scrolls smoothly), and a press outside the window reaches nothing.
+            const point=await tab.evaluate(`(()=>{${button}.scrollIntoView({block:'center',behavior:'instant'});const r=${button}.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2,inside:r.top>=0&&r.bottom<=innerHeight};})()`);
+            assert.ok(point.inside,'Less is inside the window before it is pressed');
+            if(width===390){await tab.send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});await tab.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:point.x,y:point.y}]});await tab.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});}
+            else {await tab.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,x:point.x,y:point.y});await tab.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,x:point.x,y:point.y});}
             await says(['More','false']);
             assert.ok(await tab.evaluate('document.documentElement.scrollWidth<=innerWidth'),'no page overflow');
             console.log(`${width} ${theme} Frame=${frame}: read/write order + three render modes and controls passed`);

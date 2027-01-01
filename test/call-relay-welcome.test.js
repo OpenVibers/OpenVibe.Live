@@ -50,7 +50,7 @@ function fixture(vcMode = false) {
     });
     vm.runInContext([
         '_connectCallWs', '_handleCallMessage', '_sendCallMsg', '_createPeerConnection', '_attachPeerPc',
-        '_handleOffer', '_handleAnswer', '_handleIceCandidate', 'leaveCall', '_cleanupCall',
+        '_handleOffer', '_handleAnswer', '_handleIceCandidate', 'leaveCall', '_cleanupCall', '_callDisplayChanged',
     ].map(extract).join('\n'), ctx);
     vm.runInContext('function vcLeave() { leaveCall(); _connectUiLeft(); }', ctx);
     const connect = () => {

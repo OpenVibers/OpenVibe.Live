@@ -77,6 +77,7 @@ async function main() {
     app.get('/api/ready', require('../../server/web/observability').createLiveReadiness({
         release: null, bootComplete: () => true, dbQuery: () => db.get('SELECT 1 AS ok'), mediaUrl: null, networkKey: () => true,
         sfuReady: () => sfu.ready === true && !!sfu.worker, mediaPlane: () => sfu.mediaPlaneStatus(),
+        restartCuts: require('../../server/streaming/restart-cuts').restartCuts,
     }).handler);
     app.post('/whep/agent/:id', express.text({ type: 'application/sdp', limit: '64kb' }), whep.handleWhepPost);
     app.delete('/whep/agent/:id/:resourceId', whep.handleWhepDelete);
