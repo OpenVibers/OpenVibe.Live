@@ -172,10 +172,10 @@ function _buildClipTrimModal(clipId, dur, defaultTitle, owner, rev) {
                 <span>Length: <strong id="clip-trim-len-lbl">${fmt(dur)}</strong></span>
                 <span>End: <strong id="clip-trim-end-lbl">${fmt(dur)}</strong></span>
             </div>
-            <label style="display:block;font-size:0.78rem;opacity:0.7;margin:2px 0">Start</label>
-            <input type="range" id="clip-trim-start" min="0" max="${dur}" step="0.1" value="0" style="width:100%">
-            <label style="display:block;font-size:0.78rem;opacity:0.7;margin:6px 0 2px">End</label>
-            <input type="range" id="clip-trim-end" min="0" max="${dur}" step="0.1" value="${dur}" style="width:100%">
+            <label for="clip-trim-start" style="display:block;font-size:0.78rem;opacity:0.7;margin:2px 0">Start</label>
+            <input type="range" id="clip-trim-start" min="0" max="${dur}" step="0.1" value="0" style="width:100%;min-height:44px">
+            <label for="clip-trim-end" style="display:block;font-size:0.78rem;opacity:0.7;margin:6px 0 2px">End</label>
+            <input type="range" id="clip-trim-end" min="0" max="${dur}" step="0.1" value="${dur}" style="width:100%;min-height:44px">
         </div>
         <div style="position:relative;margin:10px 0 14px">
             <input type="text" id="clip-trim-title" class="form-input" placeholder="Name it (optional: the AI names it if you leave it empty)" aria-label="Clip name"
