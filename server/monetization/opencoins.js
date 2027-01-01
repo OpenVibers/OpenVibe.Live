@@ -175,24 +175,31 @@ class OpenCoins {
      * @returns {{ redemption: object, remaining: number }}
      */
     async redeem(userId, rewardId, streamId, userInput) {
-        const reward = await db.getCoinRewardById(rewardId);
-        if (!reward) throw new Error('Reward not found');
-        if (!reward.is_enabled) throw new Error('Reward is disabled');
-
-        // Channel points are per-streamer. Normal rewards spend the reward owner's
-        // points; a global (admin) reward spends the points of the channel you're
-        // currently watching.
-        let pointsStreamerId = reward.streamer_id;
-        if (reward.is_global && streamId) {
-            const s = await db.getStreamById(streamId);
-            if (s?.user_id) pointsStreamerId = s.user_id;
-        }
-        if (!pointsStreamerId) throw new Error('No channel context for this reward');
-
         // The limits are checked, the redemption row created and the points taken in one
         // transaction, keyed by the redemption id: nothing is taken for a refused redemption
         // (there is no take-then-refund any more), and a replayed spend moves nothing twice.
+        // Redemptions of one reward take turns: a second request sent at the same moment waits
+        // here until the first has committed its row, so the cooldown and per-stream limit see it.
+        // The reward is read after the wait, so a reward disabled, deleted or changed meanwhile
+        // is checked as it is now.
+        let reward = null;
+        let pointsStreamerId = null;
         const result = await db.getDb().tx(async () => {
+            await db.get('SELECT pg_advisory_xact_lock(hashtext(?))', [`live.redeem:${Number(rewardId)}`]);
+            reward = await db.getCoinRewardById(rewardId);
+            if (!reward) throw new Error('Reward not found');
+            if (!reward.is_enabled) throw new Error('Reward is disabled');
+
+            // Channel points are per-streamer. Normal rewards spend the reward owner's
+            // points; a global (admin) reward spends the points of the channel you're
+            // currently watching.
+            pointsStreamerId = reward.streamer_id;
+            if (reward.is_global && streamId) {
+                const s = await db.getStreamById(streamId);
+                if (s?.user_id) pointsStreamerId = s.user_id;
+            }
+            if (!pointsStreamerId) throw new Error('No channel context for this reward');
+
             // Check per-user cooldown
             if (reward.cooldown_seconds > 0) {
                 const lastRedemption = await db.get(
