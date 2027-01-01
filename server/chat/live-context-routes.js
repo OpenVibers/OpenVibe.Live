@@ -568,7 +568,10 @@ effectsRouter.post('/media-queue', async (req, res) => {
     if (!streamerId) return fail(res, 400, 'streamerId required');
     try {
         if (b.op === 'add') {
-            const request = await mediaQueue.addRequest({ streamerId, streamId: int(b.streamId) || null, userId: int(b.userId), username: String(b.username || ''), input: String(b.input || '') });
+            // Chat names a viewer signed in with an hbt_ API token (a bot's) `authSource: 'api_token'`: such a request
+            // never pays in Vibes or OpenCoins, as at POST /api/media/request (media-queue.addRequest).
+            const request = await mediaQueue.addRequest({ streamerId, streamId: int(b.streamId) || null, userId: int(b.userId), username: String(b.username || ''), input: String(b.input || ''),
+                apiToken: b.authSource === 'api_token' });
             return res.json({ request });
         }
         if (b.op === 'state') return res.json({ state: await mediaQueue.getState(streamerId) });
@@ -583,6 +586,7 @@ effectsRouter.post('/media-queue', async (req, res) => {
         }
         fail(res, 400, 'unknown op');
     } catch (err) {
+        if (err && err.code === 'api_token_refused') return res.status(403).json({ error: err.message, code: err.code });
         fail(res, 400, err.message || 'Media command failed.');
     }
 });
