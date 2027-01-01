@@ -143,6 +143,7 @@
             if (o.aspect && Math.abs(o.aspect - a) < 0.01) return;
             o.aspect = a;
             if (o.float) o.float.setAspect(a);
+            else if (host && host.overlays.get(o.pip.source_msid) === o) placeStatic(host);
         };
         videoEl.addEventListener('loadedmetadata', read);
         videoEl.addEventListener('resize', read);
@@ -632,6 +633,43 @@
 
     /* ── the list ─────────────────────────────────────────────── */
 
+    // Without OVFloat the size container needs an explicit width and nobody can drag a covered picture out.
+    // Try the streamer's places first. Up to three sources fit in separate corners even on a small player.
+    function placeStatic(h) {
+        const boxes = [...h.overlays.values()].filter(o => !o.float);
+        if (!boxes.length) return;
+        if (!h.staticResize && typeof ResizeObserver !== 'undefined') {
+            h.staticResize = new ResizeObserver(() => { if (host === h) placeStatic(h); });
+            h.staticResize.observe(h.container);
+        }
+        const W = h.container.clientWidth, H = h.container.clientHeight;
+        if (!W || !H) return;
+        // Each picture takes its real shape, with the area of the default 16:9 size where it fits.
+        // Half-frame bounds when several are shown keep a corner free for each of them.
+        const multi = boxes.length > 1;
+        const placed = [];
+        for (const o of boxes) {
+            const d = o.geom;
+            const a = Number.isFinite(o.aspect) && o.aspect > 0 ? o.aspect : BASE;
+            const w = Math.min(Math.max(MIN_PX, W * d.w) * Math.sqrt(a / BASE), W / (multi ? 2 : 1), H * a * (multi ? 0.5 : MAX_H));
+            const height = w / a, right = Math.max(0, W - w), bottom = Math.max(0, H - height);
+            const x = Math.min(W * d.x, right), y = Math.min(H * d.y, bottom);
+            const free = ([l, t]) => placed.every(b => l >= b.x + b.w || l + w <= b.x || t >= b.y + b.h || t + height <= b.y);
+            const distance = ([l, t]) => Math.hypot(l - x, t - y);
+            const corners = [[0, 0], [right, 0], [0, bottom], [right, bottom]];
+            const spot = free([x, y]) ? [x, y] : corners.sort((a, b) => distance(a) - distance(b)).find(free);
+            placed.push({ el: o.el, a, w, h: height, x: spot?.[0], y: spot?.[1] });
+        }
+        // A large centred picture can straddle all four corners. Only then move the earlier boxes too.
+        const grid = placed.some(b => b.x == null);
+        placed.forEach((b, i) => {
+            const x = grid ? (i % 2 ? W - b.w : 0) : b.x;
+            const y = grid ? (i === 2 ? H - b.h : 0) : b.y;
+            Object.assign(b.el.style, { boxSizing: 'border-box', aspectRatio: String(b.a), width: `${b.w}px`, left: `${x}px`, top: `${y}px` });
+            b.el.classList.toggle('is-portrait', b.a < 1);
+        });
+    }
+
     /** Draw the live PIPs of `pips` and drop the rest; a PIP whose source restarted (a new stream) reconnects in place. */
     function sync(pips) {
         if (!host) return;
@@ -663,6 +701,7 @@
                 cur.pip = pip;
                 paintTitle(cur);
                 const nd = defaultsOf(pip);
+                if (!cur.float) Object.assign(cur.geom, { x: nd.x, y: nd.y, w: nd.w });
                 if (cur.float && !(cur.geom && cur.geom.at)) {
                     cur.float.set({ x: nd.x, y: nd.y, w: nd.w, mode: nd.mode, tuck: nd.tuck });
                     cur.geom = cur.float.geom();
@@ -688,6 +727,7 @@
             watchFrames(o);
             connect(o);
         });
+        placeStatic(host);
     }
 
     /** The label on an existing box (and its tooltip) after the streamer's list changed under it (M7-PIP). */
@@ -814,6 +854,7 @@
         gen++;
         if (!host) return;
         clearInterval(host.timer);
+        host.staticResize?.disconnect();
         clearTimeout(host.pollTimer);
         document.removeEventListener('visibilitychange', host.onVis);
         window.removeEventListener('openvibe:stream-live', host.onPush);
