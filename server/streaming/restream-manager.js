@@ -2656,8 +2656,9 @@ class RestreamManager extends EventEmitter {
      * no FFmpeg here (server/openre/live-feed.js). Only a stream that cannot be handed over (RTMP or JSMPEG ingest,
      * Live's own worker, no slot) is restreamed by Live as before.
      */
-    async _fedToOpenre(streamId, userId) {
+    async _fedToOpenre(streamId, userId, run) {
         if (await require('../openre/restream-by').restreamBy(userId) !== 'openre') return false;
+        if (run && run.cancelled) return true;   // the stream ended meanwhile: nothing starts, here or there
         const r = await require('../openre/live-feed').start(streamId);
         if (r !== null) return true;
         console.log(`[Restream] stream ${streamId} cannot be handed to OpenRe.Stream (not a WebRTC stream on the media plane); Live restreams it`);
@@ -2665,7 +2666,7 @@ class RestreamManager extends EventEmitter {
     }
 
     async _autoStartForStream(streamId, userId, streamInfo, run) {
-        if (await this._fedToOpenre(streamId, userId)) return;
+        if (await this._fedToOpenre(streamId, userId, run)) return;
         const destinations = await this._getDestinationsForStream(streamId, userId);
         if (!destinations?.length) return;
 
@@ -2688,7 +2689,7 @@ class RestreamManager extends EventEmitter {
     }
 
     async _resumeForStream(streamId, userId, streamInfo, run) {
-        if (await this._fedToOpenre(streamId, userId)) return;
+        if (await this._fedToOpenre(streamId, userId, run)) return;
         const destinations = await this._getDestinationsForStream(streamId, userId);
         if (!destinations?.length) return;
 

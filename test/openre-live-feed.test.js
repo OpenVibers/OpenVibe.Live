@@ -111,6 +111,19 @@ const SUBJECT = 'usr_01J0000000000000000000000F';
     assert.deepStrictEqual([plain.size, calls.at(-1), feed.list().length], [0, { end: 'ses_1', reason: 'stream_ended' }, 0]);
     console.log('  ✓ the stream ends: consumers closed, the session there ended');
 
+    // The stream ends while its hand-over is still looking things up: nothing is announced, no consumer is made, no FFmpeg starts.
+    calls.length = 0;
+    startedByLive.length = 0;
+    const s2b = await live(901, slot);
+    const starting = restreams.autoStartForStream(s2b, 901, { protocol: 'webrtc' });
+    restreams.stopAllForStream(s2b);
+    await starting;
+    const s2c = await live(901, slot), direct = feed.start(s2c);
+    await feed.stop(s2c);
+    assert.strictEqual(await direct, 'busy');
+    assert.deepStrictEqual([calls, startedByLive, plain.size, feed.list()], [[], [], 0, []]);
+    console.log('  ✓ a stream that ends while its feed is starting: nothing goes out');
+
     // A session OpenRestream kept from before (Live restarted): ended, then a new one with these parameters.
     calls.length = 0;
     answers.push('ses_old');

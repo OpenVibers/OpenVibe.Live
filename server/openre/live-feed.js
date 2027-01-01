@@ -37,6 +37,9 @@ async function endThere(feed, sessionId, reason) {
     }
 }
 
+// Starts still looking things up (no feed yet): a stream that ends meanwhile cancels them, or its feed would be announced after it.
+const looking = new Map();   // Live stream id → Set of { cancelled }
+
 async function start(streamId) {
     const id = Number(streamId);
     const held = feeds.get(id);
@@ -45,18 +48,28 @@ async function start(streamId) {
         if (alive || held.state === 'starting' || held.state === 'waiting') return 'busy';
         await stop(id, 'source_changed');   // its producer closed (the studio reconnected): the new one is a new session
     }
+    const run = { cancelled: false };
+    looking.set(id, (looking.get(id) || new Set()).add(run));
+    try { return await begin(id, run); } finally {
+        const runs = looking.get(id);
+        if (runs) { runs.delete(run); if (!runs.size) looking.delete(id); }
+    }
+}
+
+async function begin(id, run) {
     const stream = await db.getStreamById(id);
     if (!stream || !stream.is_live || stream.protocol !== 'webrtc' || !stream.managed_stream_id) return null;
     const roomId = `stream-${id}`;
     if (!sfu().planeCan('plain', roomId)) return null;
     const subject = await require('../auth/identity-sync').subjectOf(stream.user_id);
+    if (run.cancelled) return 'busy';   // ended meanwhile: nothing is asked of the studio, and Live restreams nothing either
     if (!subject) return null;
     if (!sfu().findProducerByKind(roomId, 'video')) {
         // The studio produces into the SFU when asked; its first video producer starts this again (producer-added).
         try { require('../streaming/broadcast-server').requestSfuProduce(id); } catch { /* not connected: it will */ }
         return 'waiting';
     }
-    if (feeds.has(id)) return 'busy';
+    if (run.cancelled || feeds.has(id)) return 'busy';
     const feed = { streamId: id, userId: stream.user_id, slotId: stream.managed_stream_id, roomId, subject, state: 'starting', sessionId: null,
         transports: [], lastError: null, attempts: 0, since: Date.now(), timer: null };
     feeds.set(id, feed);
@@ -121,6 +134,7 @@ async function announce(feed) {
 }
 
 async function stop(streamId, reason = 'stream_ended') {
+    for (const run of looking.get(Number(streamId)) || []) run.cancelled = true;
     const feed = feeds.get(Number(streamId));
     if (!feed) return false;
     feeds.delete(feed.streamId);
