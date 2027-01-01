@@ -6,6 +6,8 @@
  *
  *   GET /api/admin/openre/status                                   configuration + switched slots
  *   PUT /api/admin/openre/managed/:id/ingest-authority             { authority: 'openre'|'live', force? }
+ *   POST /api/admin/openre/move-check                              { apply? } the check before the switch (owner only;
+ *                                                                  server/openre/move.js): numbers and user ids only
  */
 const express = require('express');
 const db = require('../db/database');
@@ -30,6 +32,8 @@ router.get('/status', requireAdmin, async (req, res) => {
         // Who restreams (LIVE_RESTREAM_BY) and the streams handed to OpenRestream as one feed (server/openre/live-feed.js).
         restream_by: require('./restream-by').mode(),
         feeds: require('./live-feed').list(),
+        // The move of everybody's restreams: who is kept on Live and why, who is watched, who went back by themselves.
+        moves: await require('./move').report().catch(() => null),
         slots,
         live_sessions: live,
     });
@@ -46,6 +50,17 @@ router.put('/managed/:id/ingest-authority', requireAdmin, async (req, res) => {
     } catch (err) {
         console.error('[OpenRe.Stream] switch failed:', err.message);
         return res.status(err.status && err.status < 500 ? 409 : 502).json({ error: `OpenRe.Stream: ${err.message}` });
+    }
+});
+
+// The owner's button: without apply a dry run, with it the people whose two sides are the same move and the others stay.
+router.post('/move-check', requireAdmin, require('../auth/permissions').requireOwner, async (req, res) => {
+    try {
+        const r = await require('./move').check({ apply: Boolean(req.body && req.body.apply === true) });
+        console.log(`[OpenRe.Stream] owner ${req.user.username} ran the move check${r.apply ? '' : ' (dry run)'}`);
+        return res.json(r);
+    } catch (err) {
+        return res.status(err.status === 409 ? 409 : 502).json({ error: `OpenRe.Stream: ${err.message}` });
     }
 });
 
