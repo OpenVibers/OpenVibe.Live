@@ -70,7 +70,7 @@ const cookieParser = require('cookie-parser');
 const rateLimit = drill.enabled ? () => (req, res, next) => next() : require('express-rate-limit');
 const config = require('./config');
 const assets = require('./web/assets');
-const { sendDocument } = require('./web/document-response');
+const { sendDocument, warmHomeShell } = require('./web/document-response');
 const { applyStandaloneCsp, documentProfile } = require('./web/standalone-csp');
 const cache = require('openvibe-shared/cache-policy');
 // Starts the event-loop delay histogram at boot so the first diagnostics window is complete.
@@ -1669,6 +1669,8 @@ async function start() {
     // identical to run by hand, in dev, or on a box that has not been switched over.
     const socketActivated = process.env.LISTEN_FDS === '1' && Number(process.env.LISTEN_PID) === process.pid;
     if (socketActivated) console.log('[Server] socket-activated: listening on the socket systemd handed us (fd 3)');
+    // Static files only: prepare the home's existing render caches before the first accepted request.
+    warmHomeShell();
     server.listen(socketActivated ? { fd: 3 } : { port: config.port, host: config.listenHost }, async () => {
         console.log('');
         console.log(`[Server] HTTP server:  http://${config.host}:${config.port}`);
@@ -1982,6 +1984,7 @@ async function startDrill() {
     // Its port taken: stop (the process-wide handler would log EADDRINUSE and keep running unready).
     server.once('error', (err) => { console.error(`[Drill] HTTP server: ${err.message}`); process.exit(1); });
     // Never fd 3: a drill does not serve on a socket systemd handed over (assertSafe refuses that too).
+    warmHomeShell();  // only static files, also safe in the read-only drill
     server.listen({ port: config.port, host: config.listenHost }, () => {
         _bootComplete = true;
         console.log(`[Drill] Ready: http://${config.host}:${config.port} (reads only)`);
