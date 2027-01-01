@@ -61,6 +61,7 @@ const part = section(workspace, '/* ── One chat everywhere, and your account
     const notFound = () => Object.assign(new Error('off'), { status: 404, code: 'openre.not_found' });
     client.request = async (method, p, opts = {}) => {
         if (`${method} ${p}` === 'GET /api/v1/accounts') { if (!accounts) throw notFound(); return { accounts }; }
+        if (method === 'GET' && p.endsWith('/chat-places')) throw notFound();   // the chat places (test/chat-places-chrome): not on here
         if (!places) throw notFound();
         if (`${method} ${p}` === 'GET /api/v1/live-post') { if (readFails) throw Object.assign(new Error('away'), { status: 503 }); return { places, recent: [] }; }
         sent.push({ method, path: p, body: opts.body });
