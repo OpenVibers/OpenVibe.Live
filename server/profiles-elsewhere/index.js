@@ -213,12 +213,13 @@ function check({ site: name, field, value }) {
  */
 const titleTurn = new Map();   // slot → the newest keepTitle call: an older one still looking up its link stands down
 async function keepTitle(slot, title, { by } = {}) {
-    const db = require('../db/database');
     const text = String(title || '').trim();
     if (!slot?.id || !slot.user_id || !text || by == null || Number(by) !== Number(slot.user_id)) return [];
     const turn = (titleTurn.get(slot.id) || 0) + 1;
     titleTurn.set(slot.id, turn);
-    const rows = (await db.getRestreamDestinationsForSlot(slot.user_id, slot.id) || [])
+    // The person's own store: Live's rows, or what the Restream tab saved for a person on OpenRestream.
+    const store = await require('../openre/destinations').forUser(slot.user_id);
+    const rows = (await store.forSlot(slot.user_id, slot.id) || [])
         .filter(d => Number(d.keep_title) === 1 && d.connection_id != null && Object.hasOwn(SITES, d.platform));
     return Promise.all(rows.map(async (d) => {
         const site = SITES[d.platform];
@@ -234,7 +235,7 @@ async function keepTitle(slot, title, { by } = {}) {
             // No YouTube broadcast yet is not a failure: going live makes one with the slot's title.
             if (err?.code !== 'no-broadcast') error = String(err?.message || err).slice(0, 300);
         }
-        try { await db.setRestreamDestinationPageError(d.id, error); } catch { /* the row shows the last one */ }
+        try { await store.setPageError(d, error); } catch { /* the row shows the last one */ }
         return { platform: d.platform, destination_id: d.id, error };
     }));
 }

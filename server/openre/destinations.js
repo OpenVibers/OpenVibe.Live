@@ -11,7 +11,9 @@
  *                    from restream_destinations' own sequence. Nothing else reads Live's old rows.
  *   stream_key       only its last four: OpenRestream never gives a key back (a key is write-only there).
  *   Live's own       the chat relay switch and channel, keep the title, PowerChat's switches and the linked account
- *                    stay in the ref row: they are features of Live, not of OpenRestream.
+ *                    stay in the ref row: they are features of Live, not of OpenRestream. Their readers read them
+ *                    through forUser too (the chat relay, keep the title, the linked account) or ownOf (PowerChat),
+ *                    so what the tab saves is what they act on.
  * statusOf(stream) is restream-manager getStreamStatus for the stream's outputs there; start() hands the stream's one
  * feed over first (live-feed.js) when it is not yet, so a destination turned on during a stream goes live.
  */
@@ -251,11 +253,29 @@ const live = {
     setPageError: (dest, text) => db.setRestreamDestinationPageError(dest.id, text),
 };
 
+/** This person's subject when their restreams go through OpenRestream (restream_by openre and a subject), else null. */
+async function openreSubject(userId) {
+    if (await require('./restream-by').restreamBy(userId) !== 'openre') return null;
+    return (await require('../auth/identity-sync').subjectOf(userId)) || null;
+}
+
 /** The destinations of this person: on OpenRestream (restream_by openre and a subject), else Live's rows. */
 async function forUser(userId) {
-    if (await require('./restream-by').restreamBy(userId) !== 'openre') return live;
-    const subject = await require('../auth/identity-sync').subjectOf(userId);
+    const subject = await openreSubject(userId);
     return subject ? storeFor(Number(userId), subject) : live;
 }
 
-module.exports = { forUser, live, settings, _defs: defs };
+/**
+ * Live's own switches of one of this person's destinations (chat relay and channel, keep the title, PowerChat's two,
+ * the linked account), without asking OpenRestream: the ref row for a person on it, else Live's row. The ones the
+ * Restream tab wrote, for the readers that check a switch often (PowerChat for every relayed line and viewer count).
+ * No person named: Live's row, as before.
+ */
+async function ownOf(userId, destId) {
+    if (userId != null && await openreSubject(userId)) {
+        return db.get('SELECT * FROM openre_destination_refs WHERE id = ? AND user_id = ?', [Number(destId), Number(userId)]);
+    }
+    return db.get('SELECT * FROM restream_destinations WHERE id = ?', [Number(destId)]);
+}
+
+module.exports = { forUser, ownOf, live, settings, _defs: defs };

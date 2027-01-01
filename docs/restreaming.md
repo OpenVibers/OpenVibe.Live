@@ -113,7 +113,9 @@ For a person whose restreams go through OpenRestream (`LIVE_RESTREAM_BY`, `users
 destination keeps a number (`openre_destination_refs`: the id of the Live row it was moved from, or a
 new one), the key shows only its last four, and `/status` is the stream's outputs there in the words
 of Live's own status. Live's own switches of a destination (chat relay, keep the title, PowerChat)
-stay in that table. Turning a destination on, or pressing Start, during a stream hands the stream's
+stay in that table, and what acts on them reads them there: the chat relay's bridges, keep the title
+and its error, the slot's linked account, and PowerChat's relay and count switches
+(`destinations.ownOf`). Live's old rows of a person who moved are read by none of them. Turning a destination on, or pressing Start, during a stream hands the stream's
 one feed over (`server/openre/live-feed.js`); the feed's plain transports are tagged
 `appData.openreFeed`, so a Live restart takes them back and no platform reconnects.
 
