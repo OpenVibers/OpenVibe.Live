@@ -3768,6 +3768,30 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .rs-where-wait { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .rs-where-close { display: block; margin-left: auto; }
 @media (pointer: coarse) { .rs-where-opt, .rs-where .btn, .rs-where-sheet .btn, .rs-where-sheet a { min-height: 44px; } .rs-where-sheet a { display: inline-flex; align-items: center; } .rs-where .btn, .rs-where-sheet .btn { min-width: 44px; } }
+/* A place whose key comes from the connected account, or what that account could not do (OpenRestream stream_key_note). */
+.bc-ws-restream-keynote { margin: 6px 0 0; font-size: .78rem; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
+/* One chat and your accounts (public/js/broadcast-workspace.js _glOneDraw): one quiet line under the places until opened. */
+.gl-one { margin: 12px 0 0; border-top: 1px solid var(--border); padding-top: 4px; min-width: 0; }
+.gl-one > summary { display: flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; list-style: none; font-size: .85rem; color: var(--text-secondary, var(--text-muted)); }
+.gl-one > summary::-webkit-details-marker { display: none; }
+.gl-one-t { font-weight: 600; color: var(--text-primary); white-space: nowrap; }
+.gl-one-v { flex: 1 1 auto; min-width: 0; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gl-one-chev { font-size: .75rem; color: var(--text-muted); transition: transform .15s ease; }
+.gl-one[open] .gl-one-chev { transform: rotate(180deg); }
+.gl-one-body { display: grid; gap: 10px; padding: 2px 0 6px; min-width: 0; }
+.gl-one .ovk-set-row { padding-left: 0; padding-right: 0; }
+.gl-one-where, .gl-one-line { margin: 0; font-size: .8rem; color: var(--text-muted); overflow-wrap: anywhere; }
+.gl-one-accounts { display: grid; gap: 6px; }
+.gl-one-accts { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.gl-one-acct { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 44px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 10px; font-size: .82rem; min-width: 0; }
+.gl-one-acct-name { font-weight: 600; color: var(--text-primary); }
+.gl-one-acct-state { flex: 1 1 10em; min-width: 0; color: var(--text-muted); overflow-wrap: anywhere; }
+.gl-one-acct.is-connected .gl-one-acct-state { color: var(--text-secondary, var(--text-muted)); }
+.gl-one-acct.is-connect_again { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
+.gl-one-acct.is-connect_again .gl-one-acct-state { color: var(--text-primary); }
+.gl-one-go { text-decoration: none; }
+@media (pointer: coarse) { .gl-one-go { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; } }
+@media (prefers-reduced-motion: reduce) { .gl-one-chev { transition: none; } }
 
 /* The Go live card on a phone (UI note #182; Codex 12-09 at 320x568: the title clipped beside Suggest, the address cut
    off, and the floating Go Live over the details): the title has a row of its own with Suggest under it, the address

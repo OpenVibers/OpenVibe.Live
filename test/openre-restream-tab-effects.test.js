@@ -154,11 +154,13 @@ let server;
     oauth.getValidAccessToken = realToken;
     quiet('  ✓ the slot\'s linked account is the one on the tab\'s destinations');
 
-    // Live's rows keep only Live's own switches as the tab last set them, for the way back (destinations.js saveOwn); what is
-    // OpenRestream's (name, address, key, on, quality) is never written there.
+    // Live's rows keep only Live's own switches as the tab last set them, for the way back (destinations.js saveOwn), and lose
+    // a place removed in the tab; the rest of what is OpenRestream's (name, address, on, quality) waits for the way back.
     const OWN = ['channel_url', 'chat_relay', 'keep_title', 'page_error', 'powerchat_relay', 'powerchat_count_views', 'connection_id', 'updated_at', 'revision'];
     const without = (r) => JSON.stringify(Object.entries(typeof r === 'string' ? JSON.parse(r) : r).filter(([k]) => !OWN.includes(k)));
-    assert.deepStrictEqual((await db.getRestreamDestinationsByUserId(userId)).map(without).sort(), rowsBefore.map(without).sort(), 'Live\'s rows: nothing of OpenRestream\'s written');
+    const after = await db.getRestreamDestinationsByUserId(userId);
+    assert.deepStrictEqual(after.filter((r) => r.id !== newId).map(without).sort(), rowsBefore.filter((r) => JSON.parse(r).id !== ids.youtube).map(without).sort(), 'Live\'s rows: nothing of OpenRestream\'s written');
+    assert.strictEqual(after.find((r) => r.id === newId).stream_key, 'kick-second-0099', 'a place made in the tab: its row here keeps the key OpenRestream never gives back');
 
     // Somebody on Live: PowerChat reads Live's row, as before.
     process.env.LIVE_RESTREAM_BY = 'live';
