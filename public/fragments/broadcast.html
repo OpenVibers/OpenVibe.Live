@@ -665,16 +665,11 @@ WantedBy=multi-user.target</code>
                         <button type="button" class="bc-info-item bc-info-viewers" id="bc-info-viewers" onclick="toggleBroadcastViewerPlaces(this)" aria-haspopup="dialog" aria-expanded="false" title="Where people are watching">
                             <i class="fa-solid fa-user-group"></i> <strong id="bc-viewer-count">0</strong> watching <i class="fa-solid fa-chevron-down bc-info-more" aria-hidden="true"></i>
                         </button>
-                        <div class="bc-info-item" id="bc-rs-viewer-count" style="display:none">
-                            <i class="fa-solid fa-robot"></i> <strong>0</strong> on RS
-                        </div>
                         <span id="bc-platform-viewer-badges"></span>
                         <div class="bc-info-item">
                             <i class="fa-solid fa-clock"></i> <strong id="bc-uptime">0:00:00</strong>
                         </div>
                     </div>
-
-                    <div class="bc-rs-control" id="bc-rs-control" style="display:none"></div>
 
                     <!-- Live controls (visible when streaming) -->
                     <div class="bc-controls" id="bc-live-section">
@@ -923,47 +918,6 @@ WantedBy=multi-user.target</code>
                             <p class="bc-call-explainer" id="bc-restream-live-hint">
                                 <i class="fa-solid fa-circle-info"></i> Manage restream destinations in the stream slot workspace. Destinations with Auto-Start will begin automatically when you go live.
                             </p>
-                        </div>
-
-                        <!-- RobotStreamer Integration -->
-                        <div class="bc-settings-group" id="bc-rs-settings-group">
-                            <div class="bc-settings-title"><i class="fa-solid fa-robot"></i> RobotStreamer</div>
-                            <div class="bc-setting-row">
-                                <span class="bc-setting-label">Enable RobotStreamer</span>
-                                <div class="bc-setting-control">
-                                    <label class="bc-toggle"><input type="checkbox" id="bc-rsEnabled"><span class="bc-toggle-slider"></span></label>
-                                </div>
-                            </div>
-                            <div class="bc-setting-row">
-                                <span class="bc-setting-label">Robot ID</span>
-                                <div class="bc-setting-control"><input type="text" id="bc-rsRobotInput" class="form-input form-input-sm" placeholder="Paste robot ID or select a robot"></div>
-                            </div>
-                            <div class="bc-setting-row">
-                                <span class="bc-setting-label">Saved Token</span>
-                                <div class="bc-setting-control"><input type="password" id="bc-rsToken" class="form-input form-input-sm" autocomplete="new-password" placeholder="Paste your RobotStreamer token"></div>
-                            </div>
-                            <div class="bc-setting-row">
-                                <span class="bc-setting-label">Select Robot</span>
-                                <div class="bc-setting-control"><select id="bc-rsRobotSelect" class="form-input form-input-sm"><option value="">Validate to load your RobotStreamer streams</option></select></div>
-                            </div>
-                            <div class="bc-setting-row">
-                                <span class="bc-setting-label">Mirror Chat</span>
-                                <div class="bc-setting-control">
-                                    <label class="bc-toggle"><input type="checkbox" id="bc-rsMirrorChat"><span class="bc-toggle-slider"></span></label>
-                                </div>
-                            </div>
-                            <div class="bc-setting-row" style="gap:12px;flex-wrap:wrap">
-                                <button class="btn btn-small btn-outline" onclick="validateRobotStreamerIntegration()"><i class="fa-solid fa-check"></i> Validate</button>
-                                <button class="btn btn-small btn-primary" onclick="saveRobotStreamerIntegration()"><i class="fa-solid fa-floppy-disk"></i> Save</button>
-                            </div>
-                            <div class="bc-setting-row">
-                                <span class="bc-setting-label">Status</span>
-                                <div class="bc-setting-control"><span id="bc-rsStatus" class="muted">Paste your RobotStreamer token, validate a robot, then go live.</span></div>
-                            </div>
-                            <div class="bc-setting-row">
-                                <span class="bc-setting-label">Live Status</span>
-                                <div class="bc-setting-control"><span id="bc-rsLiveStatus" class="muted">Not configured</span></div>
-                            </div>
                         </div>
 
                         <!-- Video / Broadcast Settings -->
