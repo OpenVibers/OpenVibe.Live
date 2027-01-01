@@ -1568,6 +1568,10 @@ async function start() {
         console.warn('[Server] WebRTC SFU not available:', err.message);
     }
 
+    // 5a. LIVE_RESTREAM_BY set back since the last boot: what the people changed on OpenRestream is put on Live's rows
+    // (server/openre/way-back.js); their restreams below start once theirs is.
+    await require('./openre/way-back').sweep().catch((err) => console.warn('[OpenRe.Stream] way back not started:', err.message));
+
     // 5b. Resume enabled restreams for streams that survived the restart.
     // WHIP/RTMP broadcasters have no browser session to re-start them manually.
     for (const stream of await db.getLiveStreams()) {
