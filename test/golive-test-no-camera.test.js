@@ -7,10 +7,12 @@
  * The real _glTestStudio runs here against fake streams and elements:
  *   - opened with no camera, it shows "No camera or microphone" over the picture, and says nothing is turning on;
  *   - a camera that failed to open gives the card's own words (which camera, another app);
- *   - a camera that stops while the test is open shows it at the next look, a microphone alone says viewers only hear
- *     you, and a camera that comes back (or is opening: Flip, Settings) hides it;
+ *   - a camera that stops while the test is open shows it at the next look, and a camera that comes back (or is
+ *     opening: Flip, Settings) hides it;
  *   - Camera off in the test is a choice, not a missing camera;
- *   - a microphone muted with the test's Mic is not promised to viewers (Go live carries it off).
+ *   - with the microphone left it says what this preview has (microphone on or muted) and never what viewers get:
+ *     Go live now does not take an ended camera (broadcast.js _takeGoLiveHandoff) and opens it again, so it warns of
+ *     that, kept off when Camera was turned off here (golive-test-promote.test.js, ended-camera-reopen).
  *
  *   node test/golive-test-no-camera.test.js
  */
@@ -106,7 +108,8 @@ const shown = (t) => { const n = t.none(); assert.ok(n, 'the test has a no-camer
     assert.strictEqual(shown(t), null, 'Camera off in the test is a choice, not a missing camera');
     cam.stop();
     t.look();
-    assert.strictEqual(shown(t), 'No camera Viewers will only hear you.', 'the camera stopped: only the microphone is left');
+    assert.strictEqual(shown(t), 'No camera, microphone on Go live now opens your camera again, kept off as you set it.', 'Camera was off, then the camera stopped: the microphone is left, and the reopened camera stays off');
+    assert.ok(!/Viewers/.test(shown(t)), 'nothing is promised to viewers: going live opens the camera again');
     mic.stop();
     t.look();
     assert.strictEqual(shown(t), 'No camera or microphone End the test, then turn them on in the card.');
@@ -120,8 +123,9 @@ const shown = (t) => { const n = t.none(); assert.ok(n, 'the test has a no-camer
     assert.strictEqual(shown(t), null, 'the camera came back: the note goes');
 }
 
-// 3b. muted-mic-only: Mic muted in the test, then the camera stops. The microphone is live but off (and Go live carries
-// it off), so nothing promises viewers will hear you; unmuting says so at once, and a microphone that ends is neither.
+// 3b. muted-mic-only: Mic muted in the test, then the camera stops. The card says the microphone is muted and that Go
+// live may turn the camera back on (it reopens it, with Mic still off), never "viewers get nothing" or "only hear you";
+// each press says so at once, Camera off says the reopened camera stays off, and a microphone that ends is neither.
 {
     const mic = track('audio');
     const cam = track('video');
@@ -130,11 +134,15 @@ const shown = (t) => { const n = t.none(); assert.ok(n, 'the test has a no-camer
     assert.strictEqual(mic.enabled, false, 'Mic in the test turns the track off');
     cam.stop();
     t.look();
-    assert.strictEqual(shown(t), 'No camera, microphone muted Viewers get nothing until you turn Mic back on.', 'a muted microphone is not promised to viewers');
+    assert.strictEqual(shown(t), 'No camera, microphone muted Go live now may turn your camera back on.', 'muted: the preview\'s state, and the camera may come back when going live');
     t.press('mic');
-    assert.strictEqual(shown(t), 'No camera Viewers will only hear you.', 'unmuted: viewers hear you, said at the press');
+    assert.strictEqual(shown(t), 'No camera, microphone on Go live now may turn your camera back on.', 'unmuted, said at the press, no audio-only promise');
     t.press('mic');
-    assert.strictEqual(shown(t), 'No camera, microphone muted Viewers get nothing until you turn Mic back on.', 'muted again, said at the press');
+    assert.strictEqual(shown(t), 'No camera, microphone muted Go live now may turn your camera back on.', 'muted again, said at the press');
+    t.press('cam');
+    assert.strictEqual(shown(t), 'No camera, microphone muted Go live now opens your camera again, kept off as you set it.', 'Camera off: the reopened camera goes out off, said at the press');
+    t.press('cam');
+    assert.strictEqual(shown(t), 'No camera, microphone muted Go live now may turn your camera back on.', 'Camera on again');
     mic.stop();
     t.look();
     assert.strictEqual(shown(t), 'No camera or microphone End the test, then turn them on in the card.', 'the microphone ended too: neither device');

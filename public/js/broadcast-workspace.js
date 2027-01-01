@@ -2980,7 +2980,7 @@ function _glTestStudio() {
         _glTS[k] = !_glTS[k];
         _glTestHold(_glPv.stream);
         b.classList.toggle('is-off', _glTS[k]);
-        // Mic off or on changes what the no-camera card promises (heard or not): say it now, not at the next look.
+        // Mic or Camera changes what the no-camera card says (muted, kept off): say it now, not at the next look.
         _glTestNoCamera(none, noneTitle, noneWhy);
     };
     const rail = e('div', { class: 'bcs-rail', role: 'toolbar', 'aria-label': 'Test controls', 'aria-orientation': 'vertical' },
@@ -3030,8 +3030,9 @@ function _glTestStudio() {
 
 /** The test's "No camera" state, read from the card's camera each time the picture is followed: hidden while a camera
  *  is live (turned off with the test's Camera button counts as live) or one is opening (Flip, Settings); otherwise what
- *  is missing, and the card's own words when the camera failed to open. A live microphone muted with the test's Mic
- *  (its track disabled, and Go live carries it off) is not promised to viewers: only one that is live and on is. */
+ *  is missing, and the card's own words when the camera failed to open. It says what this preview has, never what
+ *  viewers will get: a camera that ended is not handed to going live (broadcast.js _takeGoLiveHandoff), so Go live now
+ *  opens the camera again and sends its picture, kept off only when Camera was turned off here, with the Mic as set. */
 function _glTestNoCamera(box, title, why) {
     const s = _glPv.stream;
     const live = (list) => list.some((t) => t.readyState === 'live');
@@ -3039,17 +3040,18 @@ function _glTestNoCamera(box, title, why) {
     box.hidden = cam || !!_glPv.starting;
     if (box.hidden) return;
     const micLive = !!s && live(s.getAudioTracks());
-    const muted = !!(_glTS && _glTS.micOff);
-    const heard = micLive && !muted && s.getAudioTracks().some((t) => t.readyState === 'live' && t.enabled !== false);
-    if (micLive && !heard) {
-        title.textContent = 'No camera, microphone muted';
-        why.textContent = 'Viewers get nothing until you turn Mic back on.';
+    if (micLive) {
+        const muted = !!(_glTS && _glTS.micOff) || !s.getAudioTracks().some((t) => t.readyState === 'live' && t.enabled !== false);
+        const camOff = !!(_glTS && _glTS.camOff);
+        title.textContent = muted ? 'No camera, microphone muted' : 'No camera, microphone on';
+        why.textContent = camOff ? 'Go live now opens your camera again, kept off as you set it.'
+            : 'Go live now may turn your camera back on.';
         return;
     }
     const note = document.getElementById('gl-pv-note');
     const said = _glPv.failed && note ? String(note.textContent || '').trim() : '';
-    title.textContent = heard ? 'No camera' : 'No camera or microphone';
-    why.textContent = heard ? 'Viewers will only hear you.' : (said || 'End the test, then turn them on in the card.');
+    title.textContent = 'No camera or microphone';
+    why.textContent = said || 'End the test, then turn them on in the card.';
 }
 
 /* Go live from the test (12-11, the owner: "other than just end test, you should be able to just start the official
