@@ -80,7 +80,10 @@ const server = http.createServer((req,res) => {
             const says=async(want)=>{let got;for(let t=Date.now();Date.now()-t<8000;await new Promise(r=>setTimeout(r,25))){got=await tab.evaluate(`[${button}.textContent,${button}.getAttribute('aria-expanded')]`);if(String(got)===String(want))return;}assert.deepEqual(got,want);};
             await says(['Less','true']);
             await new Promise(resolve=>setTimeout(resolve,100));
-            const point=await tab.evaluate(`(()=>{const r=${button}.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+            // The open text pushes Less down; with wider fonts (CI's DejaVu) it sat below a 900 px view and the tap hit nothing.
+            // A person scrolls to it first, so the test does too (at once: the page scrolls smoothly), and checks the point it presses is Less.
+            const point=await tab.evaluate(`(()=>{${button}.scrollIntoView({block:'center',behavior:'instant'});const r=${button}.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+            assert.ok(await tab.evaluate(`document.elementFromPoint(${point.x},${point.y})===${button}`),'Less is on screen where it is pressed');
             if(width===390){await tab.send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});await tab.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});await tab.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});}
             else {await tab.send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...point});await tab.send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...point});}
             await says(['More','false']);
