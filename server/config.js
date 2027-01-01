@@ -262,13 +262,6 @@ function buildConfig(registryValues) {
             afterMs: parseInt(process.env.LIVE_SEO_STALE_AFTER_MS || '3500', 10),
             maxAgeMs: parseInt(process.env.LIVE_SEO_STALE_MAX_AGE_MS || '3600000', 10),
         },
-        robotstreamer: {
-            // Raw passthrough relay: forward the source's already-encoded RTP to RobotStreamer
-            // with ZERO re-encode (werift + mediasoup), instead of the browser's second encode /
-            // the ffmpeg transcode worker. This is now the ONLY restream path and is ON by
-            // default; set RS_PASSTHROUGH=0 only as an emergency kill-switch.
-            passthrough: process.env.RS_PASSTHROUGH !== '0',
-        },
         openvibeBucks: {
             // Bit-style currency: integer bucks, 100 bucks = $1.00 streamer cashout
             // (so 1 buck = $0.01 = one USD cent). Viewers buy at a premium with volume

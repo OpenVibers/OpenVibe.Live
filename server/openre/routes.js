@@ -27,6 +27,9 @@ router.get('/status', requireAdmin, async (req, res) => {
         openre_url: client.settings().url || null,
         events_secret_set: Boolean(process.env.OPENRE_EVENTS_SECRET),
         protocols: [...authority.OPENRE_PROTOCOLS],
+        // Who restreams (LIVE_RESTREAM_BY) and the streams handed to OpenRestream as one feed (server/openre/live-feed.js).
+        restream_by: require('./restream-by').mode(),
+        feeds: require('./live-feed').list(),
         slots,
         live_sessions: live,
     });

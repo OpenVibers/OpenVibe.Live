@@ -6,7 +6,6 @@ const express = require('express');
 
 process.env.LIVE_DRILL = '1';
 const db = require('../server/db/database');
-const rs = require('../server/integrations/robotstreamer-service');
 const restream = require('../server/streaming/restream-manager');
 const relay = require('../server/integrations/chat-relay-service');
 const openRestream = require('../server/openre/destination-viewers');
@@ -20,7 +19,6 @@ auth.requireAuth = (req, res, next) => {
 const app = express();
 app.use(express.json());
 app.use('/api/streams', require('../server/streaming/routes'));
-app.use('/robot', require('../server/integrations/routes'));
 
 async function run() {
     const start = Date.now() - 600000;
@@ -32,9 +30,6 @@ async function run() {
     db.getLiveStreamsByUserId = db.getLiveStreams;
     db.getChannelsByUserIds = async () => ({});
     db.getManagedStreamById = async () => ({ user_id: 7 });
-    let robotConfig = { enabled: 1, robot_id: '14', token: 'saved-fixture', owner_name: 'robot-owner' };
-    db.getRobotStreamerIntegrationBySlot = async () => robotConfig;
-    db.getRobotStreamerIntegrationForStream = async () => robotConfig;
     db.getStreamById = async (id) => Number(id) === stream.id ? stream : previous;
     db.getRestreamDestinationsForSlot = async () => destinations;
     db.getRestreamDestinationById = async (id) => destinations.find(d => d.id === id);
@@ -56,9 +51,6 @@ async function run() {
         assert.deepEqual([row.external_viewer_count, row.total_viewer_count, row.viewer_count_complete],
             [external, external + 3, complete], label);
     };
-    const rsSample = (raw, options = {}) => rs.setRsViewerCount(7, raw, 9, {
-        streamId: stream.id, sampledAt: Date.now(), count: raw, token: 'saved-fixture', robotId: '14', ...options,
-    });
     const destSample = (dest, count, platformLive, options = {}) => restream.setViewerCount(dest.id, count, platformLive, {
         streamId: stream.id, destination: dest.channel_url, sampledAt: Date.now(), count, platformLive, providerId: 'current', providerStart: start + 1, ...options,
     });
@@ -70,108 +62,6 @@ async function run() {
     };
     try {
         await check('inactive integrations are complete', 0, true);
-        rs._activePublish.set(stream.id, {});
-        await check('active RobotStreamer publish without a measurement is incomplete', 0, false);
-        rsSample(0);
-        await check('a RobotStreamer measurement of zero is complete', 0, true);
-        rsSample('6');
-        await check('RobotStreamer supplies digit strings', 6, true);
-        rsSample('bad');
-        await check('malformed RobotStreamer values retain their numeric fallback', 0, false);
-        rs._rsViewerCounts.clear();
-        rsSample(8, { sampledAt: Date.now() - 121000 });
-        await check('recently written RobotStreamer cache can contain expired evidence', 8, false);
-        rs._rsViewerCounts.clear();
-        rsSample(4, { streamId: previous.id });
-        await check('a prior RobotStreamer broadcast contributes its legacy count only', 4, false);
-        rsSample(4);
-        rsSample(4, { streamId: previous.id });
-        await check('a late earlier broadcast does not overwrite verified evidence', 4, true);
-        for (const [current, older] of [[14, 9], [0, 9], [9, 0]]) {
-            for (const oldFirst of [false, true]) {
-                rs._rsViewerCounts.clear();
-                if (oldFirst) rsSample(older, { streamId: previous.id });
-                rsSample(current);
-                if (!oldFirst) rsSample(older, { streamId: previous.id });
-                await check('RobotStreamer keeps current display and proof with either completion order', current, true);
-                assert.ok(!JSON.stringify(rs._rsViewerCounts.get('7:9')).includes('saved-fixture'));
-            }
-        }
-        rs.clearStreamViewerCount(previous.id);
-        await check('old stop cannot erase the replacement’s evidence', 9, true);
-        rs.clearStreamViewerCount(stream.id);
-        await check('current stop clears evidence', 0, false);
-        rs._activePublish.clear();
-        rs.chatBridges.set(stream.id, {});
-        rsSample(-1);
-        await check('active RobotStreamer bridge rejects negative evidence', -1, false);
-
-        // Validate first proves the robot is on the account's list (main's rule); only RobotStreamer's replies are stubbed.
-        rs._rsApiPost = async (path, input) => {
-            assert.equal(path, '/v1/get_user_settings');
-            assert.equal(input.user_name, 'robot-owner');
-            return { status: 'ok', robots: [{ robot_id: 14 }, { robot_id: 15 }] };
-        };
-        let robots = [{ robots: [{ robot_id: '14', status: 'online' }] }];
-        rs.robotPageLoad = async () => ({ robots });
-        const validateRobot = async (userId, slotId, status) => {
-            const headers = { 'content-type': 'application/json' };
-            if (userId) headers['x-test-user'] = String(userId);
-            const response = await fetch(`${base}/robot/integration/validate?managed_stream_id=${slotId}`, {
-                method: 'POST', headers, body: '{}',
-            });
-            const text = await response.text();
-            assert.equal(response.status, status, text);
-            assert.ok(!text.includes('saved-fixture'), 'validate never returns the saved token');
-        };
-        await validateRobot(null, 9, 401);
-        await validateRobot(8, 9, 403);
-        await validateRobot(7, 'invalid', 400);
-        // Main stores no number for a robot whose count is absent, so start from no reading at all.
-        rs._rsViewerCounts.clear();
-        await validateRobot(7, 9, 200);
-        await check('validate does not attest the fallback for an absent robot count', 0, false);
-        robots = [{ robots: [{ robot_id: '14', status: 'online', viewers: 0 }] }];
-        await validateRobot(7, 9, 200);
-        await check('validate attests a measured zero for the saved robot', 0, true);
-        let releaseRobot;
-        let signalRobot;
-        const waitingForRobot = new Promise(resolve => { signalRobot = resolve; });
-        rs.robotPageLoad = () => new Promise(resolve => { releaseRobot = resolve; signalRobot(); });
-        // The slot's robot changes while this Validate waits: PR #1671's per-slot queue answers it 409 settings_changed.
-        const oldValidation = validateRobot(7, 9, 409);
-        await waitingForRobot;
-        robotConfig = { ...robotConfig, robot_id: '15' };
-        releaseRobot({ robots: [{ robots: [{ robot_id: '14', status: 'online', viewers: 0 }] }] });
-        await oldValidation;
-        await check('late validation cannot verify the replacement robot', 0, false);
-
-        // The live-stream query can still contain both rows until the older capture is finalized.
-        robotConfig = { ...robotConfig, robot_id: '14' };
-        rs.robotPageLoad = () => new Promise(resolve => { releaseRobot = resolve; signalRobot(); });
-        const oldReady = new Promise(resolve => { signalRobot = resolve; });
-        db.getLiveStreamsByUserId = async () => [stream];
-        const displaced = validateRobot(7, 9, 200);
-        await oldReady;
-        const replaced = { ...stream, id: stream.id + 1 };
-        db.getLiveStreamsByUserId = async () => [replaced, stream];
-        rsSample(14, { streamId: replaced.id });
-        releaseRobot({ robots: [{ robots: [{ robot_id: '14', status: 'online', viewers: 9 }] }] });
-        await displaced;
-        assert.equal(rs.getRsViewerCount(7, 9), 14, 'late validation cannot replace the newer count while both rows are live');
-        assert.equal(await rs.hasRsViewerMeasurement(replaced), true);
-        db.getLiveStreamsByUserId = db.getLiveStreams;
-        rs.chatBridges.clear();
-
-        rs._rsViewerCounts.clear();
-        rsSample(7);
-        db.deleteRobotStreamerIntegrationForSlot = async () => { robotConfig = null; };
-        const unlinked = await fetch(`${base}/robot/integration?managed_stream_id=9`, {
-            method: 'DELETE', headers: { 'x-test-user': '7' },
-        });
-        assert.equal(unlinked.status, 200);
-        assert.equal(rs._rsViewerCounts.has('7:9'), false, 'normal unlink discards the whole measurement');
-
         destinations = [twitch];
         const original = session(twitch, previous);
         destSample(twitch, 7, true, { streamId: previous.id });

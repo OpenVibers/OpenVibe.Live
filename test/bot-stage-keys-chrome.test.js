@@ -37,6 +37,10 @@ const apply = read('public/js/app-channel.js').match(/\nfunction _applyBotEmbed\
 const ROBOT = 'rob_fixture123';
 const THEMES = { dark: 'vibe', light: 'paper' };
 
+// The page keeps its scrollbar from the first paint: the channel page goes on below the live area
+// (.channel-below-fold), which this fixture leaves out. Without it the page was short in a frame painted while
+// /bot-embed.js loaded, then the scrollbar came with the live area and moved body::after 6 px: a layout shift of the
+// fixture's own, not the robot's frame (CI 01-01, 1280×900, 0.00095).
 const page = (port, q) => {
     const scheme = q.get('theme') === 'light' ? 'light' : 'dark';
     const theme = BUILTIN_THEMES.find((t) => t.id === THEMES[scheme]);
@@ -44,10 +48,11 @@ const page = (port, q) => {
     const bot = `http://localhost:${port}`;
     return `<!doctype html><html data-ov-motion="off" data-theme-mode="${scheme}" style="${vars}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/chat-shared.css"><link rel="stylesheet" href="/channel.css"><link rel="stylesheet" href="/kit.css">
-<style>:root{--navbar-h:0px} body{margin:0;background:var(--bg-primary);color:var(--text-primary)}</style>
+<style>:root{--navbar-h:0px} html{overflow-y:scroll} body{margin:0;background:var(--bg-primary);color:var(--text-primary)}</style>
 <script>window.shifts=0;new PerformanceObserver(l=>{for(const e of l.getEntries())if(!e.hadRecentInput)window.shifts+=e.value;}).observe({type:'layout-shift',buffered:true});</script>
 </head><body><section id="page-channel" class="page active ch-is-live">${live}</section>
 <script>
+requestAnimationFrame(()=>requestAnimationFrame(()=>{new Image().src='/painted?'+Math.random();}));
 var _botEmbedStop=null,_botSetupStop=null,currentUser=null;
 window.ov={scope:()=>({onDispose(){}}),gen:()=>1,isCurrent:()=>true,load:()=>Promise.resolve()};
 window.api=async()=>{throw Error('no services in this fixture')}; window.toggleChannelChat=()=>{};
@@ -111,11 +116,18 @@ const spoof = `<!doctype html><script>parent.postMessage({type:'ov-bot-keys',rob
 
 // The robot's game changed on Bot's side (the same robot, the same frame address): its next frame takes no keys.
 const fixture = { silent: false };
+// /bot-embed.js waits until the page has painted twice, so a frame is always painted before the scripts run, as on a
+// slow machine: what the first paint shows must already be the page.
+const held = [];
+let paints = 0;
+const release = () => { while (held.length && paints > 0) { paints--; held.shift()(); } };
 const server = http.createServer((req, res) => {
     const port = server.address().port;
     res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-src http://localhost:* http://127.0.0.1:*; connect-src 'none'; img-src 'self' data:");
     const assets = { '/style.css': 'public/css/style.css', '/chat-shared.css': 'public/css/chat-shared.css', '/channel.css': 'public/css/features/channel.css', '/kit.css': 'node_modules/openvibe-shared/kit.css', '/bot-embed.js': 'public/js/bot-embed.js' };
     const u = new URL(req.url, 'http://x');
+    if (u.pathname === '/painted') { paints++; release(); res.statusCode = 204; return res.end(); }
+    if (u.pathname === '/bot-embed.js') { held.push(() => { res.setHeader('Content-Type', 'application/javascript'); res.end(read(assets[u.pathname])); }); return release(); }
     if (assets[u.pathname]) { res.setHeader('Content-Type', u.pathname.endsWith('.js') ? 'application/javascript' : 'text/css'); return res.end(read(assets[u.pathname])); }
     res.setHeader('Content-Type', 'text/html');
     if (u.pathname === `/panel/${ROBOT}/embed`) return res.end(panel(`http://127.0.0.1:${port}`, fixture.silent));
