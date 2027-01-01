@@ -225,15 +225,15 @@ the accounts, One chat everywhere, One title everywhere and Ban once ("Post when
   back, and Remove after one question. Live's server (`server/openre/chat-places.js`) asks in the person's name, for
   their own slot only, passes the secret on as pasted and keeps, answers and logs nothing of it; an API token gets 403.
 
-  | Route | Body | Answer |
-  |---|---|---|
-  | `GET /api/restream/chat-places?managed_stream_id=N` | | `{ chat_places: null }` or `{ chat_places: { places: [{ id, platform, name, on, room, hint, state, writes, message }] } }` |
-  | `POST /api/restream/chat-places` | `{ managed_stream_id, platform, secret, room? }` | 201 `{ place }` |
-  | `PATCH /api/restream/chat-places/:id` | `{ on?, secret?, room? }` | `{ place }` |
-  | `DELETE /api/restream/chat-places/:id` | | `{ removed: true }` |
-  | `POST /api/restream/chat-places/:id/test` | | `{ ok, said, place }` |
+| Route | Body | Answer |
+|---|---|---|
+| `GET /api/restream/chat-places?managed_stream_id=N` | | `{ chat_places: null }` or `{ chat_places: { places: [{ id, platform, name, on, room, hint, state, writes, message }] } }` |
+| `POST /api/restream/chat-places` | `{ managed_stream_id, platform, secret, room? }` | 201 `{ place }` |
+| `PATCH /api/restream/chat-places/:id` | `{ on?, secret?, room? }` | `{ place }` |
+| `DELETE /api/restream/chat-places/:id` | | `{ removed: true }` |
+| `POST /api/restream/chat-places/:id/test` | | `{ ok, said, place }` |
 
-  Lines from Discord and Telegram in the chat carry their mark and name, as Twitch's do (`public/js/chat.js` RELAY_BADGE).
+Lines from Discord and Telegram in the chat carry their mark and name, as Twitch's do (`public/js/chat.js` RELAY_BADGE).
 
 ### Post when I go live
 
