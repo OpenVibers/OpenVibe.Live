@@ -156,6 +156,24 @@ async function recordingModeFor(slot) {
 }
 
 /**
+ * The OpenRestream definition of a slot, made (owned by the subject, with the slot's recording settings) when it has
+ * none, and allowing the slot's protocol. The admin switch and the Restream tab on OpenRestream (destinations.js).
+ */
+async function definitionFor(slot, subject) {
+    const protocol = openreProtocolOf(slot);
+    let stream = await client.streamForSlot(slot.id);
+    if (!stream) {
+        let visibility = 'public';
+        try { visibility = await db.resolveStreamVodVisibility({ user_id: slot.user_id, managed_stream_id: slot.id }); } catch { /* public */ }
+        stream = await client.createStreamForSlot(slot, { subject, protocols: [protocol], recordingMode: await recordingModeFor(slot), recordingVisibility: visibility });
+    } else if (!(stream.protocols || ['rtmp']).includes(protocol)) {
+        // An existing definition (OpenRestream's own default is RTMP only) would refuse the slot's encoder.
+        stream = await client.updateStream(stream.id, { protocols: [...(stream.protocols || ['rtmp']), protocol] }, { subject });
+    }
+    return stream;
+}
+
+/**
  * The admin switch (PUT /api/admin/openre/managed/:id/ingest-authority).
  *   'openre': needs OpenRestream configured, the slot offline on Live, the owner's canonical subject;
  *             finds or creates the OpenRestream definition (allowing the slot's protocol on it), then
@@ -185,15 +203,7 @@ async function setAuthority(slotId, authority, { force = false } = {}) {
     }
     const subject = await require('../auth/identity-sync').subjectOf(slot.user_id);
     if (!subject) return { status: 409, error: 'The owner has no canonical subject yet (they need to sign in to Live once)' };
-    let stream = await client.streamForSlot(slot.id);
-    if (!stream) {
-        let visibility = 'public';
-        try { visibility = await db.resolveStreamVodVisibility({ user_id: slot.user_id, managed_stream_id: slot.id }); } catch { /* public */ }
-        stream = await client.createStreamForSlot(slot, { subject, protocols: [protocol], recordingMode: await recordingModeFor(slot), recordingVisibility: visibility });
-    } else if (!(stream.protocols || ['rtmp']).includes(protocol)) {
-        // An existing definition (OpenRestream's own default is RTMP only) would refuse the slot's encoder.
-        stream = await client.updateStream(stream.id, { protocols: [...(stream.protocols || ['rtmp']), protocol] }, { subject });
-    }
+    const stream = await definitionFor(slot, subject);
     const newLiveKey = crypto.randomBytes(20).toString('hex');
     const flipped = await db.getDb().tx(async () => {
         // Checked again here: a Live publish may have started while OpenRestream was being asked.
@@ -215,4 +225,4 @@ async function setAuthority(slotId, authority, { force = false } = {}) {
     };
 }
 
-module.exports = { OPENRE_PROTOCOLS, RECORDING_MODES, authorityOf, slotById, slotIsOpenre, refusesLiveIngest, serializeSlot, ingestFor, rotateFor, setRecordingMode, setAuthority };
+module.exports = { OPENRE_PROTOCOLS, RECORDING_MODES, authorityOf, slotById, slotIsOpenre, refusesLiveIngest, serializeSlot, ingestFor, rotateFor, setRecordingMode, setAuthority, definitionFor };

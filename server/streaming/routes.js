@@ -2061,8 +2061,8 @@ router.get('/managed/:managedStreamId/profile', requireAuth, async (req, res) =>
         // so the caller can display/copy it in the authenticated UI.
         const { stream_key: streamKey, ...msPublic } = ms;
 
-        // Slot-level restream destinations
-        const restreamDestinations = await db.getRestreamDestinationsByManagedStream(managedStreamId);
+        // Slot-level restream destinations (on OpenRestream for a person whose restreams go there: server/openre/destinations.js)
+        const restreamDestinations = await (await require('../openre/destinations').forUser(req.user.id)).ofSlot(managedStreamId);
 
         const rtmpHost = config.rtmp.host || (() => {
             try { return new URL(config.baseUrl).hostname; } catch { return req.hostname; }
@@ -2120,7 +2120,7 @@ router.get('/setup-progress', requireAuth, async (req, res) => {
     const safe = async (fn, d) => { try { const v = await fn(); return v == null ? d : v; } catch { return d; } };
     const slots = await safe(async () => await db.getManagedStreamsByUserId(uid), []);
     const sessions = await safe(async () => (await db.get('SELECT COUNT(*) AS n FROM streams WHERE user_id = ?', [uid])).n, 0);
-    const restreams = await safe(async () => (await db.getRestreamDestinationsByUserId(uid)).length, 0);
+    const restreams = await safe(async () => (await (await require('../openre/destinations').forUser(uid)).ofUser(uid)).length, 0);
     const user = await safe(async () => await db.getUserById(uid), {}) || {};
     const channel = await safe(async () => await db.getChannelByUserId(uid), {}) || {};
     const emotes = await moderation.getEmoteCount(uid).catch(() => 0);
