@@ -185,7 +185,7 @@ const db = require('../server/db/database');
             }
         };
         await ownPopout('no name yet');
-        const sql0105 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0106_unlisted_slots_named.sql'), 'utf8');
+        const sql0105 = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0107_unlisted_slots_named.sql'), 'utf8');
         await db.run(sql0105.split('\n').filter((l) => !l.startsWith('--')).join('\n'));
         const oldName = (await db.get('SELECT slug FROM managed_streams WHERE id = ?', [old])).slug;
         assert.ok(oldName, 'migration 0106 named it');

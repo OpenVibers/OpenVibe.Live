@@ -130,7 +130,7 @@ const db = require('../server/db/database');
         assert.strictEqual(await picture(flv(oldSid), ann), 'plays', 'its streamer plays it by the number');
         assert.strictEqual(await picture(flv(oldSid), staff), 'plays', 'and staff');
         // Migration 0106 names every such slot as the save would, so it has an address again; listed slots keep theirs.
-        const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0106_unlisted_slots_named.sql'), 'utf8');
+        const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0107_unlisted_slots_named.sql'), 'utf8');
         assert.match(sql, /^-- phase: migrate\n/, 'a migrate-phase migration');
         await db.run(sql.split('\n').filter((l) => !l.startsWith('--')).join('\n'));
         const oldName = (await db.get('SELECT slug FROM managed_streams WHERE id = ?', [old])).slug;
