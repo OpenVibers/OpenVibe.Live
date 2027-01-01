@@ -2137,6 +2137,8 @@ function initChat(streamId, channelUserId = null) {
             nextMsgs.innerHTML = '';
             // The rows move; a list's own Shared ov-scroll parts stay with it.
             for (const node of Array.from(prevMsgs.childNodes)) if (!_chatIsScrollPart(node)) nextMsgs.appendChild(node);
+            // Same channel: a failed catch-up must not let the retry paint an older copy over these rows.
+            nextMsgs.dataset.channel = String(channelUserId);
             _catchUpRejoinedStream(streamId, nextMsgs).catch(() => { });
         } else if (nextMsgs && !_chatRowCount(nextMsgs)) {
             hydrateActiveChatHistory(streamId, { clear: true }).catch(() => { });
