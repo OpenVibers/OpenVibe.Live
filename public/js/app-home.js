@@ -3658,7 +3658,9 @@ function homeRailTail(rail, left) {
         if (typeof fn !== 'function') return;
         rail.loading = true;
         skel.forEach((s) => s.classList.add('is-loading'));
-        Promise.resolve(fn({ more: Math.min(left, HOME_RAIL_BATCH) })).catch(() => {}).finally(() => { rail.loading = false; skel.forEach((s) => s.classList.remove('is-loading')); });
+        const finish = () => { rail.loading = false; skel.forEach((s) => s.classList.remove('is-loading')); };
+        try { Promise.resolve(fn({ more: Math.min(left, HOME_RAIL_BATCH) })).catch(() => {}).finally(finish); }
+        catch { finish(); }
     };
     // rootMargin on the right: the batch starts loading about a card before the placeholders come into view.
     rail.tailObserver = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) more(); },
