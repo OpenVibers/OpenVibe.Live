@@ -1,9 +1,8 @@
 /**
- * Where a live stream is watched (owner, 2026-10-26: on a phone the viewer count left out Twitch, Kick, YouTube and
- * RobotStreamer, and "tapping it should show the different viewer counts across all platforms … and includes natural
- * openvibe viewers too").
+ * Where a live stream is watched (owner, 2026-10-26: on a phone the viewer count left out Twitch, Kick and YouTube, and
+ * "tapping it should show the different viewer counts across all platforms … and includes natural openvibe viewers too").
  *
- * - server/streaming/viewer-places.js: OpenVibe first, then RobotStreamer, then the slot's platforms; a place with no
+ * - server/streaming/viewer-places.js: OpenVibe first, then the slot's platforms; a place with no
  *   number (count null) is listed and adds nothing.
  * - The channel route gives each live stream its viewer_places.
  * - The broadcaster's count comes from that same answer, not from the restream panel's destination list (empty when the
@@ -28,7 +27,6 @@ assert.deepStrictEqual(v, { total: 4, places: [{ key: 'openvibe', name: 'OpenVib
 
 v = viewerPlaces({
     native: 3,
-    rs: { viewer_count: 2, robot_id: 'r 1' },
     platforms: [
         { platform: 'twitch', name: 'my twitch', count: 5, url: 'https://twitch.tv/goosely' },
         { platform: 'kick', name: 'Kick', count: 0, url: 'https://kick.com/goosely' },
@@ -37,11 +35,11 @@ v = viewerPlaces({
     ],
 });
 assert.deepStrictEqual(v.places.map((p) => [p.key, p.name, p.count]), [
-    ['openvibe', 'OpenVibe', 3], ['robotstreamer', 'RobotStreamer', 2], ['twitch', 'Twitch', 5], ['kick', 'Kick', 0],
+    ['openvibe', 'OpenVibe', 3], ['twitch', 'Twitch', 5], ['kick', 'Kick', 0],
     ['youtube', 'YouTube', null], ['custom', 'My relay', 1],
-], 'OpenVibe, RobotStreamer, then each platform by its own name');
-assert.strictEqual(v.total, 11, 'the total adds every number; YouTube without a count adds nothing');
-assert.strictEqual(v.places[1].url, 'https://robotstreamer.com/robot/r%201');
+], 'OpenVibe, then each platform by its own name');
+assert.strictEqual(v.total, 9, 'the total adds every number; YouTube without a count adds nothing');
+assert.strictEqual(v.places[1].url, 'https://twitch.tv/goosely');
 assert.strictEqual(viewerPlaces({ native: -2, platforms: [{ platform: 'openvibe', count: 9 }] }).places[1].key, 'custom', 'a destination cannot pose as OpenVibe');
 assert.strictEqual(viewerPlaces({ native: -2 }).total, 0);
 const withAi = viewerPlaces({ native: 4, ai: 12, platforms: [{ platform: 'twitch', name: 'Twitch', count: 5, url: null }] });
@@ -56,7 +54,7 @@ for (const bad of ['javascript:alert(1)', 'twitch.tv/x', '', null, 'https://x.tv
 
 // ── The channel route ──
 const routes = read('server/streaming/routes.js');
-assert.match(routes, /ls\.viewer_places = viewerPlaces\(\{ native: Math\.max\(ls\.viewer_count \|\| 0, sockets\), rs: rsInfo\[ls\.id\] \|\| null, platforms: ext\.breakdown, ai: ls\.ai_viewer_count, countAi: ls\.ai_counted \}\);/);
+assert.match(routes, /ls\.viewer_places = viewerPlaces\(\{ native: Math\.max\(ls\.viewer_count \|\| 0, sockets\), platforms: ext\.breakdown, ai: ls\.ai_viewer_count, countAi: ls\.ai_counted \}\);/);
 assert.match(routes, /ls\.total_viewer_count = ls\.viewer_places\.total;/);
 
 // ── The broadcaster: one poll of the channel's answer, merged over its streams ──

@@ -54,7 +54,6 @@ saved('../server/db/database', {
 });
 saved('../server/auth/auth', { requireAuth(req, _res, next) { req.user = { id: 23 }; next(); } });
 saved('../server/openre/authority', { slotIsOpenre: async () => false });
-saved('../server/integrations/rs-passthrough-relay', { status: () => null });
 saved('../server/integrations/chat-relay-service', {});
 saved('../server/streaming/jsmpeg-relay', { registerDataTap: () => false, unregisterDataTap() {} });
 const manager = require('../server/streaming/restream-manager');

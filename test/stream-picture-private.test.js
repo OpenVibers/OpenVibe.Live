@@ -112,7 +112,7 @@ const jpeg = (n) => Buffer.concat([Buffer.from([0xFF, 0xD8, 0xFF, 0xE0]), Buffer
             assert.notStrictEqual(r.cache, 'private, no-store', `public ${s.sid}: caching unchanged`);
         }
         // An unlisted slot opened by its address: the stream, without its picture, not cached.
-        for (const [name, p] of [['named, by ?slot=', `${picture(unl.sid)}?slot=${unl.slug}`], ['no name, by number', picture(unlNoName.sid)]]) {
+        for (const [name, p] of [['named, by ?slot=', `${picture(unl.sid)}?slot=${unl.slug}`]]) {
             for (const who of [0, OTHER]) {
                 const r = await get(p, who);
                 assert.strictEqual(r.status, 200, `${name}: still opens`);
@@ -120,9 +120,11 @@ const jpeg = (n) => Buffer.concat([Buffer.from([0xFF, 0xD8, 0xFF, 0xE0]), Buffer
                 assert.strictEqual(r.cache, 'private, no-store', `${name}: not cached`);
             }
         }
+        // By its number it opens to nobody else, with a name or without one.
+        for (const s of [unl, unlNoName]) for (const who of [0, OTHER]) assert.strictEqual((await get(picture(s.sid), who)).status, 404, `${s.sid} by number to ${who || 'a signed-out reader'}`);
         // Its streamer and staff keep it.
         for (const who of [OWNER, STAFF]) {
-            for (const s of [unl, agentPrivate]) {
+            for (const s of [unl, unlNoName, agentPrivate]) {
                 const r = await get(picture(s.sid), who);
                 assert.strictEqual(r.status, 200);
                 assert.match(String(r.body.stream.thumbnail_url), /^\/api\/thumbnails\/stream-/, `${s.sid} to ${who}: its picture`);

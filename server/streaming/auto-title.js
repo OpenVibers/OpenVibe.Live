@@ -218,10 +218,6 @@ async function apply({ stream, slot, title, source }) {
             if (!own || !own.changes) throw STALE;
         });
     } catch (err) { if (err === STALE || err === GONE) return why; throw err; }
-    try {
-        const rs = await d.getRobotStreamerIntegrationForStream(slot.user_id, slot.id);
-        if (rs && rs.token && rs.robot_id) require('../integrations/robotstreamer-service').syncRobotName(rs, title).catch(() => {});
-    } catch { /* non-critical */ }
     // The owner's own Auto title: theirs to send where they switched Keep title on.
     require('../profiles-elsewhere').keepTitle(slot, title, { by: slot.user_id }).catch((err) => console.warn('[PagesElsewhere] title:', err.message));
     await record({ userId: slot.user_id, msId: slot.id, streamId: stream.id, title, source });

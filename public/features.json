@@ -85,6 +85,7 @@
         "openHomeFeed"
       ]
     },
+    "homeHeroCopy": { "ready": "OVHomeHeroCopy", "js": ["/js/home-hero-copy.js"] },
     "homeFeedGlimpse": {
       "js": ["/shared/ov-home.js", "/js/home-feed-layout.js"]
     },
