@@ -288,11 +288,25 @@ if (process.env.FAKE_PARAKEET_WORDS) {
             const info = path.join(dir, 'hang.json');
             process.env.FAKE_WHISPER_MODE = 'hang';
             process.env.FAKE_WHISPER_INFO = info;
+            // The engine the timeout killed, as kill() was called on it (see timeout-status-on-cleanup-error): the file the
+            // fake engine writes once started may never come, on a machine where its start outlasts the timeout.
+            const { ChildProcess } = require('node:child_process');
+            const realKill = ChildProcess.prototype.kill;
+            let killed = null;
+            ChildProcess.prototype.kill = function (signal) {
+                killed = killed || { pid: this.pid, base: this.spawnargs[this.spawnargs.indexOf('-of') + 1] };
+                return realKill.call(this, signal);
+            };
             try {
-                const rec = await runClip('whisper', clip, { timeoutMs: 400 });
+                let rec;
+                try { rec = await runClip('whisper', clip, { timeoutMs: 400 }); } finally { ChildProcess.prototype.kill = realKill; }
                 assert.equal(rec.timedOut, true, JSON.stringify(rec));
-                assert.ok(rec.latencyMs < 1500, `settled bounded, took ${rec.latencyMs}ms`);
-                const { pid, base } = JSON.parse(fs.readFileSync(info, 'utf8'));
+                // Bounded: the engine never ends by itself, so the record settled because the timeout killed it, and on
+                // its exit, not on the 2 s grace after SIGKILL (which says "not reaped"). Not a number of milliseconds:
+                // 1,500 of them was a clock a busy machine outran (1,585 ms, 12-31).
+                assert.equal(rec.error, 'timeout after 400ms', `settled on the engine's exit after the timeout: ${rec.error} (${rec.latencyMs} ms)`);
+                assert.ok(killed && killed.pid > 0 && killed.base, 'the timeout killed the engine');
+                const { pid, base } = killed;
                 assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the timed-out engine is dead and reaped when the run settles');
                 // A late writer (anything the engine left behind) cannot recreate the output.
                 assert.throws(() => fs.writeFileSync(`${base}.json`, '{"transcription":[]}'), { code: 'ENOENT' }, 'the output location is gone');
@@ -358,8 +372,12 @@ if (process.env.FAKE_PARAKEET_WORDS) {
             const { ChildProcess } = require('node:child_process');
             const realKill = ChildProcess.prototype.kill;
             const info = path.join(dir, 'hang-cleanup.json');
+            // The engine's pid is the one kill() was called on. It used to be read from the file the fake engine writes
+            // once its node has started, and on a busy machine that start took longer than the 400 ms timeout: the
+            // engine was killed before it wrote the file (ENOENT, seen 12-31).
+            let killed = null;
             const runWith = async (fakeKill) => {
-                ChildProcess.prototype.kill = fakeKill;
+                ChildProcess.prototype.kill = function (signal) { killed = this.pid; return fakeKill.call(this, signal); };
                 try { return await runClip('whisper', clip, { timeoutMs: 400 }); }
                 finally { ChildProcess.prototype.kill = realKill; }
             };
@@ -373,7 +391,8 @@ if (process.env.FAKE_PARAKEET_WORDS) {
                 assert.equal(emitted.timedOut, true, JSON.stringify(emitted));
                 assert.equal(emitted.ok, false);
                 assert.match(String(emitted.error), /^timeout after 400ms; cleanup error: kill EPERM/);
-                const { pid } = JSON.parse(fs.readFileSync(info, 'utf8'));
+                const pid = killed;
+                assert.ok(pid > 0, 'the timeout killed the engine');
                 assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'settled only after the engine was gone');
                 assert.deepStrictEqual(fs.readdirSync(process.env.TMPDIR), [], 'nothing left in the temp dir');
                 // kill() throwing is recorded the same way; the child is then killed for real.

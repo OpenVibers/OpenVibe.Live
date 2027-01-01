@@ -443,76 +443,14 @@ function animateHeightChange(wrap, mutate, opts = {}) {
     }, duration + 40);
 }
 
-/* The pair under a tile (12-11, the owner on the home stats: "1.1k what? Like how much time? … these percentages look
-   weird … fill up the bottom space half and half … make it all consistent"). Every tile ends in the same two equal
-   halves across its width, flat: on the left what happened (the 7 days' gain, "7 days", or the 24-hour average), on
-   the right how it compares (an arrow and a percentage, "new", "quiet"). The legend under the strip says it in words
-   once; the tooltip spells out both numbers. */
-function _heroHalf(cls, html) { return { cls, html }; }
-function _heroPairHTML(tip, left, right) {
-    const half = (h) => `<span class="hsp ${h.cls}">${h.html}</span>`;
-    return `<span class="hero-stat-delta hero-stat-pair" title="${esc(tip)}">${half(left)}${right ? half(right) : ''}</span>`;
-}
-/** The comparison half: an arrow and a percentage against the seven days before; null when there is no week before. */
-function _heroTrendHalf(w, pw) {
-    w = Number(w); pw = Number(pw);
-    if (!Number.isFinite(w) || !Number.isFinite(pw)) return null;
-    if (pw === 0) return w > 0 ? _heroHalf('is-new', 'new') : null;
-    const pct = Math.round(((w - pw) / pw) * 100);
-    if (pct === 0) return _heroHalf('is-flat', '<i></i>0%');
-    return _heroHalf(pct > 0 ? 'is-up' : 'is-down', `<i></i>${Math.abs(pct)}%`);
-}
-
-function _baselineDeltaHTML(now, avg, peak, window = '24h', shownNow = now) {
-    const n = Number(now) || 0;
-    const shown = Number.isFinite(Number(shownNow)) ? Number(shownNow) : n;
-    const a = Number(avg);
-    const fmtAvg = (v) => (v < 10 ? String(Math.round(v * 10) / 10) : _fmtCount(Math.round(v)));
-    const shownWords = `${_fmtCount(shown)} right now${shown !== n ? ` (${_fmtCount(n)} with all AI viewers)` : ''}`;
-    if (!Number.isFinite(a) || a <= 0) {
-        const tip = n > 0 ? `${shownWords} — nothing recorded in the last ${window}` : `Nothing in the last ${window}`;
-        return _heroPairHTML(tip, _heroHalf('is-flat', '24 h'), _heroHalf(n > 0 ? 'is-up' : 'is-flat', n > 0 ? 'first' : 'quiet'));
-    }
-    const bits = [shownWords, `${fmtAvg(a)} on average over the last ${window}`];
-    if (Number.isFinite(Number(peak))) bits.push(`peak ${_fmtCount(Math.round(peak))}`);
-    const left = _heroHalf('is-flat', `avg ${fmtAvg(a)}`);
-    // Nobody right now is not a crash: "-100%" in red read as broken on a quiet hour.
-    if (n === 0) return _heroPairHTML(bits.join(' · '), left, _heroHalf('is-flat', 'quiet'));
-    const pct = Math.round(((n - a) / a) * 100);
-    return _heroPairHTML(bits.join(' · '), left, _heroHalf(pct > 0 ? 'is-up' : pct < 0 ? 'is-down' : 'is-flat', `<i></i>${Math.abs(pct)}%`));
-}
-
-/**
- * The pill of a number that already is a seven-day window (people who chatted this week): only how it compares with
- * the week before. "+66 7d" under a chip reading 66 said the same number twice.
- */
-function _heroWindowDeltaHTML(w, pw) {
-    if (w == null || pw == null) return '';
-    w = Number(w); pw = Number(pw);
-    if (!Number.isFinite(w) || !Number.isFinite(pw)) return '';
-    const trend = _heroTrendHalf(w, pw);
-    if (!trend) return '';
-    return _heroPairHTML(`${_fmtCount(w)} in the last 7 days, against ${_fmtCount(pw)} the seven days before`, _heroHalf('is-flat', '7 days'), trend);
-}
-/** A running total's pair: what the last 7 days added, and how that compares with the 7 days before. */
-function _heroRecentDeltaHTML(rec, u = '') {
-    if (!rec) return '';
-    const w = rec.w == null ? NaN : Number(rec.w);
-    const pw = rec.pw == null ? NaN : Number(rec.pw);
-    if (!Number.isFinite(w)) return '';
-    if (w === 0 && !Number.isFinite(pw)) return '';
-    const prev = Number.isFinite(pw) ? `, against ${_fmtCount(pw)}${u} the seven days before` : '';
-    const amount = w === 0 ? '0' : `${w > 0 ? '+' : '-'}${_fmtCount(Math.abs(w))}${u}`;
-    return _heroPairHTML(`${_fmtCount(Math.abs(w))}${u} in the last 7 days${prev}`,
-        _heroHalf(w === 0 ? 'is-flat' : w > 0 ? 'is-up' : 'is-down', `<b>${amount}</b>`), _heroTrendHalf(w, pw));
-}
-
-function _heroStatFmt(n) {
-    n = Math.max(0, Math.round(n || 0));
-    if (n >= 1000000) return (n / 1000000).toFixed(n >= 10000000 ? 0 : 1).replace(/\.0$/, '') + 'M';
-    if (n >= 100000) return Math.round(n / 1000) + 'k';
-    return n.toLocaleString();
-}
+/* The stat board's cells, numbers and pills are drawn by home-hero-copy.js `board`, the module the server's first paint
+   draws the same board with (server/seo/pages.js): a second copy here drifted from the server's once already. The names
+   below are the ones this file's poller (_applyHeroStatsLive) rewrites a pill or a number with, in place. */
+const _heroBoard = () => window.OVHomeHeroCopy.board;
+function _baselineDeltaHTML(now, avg, peak, window = '24h', shownNow = now) { return _heroBoard().baseline(now, avg, peak, window, shownNow); }
+function _heroWindowDeltaHTML(w, pw) { return _heroBoard().week(w, pw); }
+function _heroRecentDeltaHTML(rec, u = '') { return _heroBoard().recent(rec, u); }
+function _heroStatFmt(n) { return _heroBoard().fmt(n); }
 function _heroCountUp(el, target) {
     const dur = 1100, start = performance.now();
     const step = (now) => {
@@ -522,12 +460,6 @@ function _heroCountUp(el, target) {
         if (t < 1) requestAnimationFrame(step); else el.textContent = _heroStatFmt(target);
     };
     requestAnimationFrame(step);
-}
-/* "Right now": the live numbers, and with nobody live what there is instead (home-hero-copy.js `now`, which the server's
-   first paint draws with too). Without that script, or an answer from before it, the live numbers alone as before. */
-function _heroNowSection(row, spark, quiet) {
-    if (window.OVHomeHeroCopy && OVHomeHeroCopy.now) return OVHomeHeroCopy.now.section(row, spark, quiet || null);
-    return `<section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${row}</div>${spark}</section>`;
 }
 function renderHeroStats(stats) {
     try { _renderHeroStats(stats); }
@@ -544,56 +476,37 @@ function _renderHeroStats(stats) {
     // differently-sized islands. Chips keep short uniform labels (full meaning in the
     // title tooltip) so a long label never dwarfs its number.
     const R = stats.recent || {};
-    // Declared here, above every use: both the full board and the headline strip read it, and the
-    // board is built first. A const declared between them is a temporal dead zone, which is how
-    // this function came to render an empty board twice today.
-    const CC = stats.concurrency || {};
     // Whether OpenVibe is taking money at all (the server's answer, from Billing). No answer counts as closed.
     const moneyOpen = stats.paymentsOpen === true;
     const groups = [];
+
+    // The board's cells and markup are home-hero-copy.js `board`'s, the server's first paint's too. The full board takes
+    // its cells from there, with its own longer words where it says more than the strip.
+    const B = _heroBoard(), C = B.cells(stats, _homeWatchTitle);
 
     // ── Right now ────────────────────────────────────────────────
     // Every number appears once on the board. Visitors and "anons" were the same table (each new address is given an
     // anon name) shown twice, so they are one chip; the weekly figures say only how they compare with the week before.
     const now = [
-        { key: 'liveNow', metric: 'liveNow', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h), cls: stats.liveNow > 0 ? 'hero-stat--live' : '', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', num: stats.liveNow, label: 'Live', title: stats.liveNow > 0 ? 'Streams live right now' : 'Nobody is live right now — check Recently Online below' },
-        { key: 'viewersNow', metric: 'viewersNow', deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow), cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', icon: 'fa-eye', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, aiIncluded: stats.aiViewersIncludedNow, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow) },
-        { key: 'weeklyActive', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', desc: 'Distinct chatters in the last 7 days: signed-in people, anons and chatters relayed from Twitch, Kick and YouTube, each counted once.', metric: 'active', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
+        { ...C.liveNow, title: stats.liveNow > 0 ? 'Streams live right now' : 'Nobody is live right now — check Recently Online below' },
+        { ...C.viewersNow, icon: 'fa-eye' },
+        { ...C.weeklyActive, desc: 'Distinct chatters in the last 7 days: signed-in people, anons and chatters relayed from Twitch, Kick and YouTube, each counted once.' },
         ...(stats.streamedWeek != null ? [{ key: 'streamedWeek', icon: 'fa-tower-broadcast', num: stats.streamedWeek, label: 'Went live', title: 'People who went live in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.streamedWeek, stats.prevStreamedWeek) }] : []),
     ];
-    // Viewers over the last 24 hours (5-minute samples): trends read better than a snapshot. It opens the
-    // Watching chart on its last 24 hours.
-    const trend = Array.isArray(stats.viewerTrend) ? stats.viewerTrend : [];
-    if (trend.length >= 2 && trend.some(t => (t.viewers || 0) > 0)) {
-        const max = Math.max(...trend.map(t => t.viewers || 0), 1);
-        const aiPeak = Math.max(0, ...trend.map(t => Number(t.ai_viewers) || 0));
-        const aiNow = Math.max(0, Number(trend[trend.length - 1].ai_viewers) || 0);
-        const aiNote = aiPeak > 0 ? ` · includes up to ${aiPeak} AI viewers` : '';
-        const W = 220, H = 34;
-        const xy = trend.map((t, i) => [(i / (trend.length - 1) * W).toFixed(1), (H - 2 - ((t.viewers || 0) / max) * (H - 6)).toFixed(1)]);
-        const line = xy.map(p => p.join(',')).join(' ');
-        const area = `M0,${H} L${xy.map(p => p.join(',')).join(' L')} L${W},${H} Z`;
-        const tip = { label: 'Viewers, last 24 hours', title: `Viewers watching over the last 24 hours, sampled every 5 minutes · peak ${max}${aiNote}`, metric: 'viewersNow' };
-        now.push({
-            spark: true,
-            html: `<div class="hero-stat hero-stat--spark hero-stat--clickable" data-metric="viewersNow" data-days="1" data-tip="${esc(JSON.stringify(tip))}" role="button" tabindex="0" aria-label="Viewers over the last 24 hours, peak ${max}${aiPeak > 0 ? `, includes up to ${aiPeak} AI viewers` : ''} — show over time">
-                <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
-                    <path d="${area}" class="hero-spark-area"/>
-                    <polyline points="${line}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
-                </svg><span class="hero-stat-label">Viewers · 24h · peak ${max}${aiNow > 0 ? ` · ${aiNow} AI now` : ''}</span></div>`,
-        });
-    }
+    // The viewers line of the last 24 hours opens the Watching chart.
+    const spark = B.spark(stats.viewerTrend, true);
+    if (spark) now.push({ spark: true, html: spark });
     groups.push({ kicker: 'Right now', icon: 'fa-bolt', rows: now });
 
     // ── Community ────────────────────────────────────────────────
     groups.push({
         kicker: 'Community', icon: 'fa-people-group', rows: [
-            { key: 'anons', icon: 'fa-user-plus', num: stats.anons, label: 'Visitors', metric: 'visitors', title: 'Addresses that have visited Live', desc: 'Each new address that visits Live is given an anonymous name (anon1234), so this counts visits from new addresses: no account, no tracking. A phone that changes networks counts again, so it is more than the number of people.', recent: R.anons },
-            { key: 'users', icon: 'fa-users', num: stats.users, label: 'Accounts', metric: 'users', title: 'People with an account on OpenVibe.Live', recent: R.users },
-            { key: 'streamers', recent: R.streamers, icon: 'fa-satellite-dish', num: stats.streamers, label: 'Streamers', metric: 'streamers', title: 'People who have gone live here', desc: `People who have gone live here. "+" is new streamers: people whose first stream was in that window.${stats.streamedWeek != null ? ` ${_fmtCount(stats.streamedWeek)} went live in the last 7 days.` : ''}` },
-            { icon: 'fa-heart', num: stats.follows, label: 'Follows', metric: 'follows', title: 'Channel follows', recent: R.follows },
-            { key: 'chatMessages', icon: 'fa-comments', num: stats.chatMessages, label: 'Messages', metric: 'messages', title: 'Chat messages sent', recent: R.messages },
-            { key: 'hoursWatched', recent: R.hoursWatched, unit: 'h', icon: 'fa-couch', num: stats.hoursWatched, label: 'Hours watched', metric: 'hoursWatched', title: 'Hours people have spent watching streams here' },
+            { ...C.anons, title: 'Addresses that have visited Live', desc: 'Each new address that visits Live is given an anonymous name (anon1234), so this counts visits from new addresses: no account, no tracking. A phone that changes networks counts again, so it is more than the number of people.' },
+            { ...C.users, icon: 'fa-users' },
+            { ...C.streamers, title: 'People who have gone live here', desc: `People who have gone live here. "+" is new streamers: people whose first stream was in that window.${stats.streamedWeek != null ? ` ${_fmtCount(stats.streamedWeek)} went live in the last 7 days.` : ''}` },
+            C.follows,
+            { ...C.chatMessages, title: 'Chat messages sent' },
+            { ...C.hoursWatched, label: 'Hours watched' },
         ],
     });
 
@@ -604,7 +517,7 @@ function _renderHeroStats(stats) {
     // With payments open the money four count from the Vibes relaunch: while all four are zero they are one chip
     // ("none yet since 17 Oct"), not four bare zeros that read as a dead site. Nothing is hidden.
     const money = [
-        { icon: 'fa-hand-holding-dollar', num: stats.vibesTipped, label: 'Vibes tipped', metric: 'vibes', title: 'Vibes tipped to streamers (100 Vibes = $1), on Live, PowerChat and OpenVibe.Tips', recent: R.vibes },
+        C.vibesTipped,
         { recent: R.supporters, icon: 'fa-hand-holding-heart', num: stats.supporters, label: 'Supporters', metric: 'supporters', title: 'People who have tipped a streamer' },
         { icon: 'fa-cart-shopping', num: stats.vibesBought, label: 'Vibes bought', metric: 'vibesBought', title: 'Vibes bought with real money (PowerChat, card, PayPal, crypto)', recent: R.vibesBought },
         { icon: 'fa-star', num: stats.activeSubs, label: 'Subs', metric: 'subs', title: 'Active channel subscriptions', recent: R.subs },
@@ -622,11 +535,11 @@ function _renderHeroStats(stats) {
             // OpenCoins are network-wide; channel points below are per channel. Shown only when the wallet service
             // answered: zeroed chips would read as "nobody has any". (Coins held was coins earned less 50 spent: gone.)
             ...(stats.coinsEarned != null ? [
-                { recent: R.coinsEarned, icon: 'fa-circle-dollar-to-slot', num: stats.coinsEarned, label: 'Coins earned', title: 'OpenCoins earned across the whole network — the site-wide currency you get for watching, chatting and using the tools', desc: `OpenCoins earned across the whole network: the site-wide currency you get for watching, chatting and using the tools.${stats.coinsCirculating != null ? ` ${_fmtCount(stats.coinsCirculating)} are in wallets right now.` : ''}` },
+                C.coinsEarned,
                 { recent: R.coinsSpent, icon: 'fa-basket-shopping', num: stats.coinsSpent, label: 'Coins spent', title: 'OpenCoins spent on emotes, themes, cosmetics and sounds' },
                 { recent: R.coinHolders, icon: 'fa-wallet', num: stats.coinHolders, label: 'Wallets', title: 'People holding OpenCoins' },
             ] : []),
-            { icon: 'fa-coins', num: stats.pointsEarned, label: 'Points earned', metric: 'points', title: 'Channel points earned by viewers (watching, chatting, following) — per channel, unlike OpenCoins', recent: R.points },
+            C.pointsEarned,
             { icon: 'fa-gift', num: stats.pointsSpent, label: 'Points spent', metric: 'pointsSpent', title: `Channel points spent on rewards · ${_fmtCount(stats.redemptions || 0)} rewards redeemed`, recent: R.pointsSpent, sub: stats.redemptions ? `${_fmtCount(stats.redemptions)} rewards` : '' },
             ...(moneyOpen ? [{ recent: R.goals, icon: 'fa-bullseye', num: stats.goalsActive, label: 'Goals', title: `Donation goals running now · ${stats.goalsReached || 0} reached so far`, sub: stats.goalsReached ? `${_fmtCount(stats.goalsReached)} reached` : '' }] : [
                 { icon: 'fa-gift', num: stats.redemptions, label: 'Point rewards redeemed', title: 'Rewards people reached with channel points' },
@@ -637,11 +550,7 @@ function _renderHeroStats(stats) {
     // ── Archive ──────────────────────────────────────────────────
     groups.push({
         kicker: 'Archive', icon: 'fa-box-archive', rows: [
-            { key: 'liveSessions', icon: 'fa-tower-broadcast', num: stats.liveSessions, label: 'Streams', metric: 'sessions', title: 'Streams started here, all time', recent: R.sessions },
-            { icon: 'fa-film', num: stats.vods, label: 'VODs', metric: 'vods', title: 'Recorded videos', recent: R.vods },
-            { icon: 'fa-scissors', num: stats.clips, label: 'Clips', metric: 'clips', title: 'Clips created', recent: R.clips },
-            { icon: 'fa-clock', num: stats.streamHours, label: 'Hours archived', metric: 'hours', title: 'Hours of video kept in the archive', recent: R.hours, unit: 'h' },
-            { icon: 'fa-brain', num: stats.aiMemories, label: 'AI moments', metric: 'aiMoments', title: 'Moments the AI remembers across every stream', recent: R.aiMoments },
+            C.liveSessions, C.vods, C.clips, C.hoursArchived, C.aiMoments,
             // The emotes series is gone (OpenVibe.Chat owns the table; Live stopped reading it in T3
             // N+2), so the chip and its chart are skipped — `stats.emotes` is null, the same "no series"
             // signal the OpenCoins chips use. No other markup changes.
@@ -652,88 +561,16 @@ function _renderHeroStats(stats) {
         ],
     });
 
-    // Rolling-window deltas: the small sub-line is "+N in 7d" (was the cryptic "+N wk"); the
-    // custom tooltip (data-tip, see _heroTooltip) spells out 24h / 7d / 30d and what the
-    // number means. Every chip with a series behind it is clickable → over-time chart.
-    const recSub = (rec, u = '') => (rec && rec.w > 0) ? `+${_fmtCount(rec.w)}${u} in 7d` : '';
-    /**
-     * The seven-day picture on a chip: how much it moved, and whether that beat the week before.
-     *
-     * One number on its own says nothing — "+2 this week" could be a record or a collapse. So the
-     * pill carries both: the gain over the last seven days, and next to it the change against the
-     * seven days before that, as a percentage. The triangle is drawn in CSS rather than set as an
-     * icon glyph, so it stays crisp and tiny at this size.
-     *
-     * `rec` is { w, pw }: this window and the one before it. Either may be absent, and the pill
-     * degrades to whichever half it has rather than disappearing.
-     */
-    /**
-     * The two instantaneous readings — streams live and people watching — against what's normal.
-     *
-     * A seven-day total makes no sense for a reading, but "busier than usual" does, and the
-     * five-minute sampler has a week of history to compare against. Averages ignore samples where
-     * nothing was happening, so an empty night doesn't make every afternoon look like a record.
-     */
-    const recDelta = _heroRecentDeltaHTML;
-    const chip = (r) => {
-        if (r.html) return r.html; // pre-rendered chips (the sparkline)
-        const sub = r.sub || recSub(r.recent, r.unit || '');
-        const tip = {
-            label: r.label, title: r.title || '', desc: r.desc || '',
-            recent: r.recent ? { d: r.recent.d, w: r.recent.w, m: r.recent.m, unit: r.unit || '' } : null,
-            metric: r.metric || null,
-        };
-        const unknown = (r.key === 'chatMessages' || r.key === 'weeklyActive') && !Number.isFinite(r.num);
-        const clickable = !!r.metric;
-        const aiNow = Number(r.ai) || 0;
-        // The counted part rides beside the raw share, so the stats panel can say how many are counted; none from the server: all.
-        const aiIncluded = r.aiIncluded == null || !Number.isFinite(Number(r.aiIncluded)) ? aiNow : Math.max(0, Number(r.aiIncluded));
-        const aiSpan = r.metric === 'viewersNow' ? ` <span class="hero-stat-ai" data-ai="${aiNow}" data-ai-included="${aiIncluded}"${aiNow > 0 ? '' : ' hidden'}>· ${aiNow} AI</span>` : '';
-        const aria = r.metric === 'viewersNow' ? `${r.label}${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time` : `${r.label} — show over time`;
-        return `<div class="hero-stat ${r.cls || ''} ${clickable ? 'hero-stat--clickable' : ''}" ${r.key ? `data-stat="${r.key}"` : ''} data-tip="${esc(JSON.stringify(tip))}" ${clickable ? `data-metric="${r.metric}" role="button" tabindex="0" aria-label="${esc(aria)}"` : ''}><i class="fa-solid ${r.icon}"></i><div class="hero-stat-meta"><span class="hero-stat-num" ${unknown ? 'aria-label="Unavailable"' : `data-n="${r.num || 0}"`}>${unknown ? '—' : _heroStatFmt(r.num || 0)}</span><span class="hero-stat-label">${r.label}${aiSpan}${clickable ? ' <i class="fa-solid fa-chart-line hero-stat-chart-hint"></i>' : ''}</span>${sub && !r.recent ? `<span class="hero-stat-sub">${sub}</span>` : ''}</div>${unknown ? '' : r.deltaHTML || recDelta(r.recent, r.unit || '')}</div>`;
-    };
-    // The full board is four groups and two dozen chips. Shown by default it pushed every live
-    // stream on the site below the fold, and because it only arrives once the stats request lands
-    // it was also the single biggest source of layout shift on the page — the content underneath
-    // jumped down by the height of the whole board, several seconds in.
-    //
-    // So: a fixed-height headline strip by default, the full board one tap away. The strip's
-    // height is reserved in CSS, so filling it in moves nothing.
-    // Seven live numbers, three to a row. These are the ones that move — every other number on
-    // the board is an all-time total that changes once an hour at best, so it lives under the
-    // toggle. Each is keyed so the poller below can roll it to a new value without a re-render.
-    const HEADLINE = [
-        { key: 'liveNow', metric: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', cls: stats.liveNow > 0 ? 'hero-stat--live' : '', num: stats.liveNow, label: 'Live', title: 'Streams live right now', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) },
-        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-user-group', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, aiIncluded: stats.aiViewersIncludedNow, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
-        { key: 'weeklyActive', metric: 'active', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
-        { key: 'anons', metric: 'visitors', icon: 'fa-user-plus', num: stats.anons, label: 'Visitors', title: 'Addresses that have visited Live (each is given an anon name)', recent: R.anons },
-        { key: 'chatMessages', metric: 'messages', icon: 'fa-comments', num: stats.chatMessages, label: 'Messages', title: 'Chat messages sent, all time', recent: R.messages },
-        { key: 'streamers', metric: 'streamers', icon: 'fa-satellite-dish', num: stats.streamers, label: 'Streamers', title: 'People who have gone live here ("+" is new streamers)', recent: R.streamers },
-        { key: 'liveSessions', metric: 'sessions', icon: 'fa-tower-broadcast', num: stats.liveSessions, label: 'Streams', title: 'Streams started here, all time', recent: R.sessions },
-        { key: 'users', metric: 'users', icon: 'fa-user-group', num: stats.users, label: 'Accounts', title: 'People with an account on OpenVibe.Live', recent: R.users },
-        { key: 'hoursWatched', metric: 'hoursWatched', icon: 'fa-couch', num: stats.hoursWatched, label: 'Watch hrs', title: 'Hours people have spent watching streams here', recent: R.hoursWatched, unit: 'h' },
-    ];
-    // 12-20 (the owner: "now super ugly and too long and not showing all the cool stats it used to show … improve, add
-    // more stats, organize and think about layout better and improve both desktop and mobile"): one compact dashboard.
-    // "Right now" (live, watching, chatted this week and the 24-hour viewers line) sits beside a dense grid of twelve
-    // totals, each with its week, instead of nine tall tiles in three labelled rows; the full board stays one tap away.
-    const byKey = (k) => HEADLINE.find((x) => x.key === k);
-    const byLabel = (label) => groups.flatMap((g) => g.rows).find((r) => r && r.label === label);
-    const spark = now.find((r) => r.spark);
-    const GRID = [byKey('anons'), byKey('users'), byKey('streamers'), byLabel('Follows'), byKey('chatMessages'), byKey('hoursWatched'),
-        byKey('liveSessions'), byLabel('VODs'), byLabel('Clips'), byLabel('AI moments'), byLabel('Hours archived'),
-        // The economy cell: tips once there are any; before that the coins the wallet reported, else channel points when
-        // that number exists; never a zero for a number nobody answered (12-20 review).
-        (moneyOpen && Number(stats.vibesTipped) > 0 && byLabel('Vibes tipped'))
-            || (stats.coinsEarned != null && byLabel('Coins earned'))
-            || (stats.pointsEarned != null && byLabel('Points earned'))
-            || null].filter(Boolean);
+    // Every cell is drawn by the shared `board` (a chip with a series behind it opens its over-time chart; data-tip is
+    // the tooltip _heroTooltip shows). The strip is a fixed-height headline by default, the full board one tap away:
+    // shown by default the full board pushed every live stream below the fold and was the page's biggest layout shift.
+    const chip = (r) => B.chip(r, true);
     // Always starts collapsed. Persisting "expanded" meant every reload rendered and counted up
     // two dozen extra chips before the page had finished loading, for a view the reader asked for
     // once, days ago. The toggle still holds for as long as they're on the page.
     const open = false;
     wrap.innerHTML = `
-        <div class="hero-stat-strip hsd">${_heroNowSection(['liveNow', 'viewersNow', 'weeklyActive'].map(byKey).filter(Boolean).map(chip).join(''), spark ? spark.html : '', stats.quiet)}<section class="hsd-grid" aria-label="People and all time">${GRID.map(chip).join('')}</section></div>
+        ${B.strip(stats, { live: true, watchTitle: _homeWatchTitle })}
         <div class="hero-stat-legend hero-stat-key" role="list" aria-label="What the small numbers mean">
             <span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>+#</b></span><span class="hsk-t">new this week</span></span>
             <span class="hsk" role="listitem" title="Against the week before (a live number: against its 24-hour average)"><span class="hsp is-up"><i></i>%</span><span class="hsk-t">vs the week before</span></span>
