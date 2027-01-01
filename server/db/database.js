@@ -304,10 +304,10 @@ async function isStreamUnlisted(streamId) {
     return Boolean(await get(`SELECT 1 FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ? AND (s.kept_unlisted OR COALESCE(${hiddenSlotSql('ms')}, false))`, [streamId]));
 }
 /**
- * Whether an address's slot (`ref`: a number or a name) opens this unlisted slot (`{ id, slug }`). A slot with a name
- * opens by that name only: its number counts up, so anyone could guess it (an unlisted slot is named in the write that
- * saves it, updateManagedStream). One with no name yet (made unlisted before that, and not saved since) has only its
- * number.
+ * Whether an address's slot (`ref`: a number or a name) opens this unlisted slot (`{ id, slug }`): its name only. Its
+ * number counts up, so anyone could guess it. Every unlisted slot has a name (the write that saves it names it,
+ * updateManagedStream; migration 0106 named those made unlisted before that); one that somehow has none opens by no
+ * address.
  * `byNumber`: the streamer's own read, which may use the number anyway.
  */
 function unlistedSlotOpens(slot, ref, { byNumber = false } = {}) {
@@ -315,23 +315,19 @@ function unlistedSlotOpens(slot, ref, { byNumber = false } = {}) {
     // No slot (a session kept unlisted when its slot was deleted, migration 0079): no address opens it, not even "null".
     if (!slot || slot.id == null || r === '') return false;
     const name = String(slot.slug || '').trim().toLowerCase();
-    return (name !== '' && r === name) || ((name === '' || byNumber) && r === String(slot.id));
+    return (name !== '' && r === name) || (byNumber && r === String(slot.id));
 }
-/** An unlisted slot with a name: its numbers (the slot's, its streams') open nothing of it. */
-const unlistedNamed = (slot) => String((slot && slot.slug) || '').trim() !== '';
 /**
  * A channel's live streams as its page shows them: an unlisted one only to somebody who came by its own address
- * (`slot`: its name, or its number while it has none; `stream`: the session a chat pop-out names, while its slot has
- * no name), or to the streamer's own tools (`all`). `owner`: the streamer's own read, where numbers open it too. A session
- * kept unlisted after its slot was deleted opens by its number to its streamer only, as a read by number does
- * (streaming/stream-gate.js).
+ * (`slot`: its name), or to the streamer's own tools (`all`). `owner`: the streamer's own read, where numbers open it
+ * too (the slot's, or `stream`: the session a chat pop-out names), as a read by number does (streaming/stream-gate.js).
  */
 async function getChannelLiveStreams(userId, { slot = null, stream = null, all: everything = false, owner = false } = {}) {
     return (await module.exports.getLiveStreamsByUserId(userId) || []).filter((s) => {
         if (!s.unlisted || everything) return true;
         const ms = { id: s.managed_stream_id, slug: s.managed_stream_slug };
         return unlistedSlotOpens(ms, slot, { byNumber: owner })
-            || (Number(stream) > 0 && Number(s.id) === Number(stream) && (owner || (!s.kept_unlisted && !unlistedNamed(ms))));
+            || (owner && Number(stream) > 0 && Number(s.id) === Number(stream));
     });
 }
 
@@ -455,7 +451,7 @@ async function getLiveStreamsByUserId(userId) {
  * Public playback discovery only: positively identify an ordinary, Live-owned session with actual media.
  * No positive cache, agent tickets here, or inheritance from the (different) VOD/clip visibility fields.
  * The offer's viewer address names a stream by its number only (streamId and role): never for one whose number does
- * not open it (streaming/stream-gate.js), a named unlisted slot's or a session kept unlisted after its slot went.
+ * not open it (streaming/stream-gate.js), an unlisted slot's (named or not) or a session kept unlisted after its slot went.
  */
 async function getPublicLocalPlaybackStreamIds(streamIds) {
     if (!streamIds.length) return [];
@@ -471,7 +467,7 @@ async function getPublicLocalPlaybackStreamIds(streamIds) {
           AND (s.managed_stream_id IS NULL OR (m.user_id = s.user_id AND m.kind = 'normal'
                AND m.ingest_authority = 'live' AND m.is_nsfw = 0))
           AND NOT COALESCE(s.kept_unlisted, false)
-          AND NOT (COALESCE(m.unlisted, false) AND btrim(COALESCE(m.slug, '')) <> '')
+          AND NOT COALESCE(m.unlisted, false)
           AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id)
           AND NOT EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id)
     `, streamIds);
@@ -5512,7 +5508,7 @@ module.exports = {
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,
     // Streams (sessions)
-    getLiveStreams, getListedStreams, listedSql, hiddenSlotSql, agentHiddenSql, isSlotHidden, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedNamed, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
+    getLiveStreams, getListedStreams, listedSql, hiddenSlotSql, agentHiddenSql, isSlotHidden, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, confirmOpenrePublication, lockManagedStreamPublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, previewBroadcastProof, broadcastMergeWindowRows, broadcastMergeRowsByIds, broadcastMergeRowsBetween, getCurrentBroadcastAnnounceStream, getCurrentPublishedBroadcast, lockCurrentPublishedBroadcast, getCurrentSceneStream, getCurrentPublishedStyleBroadcast, getCurrentViewerDirectorStream, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,

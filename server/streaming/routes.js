@@ -890,16 +890,22 @@ router.get('/channel/:username/viewers', async (req, res) => {
     }
 });
 
-router.get('/channel/:username/live', async (req, res) => {
+router.get('/channel/:username/live', optionalAuth, async (req, res) => {
     try {
         const enforce = process.env.LIVE_NETWORK_HANDLES === '1';
         res.set('Cache-Control', enforce ? 'no-store' : 'public, max-age=3');
+        // The answer depends on who asks (the streamer's own read below): a shared cache keys it by the sign-in too.
+        res.vary('Authorization'); res.vary('Cookie');
         const person = enforce ? await require('../auth/usernames').activeUser(req.params.username) : null;
         if (enforce && !person) return res.status(404).json({ error: 'Channel not found' });
         const channel = person ? await db.getPublicChannelByUserId(person.id) : await db.getChannelByUsername(req.params.username);
         if (!channel) return res.status(404).json({ error: 'Channel not found' });
 
-        const liveStreams = await db.getChannelLiveStreams(channel.user_id, { slot: String(req.query.slot || '').slice(0, 80), stream: parseInt(req.query.stream, 10) || null });
+        // The streamer's own read (a chat pop-out of their stream) opens their unlisted slot by its numbers too, as the
+        // channel page's read does (channelPage); that answer is theirs alone, never for a cache.
+        const ownRead = !!req.user && Number(req.user.id) === Number(channel.user_id);
+        if (ownRead) res.set('Cache-Control', 'private, no-store');
+        const liveStreams = await db.getChannelLiveStreams(channel.user_id, { slot: String(req.query.slot || '').slice(0, 80), stream: parseInt(req.query.stream, 10) || null, owner: ownRead });
         // The live card's hover preview: Media's DVR playlist of the recording in progress (media-proxy/live-preview.js).
         require('../media-proxy/live-preview').attach(liveStreams);
         require('./live-thumb-cadence').markListed(liveStreams.map((x) => x.id));
@@ -1973,8 +1979,8 @@ router.get('/channel/:username/resolve/:ref', optionalAuth, async (req, res) => 
         // Resolve the ref to a managed stream
         const managed = await db.getManagedStreamByIdOrSlug(channel.user_id, ref);
         if (!managed) return res.status(404).json({ error: 'Managed stream not found' });
-        // An unlisted slot answers its streamer (or staff), or a ref that opens it: its name, or its number while it has
-        // none. Its number counts up, so answering by it would tell the name (and the live stream) to anyone counting.
+        // An unlisted slot answers its streamer (or staff), or a ref that opens it: its name. Its number counts up, so
+        // answering by it would tell the name (and the live stream) to anyone counting.
         if (managed.unlisted
             && !(req.user && (Number(req.user.id) === Number(managed.user_id) || require('../auth/permissions').isStaff(req.user)))
             && !db.unlistedSlotOpens(managed, ref)) {
