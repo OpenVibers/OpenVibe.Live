@@ -253,4 +253,7 @@ async function resume() {
 /** What the streamer's RobotStreamer row says, or null. */
 function noteFor(userId) { return notes.get(String(userId))?.text || null; }
 
-module.exports = { start, ended, cancel, resume, noteFor, robotState, times, jobs, notes, STILL, GAVE_UP };
+/** Is an end of this user's still being looked at? Their page asks on for that long: a note may come late. */
+function pendingFor(userId) { return [...jobs.values()].some((j) => j.userId != null && String(j.userId) === String(userId)); }
+
+module.exports = { start, ended, cancel, resume, noteFor, pendingFor, robotState, times, jobs, notes, STILL, GAVE_UP };
