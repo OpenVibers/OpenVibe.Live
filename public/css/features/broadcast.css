@@ -3820,6 +3820,8 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .gl-one-said-mark { color: var(--text-muted); }
 .gl-one-said-text { flex: 1 1 12em; min-width: 0; color: var(--text-primary); overflow-wrap: anywhere; }
 .gl-one-said-go { text-decoration: none; min-height: 44px; display: inline-flex; align-items: center; }
+.gl-one-pick { flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; padding-bottom: 4px; }
+.gl-one-pick-btn { max-width: 100%; min-height: 44px; overflow-wrap: anywhere; white-space: normal; text-align: start; }
 .ws-rs-key-by { margin: 4px 0 0; font-size: .78rem; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
 .gl-post-place > .ovk-set-row, .gl-post-place > .form-input, .gl-post-field, .gl-post-connect { flex: 1 1 100%; min-width: 0; }
 .gl-post-field { font-size: .78rem; color: var(--text-muted); }

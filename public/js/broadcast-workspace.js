@@ -6170,9 +6170,13 @@ function _glOneTitle(t) {
         const ok = p.state === 'set' || p.state === 'unchanged';
         const go = p.connect_url ? _glOneEl('a', { class: 'btn btn-small btn-outline gl-one-said-go', href: _glOneConnectUrl(p),
             text: 'Connect again', 'aria-label': `Connect ${p.name} again`, ...(_glOneLive() ? { target: '_blank', rel: 'noopener', onclick: () => { _glOneAway = true; } } : {}) }) : null;
-        list.append(_glOneEl('li', { class: `gl-one-said-row ${ok ? 'is-ok' : 'is-not'}`, 'data-platform': p.platform },
+        // Unsure of the name: the up to 5 of its own categories it offered, one press each.
+        const pick = Array.isArray(p.choices) && p.choices.length ? _glOneEl('div', { class: 'gl-one-pick', role: 'group', 'aria-label': `${p.name}'s own categories` },
+            ...p.choices.map((c) => _glOneEl('button', { type: 'button', class: 'btn btn-small btn-outline gl-one-pick-btn', text: c.name,
+                'aria-label': `Use ${c.name} on ${p.name}`, onclick: (e) => _glOneTitlePick(p, c, e.currentTarget) }))) : null;
+        list.append(_glOneEl('li', { class: `gl-one-said-row ${ok && !pick ? 'is-ok' : 'is-not'}`, 'data-platform': p.platform },
             _glOneEl('i', { class: `${_GL_ONE_ICONS[p.platform] || 'fa-solid fa-globe'} gl-one-said-mark`, 'aria-hidden': 'true' }),
-            _glOneEl('span', { class: 'gl-one-said-text', text: p.message }), go));
+            _glOneEl('span', { class: 'gl-one-said-text', text: p.message }), go, pick));
     }
     part.append(list);
     return part;
@@ -6221,6 +6225,33 @@ async function _glOneTitleSave(input) {
     _glOneRender();
     const again = document.getElementById('gl-one');
     if (again) { again.open = open; const same = document.getElementById(input.id); if (same) same.focus(); }
+}
+
+/** One of a platform's own categories, picked under its row: it goes to that platform alone, and its row says so. */
+async function _glOneTitlePick(p, c, button) {
+    const group = button.closest('.gl-one-pick');
+    for (const b of group.querySelectorAll('button')) b.disabled = true;
+    const seq = ++_glOneTitleSeq;   // a read begun before this draws nothing
+    _glOneSeq++;                    // nor does a read of the whole part
+    let r = null;
+    try {
+        r = await api('/restream/one-title/category', { method: 'PUT', body: { platform: p.platform, id: c.id } });
+    } catch (e) {
+        toast((e && e.message) || 'Could not save that. Try again.', 'error');
+        // Its choices are gone (a newer change came): what the platforms said now.
+        if (seq === _glOneTitleSeq && e && e.data && e.data.code === 'one_title.no_choice') r = await api('/restream/one-title').catch(() => null);
+    }
+    if (seq !== _glOneTitleSeq) return;
+    if (!r || !r.one_title) { if (group.isConnected) for (const b of group.querySelectorAll('button')) b.disabled = false; return; }
+    _glOne.title = r.one_title;
+    const box = document.getElementById('gl-one');
+    const open = box ? box.open : false;
+    _glOneRender();
+    const again = document.getElementById('gl-one');
+    if (!again) return;
+    again.open = open;
+    const row = again.querySelector(`.gl-one-said-row[data-platform="${p.platform}"]`);
+    if (row) { row.tabIndex = -1; row.focus(); }
 }
 
 /** Back from a platform's sign-in: this tab opened on the part, and one word about how it went. */

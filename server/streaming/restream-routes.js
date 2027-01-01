@@ -911,6 +911,19 @@ router.put('/one-title', requireAuth, async (req, res) => {
         res.status(500).json({ error: 'Could not save that. Try again.' });
     }
 });
+// PUT /one-title/category { platform, id }: one of the up to 5 categories a platform offered when it was unsure of the
+// name; it goes to that platform alone (OpenRestream's category_ids). Only one it offered the person the last time.
+router.put('/one-title/category', requireAuth, async (req, res) => {
+    if (req.authSource === 'api_token') return res.status(403).json({ error: 'Pick it on the Go live page.' });
+    const b = req.body || {};
+    try {
+        res.json({ one_title: await require('../openre/one-title').pick(req.user.id, b.platform, b.id) });
+    } catch (err) {
+        if (err.code && String(err.code).startsWith('one_title.')) return res.status(err.status || 400).json({ error: err.message, code: err.code });
+        console.warn(`[OneTitle] category not picked for user ${req.user.id}: ${err.message}`);
+        res.status(500).json({ error: 'Could not save that. Try again.' });
+    }
+});
 
 // ── /live-post — "Post when I go live" (server/openre/live-post.js): the person's Mastodon, Bluesky and Nostr on
 // OpenRestream, asked in their name. GET { live_post: null } while there is nothing to show (off there, not set up here,

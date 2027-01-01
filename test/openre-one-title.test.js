@@ -8,7 +8,9 @@
  *  - the same title saved again sends nothing; going live sends again only what did not reach every platform;
  *  - staff's edit, and a slot that is not on air while another one is, send nothing;
  *  - what each platform said is kept for the panel, with a connect link only of OpenRestream's own connect address;
- *  - a refusal of the whole call is in plain words for each platform.
+ *  - a refusal of the whole call is in plain words for each platform;
+ *  - unsure of a category: each platform's up to 5 of its own are kept, and the one the person picks goes to that
+ *    platform alone as category_ids (PUT /api/restream/one-title/category).
  *   ov test test/openre-one-title.test.js
  */
 const assert = require('assert');
@@ -166,6 +168,39 @@ const pages = require('../server/profiles-elsewhere');
         assert.strictEqual(r.status, 200);
         await settle();
         assert.deepStrictEqual(puts[3].body, { title: 'Final boss' });
+
+        // ── Unsure of the category: each platform's own 5 under its row; the one picked goes there alone ──
+        const six = [1, 2, 3, 4, 5, 6].map((n) => ({ id: String(500 + n), name: `Minecraft ${n}` }));
+        answer = { platforms: [
+            { platform: 'twitch', name: 'Twitch', state: 'unsure', message: 'Twitch has no category called "Mincraft". Pick one of its own; nothing changed there.',
+                unsure: { asked: 'Mincraft', choices: [{ id: 'x1', name: 'Bad id' }, { id: '27471', name: 'Minecraft' }, ...six] } },
+            { platform: 'kick', name: 'Kick', state: 'unsure', message: 'Kick has no category called "Mincraft". Pick one of its own; nothing changed there.',
+                unsure: { asked: 'Mincraft', choices: [{ id: '9', name: 'Minecraft' }] } },
+        ] };
+        await save({ title: 'Final boss', category: 'Mincraft' });
+        assert.deepStrictEqual(puts[4].body, { category: 'Mincraft' }, 'the category as written');
+        let rows = (await call('GET', '/restream/one-title')).body.one_title.last.platforms;
+        assert.deepStrictEqual(rows[0].choices, [{ id: '27471', name: 'Minecraft' }, ...six.slice(0, 4)], 'up to 5 of its own, with a platform id each');
+        assert.deepStrictEqual([rows[0].asked, rows[1].choices], ['Mincraft', [{ id: '9', name: 'Minecraft' }]]);
+        assert.deepStrictEqual([(await call('PUT', '/restream/one-title/category', { platform: 'twitch', id: '999' })).status, puts.length], [409, 5], 'only one it offered');
+        assert.strictEqual((await call('PUT', '/restream/one-title/category', { platform: 'youtube', id: '9' })).status, 400);
+        assert.strictEqual((await call('PUT', '/restream/one-title/category', { platform: 'kick', id: '9' }, 902)).status, 409, 'staff have no choices of theirs');
+        answer = { platforms: [
+            { platform: 'twitch', name: 'Twitch', state: 'set', message: 'Twitch has the new category.', category: { id: '27471', name: null } },
+            { platform: 'kick', name: 'Kick', state: 'unchanged', message: 'Nothing to change on Kick.' },
+        ] };
+        r = await call('PUT', '/restream/one-title/category', { platform: 'twitch', id: '27471' });
+        assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+        assert.deepStrictEqual(puts[5], { stream: `str_${slotId}`, body: { category_ids: { twitch: '27471' } }, subject: fake.SUBJECT }, 'the picked id, for Twitch alone');
+        rows = r.body.one_title.last.platforms;
+        assert.deepStrictEqual(rows[0], { platform: 'twitch', name: 'Twitch', state: 'set', message: 'Twitch has the category Minecraft.', connect_url: null });
+        assert.strictEqual(rows[1].state, 'unsure', 'Kick still waits for its pick');
+        answer = { platforms: [{ platform: 'twitch', name: 'Twitch', state: 'unchanged', message: 'Nothing to change on Twitch.' }, { platform: 'kick', name: 'Kick', state: 'set', message: 'Kick has the new category.' }] };
+        r = await call('PUT', '/restream/one-title/category', { platform: 'kick', id: '9' });
+        assert.deepStrictEqual([puts[6].body, r.body.one_title.last.platforms.map((p) => p.state)], [{ category_ids: { kick: '9' } }, ['set', 'set']]);
+        assert.strictEqual((await call('PUT', '/restream/one-title/category', { platform: 'kick', id: '9' })).status, 409, 'picked: its choices are gone');
+        await oneTitle.send({ id: slotId, user_id: userId }, { title: 'Final boss', category: 'Mincraft' }, { by: userId, again: true });
+        assert.strictEqual(puts.length, 7, 'both picked: going live does not ask again');
 
         // ── OpenRestream away (no answer): not the same as off. The switch stays, Keep title keeps resting ─
         open = 'away';

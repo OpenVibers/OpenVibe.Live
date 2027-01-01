@@ -16,6 +16,8 @@
  *  - A slot that is not on air while another of theirs is does not change the channel the live one is using.
  *  - Never two writers: while it is on, Live's own Keep title rests on PLATFORMS (profiles-elsewhere keepTitle).
  * What each platform said the last time is kept for the panel, in memory (a restart forgets it, nothing else).
+ *  - Unsure: a platform with no category of that exact name keeps its own and offers up to 5 of its own; the person
+ *    picks one under its row (pick()), and only that one goes, as `category_ids` for that platform alone.
  */
 const db = require('../db/database');
 const client = require('./openre-client');
@@ -24,6 +26,8 @@ const PLATFORMS = ['twitch', 'kick'];
 const NAMES = { twitch: 'Twitch', kick: 'Kick' };
 const STATES = ['set', 'unchanged', 'unsure', 'not_connected', 'no_right', 'connect_again', 'unavailable', 'failed'];
 const TTL_MS = { on: 5 * 60000, off: 60000, away: 15000 };
+const CHOICES = 5;
+const PLATFORM_ID = /^[0-9]{1,20}$/;   // a platform's category id, as OpenRestream takes it
 let opened = null;            // { value: on | off | away, at }: whether OpenRestream has it switched on
 const sent = new Map();       // user → { title, category, complete }: what was sent, and whether every platform took it
 const last = new Map();       // user → { at, slot_id, title, category, platforms }
@@ -84,6 +88,14 @@ function refused(err) {
     return PLATFORMS.map((platform) => ({ platform, name: NAMES[platform], state: 'failed', message: `${NAMES[platform]}: ${message}`, connect_url: null }));
 }
 
+/** Where the platform was unsure: what was asked, and the up to 5 of its own categories it offered, else null. */
+function unsureOf(a) {
+    const offered = a && a.unsure && Array.isArray(a.unsure.choices) ? a.unsure.choices : [];
+    const choices = offered.filter((c) => c && PLATFORM_ID.test(String(c.id)) && text(c.name, 100))
+        .slice(0, CHOICES).map((c) => ({ id: String(c.id), name: text(c.name, 100) }));
+    return choices.length ? { asked: text(a.unsure.asked, 100), choices } : null;
+}
+
 function rowsOf(answer) {
     const theirs = Array.isArray(answer && answer.platforms) ? answer.platforms : [];
     const { connectUrl } = require('./accounts');
@@ -92,8 +104,17 @@ function rowsOf(answer) {
         if (!a) return null;
         const state = STATES.includes(a.state) ? a.state : 'failed';
         return { platform, name: NAMES[platform], state, message: text(a.message, 300) || `${NAMES[platform]} gave no answer.`,
-            connect_url: ['not_connected', 'no_right', 'connect_again'].includes(state) ? connectUrl(a.connect_url, platform) : null };
+            connect_url: ['not_connected', 'no_right', 'connect_again'].includes(state) ? connectUrl(a.connect_url, platform) : null,
+            ...(unsureOf(a) || {}) };
     }).filter(Boolean);
+}
+
+/** The slot's stream on OpenRestream, or null: none there, or another of theirs is on air (it keeps the channel). */
+async function streamOf(userId, slotId) {
+    const onAir = await db.all('SELECT managed_stream_id FROM streams WHERE user_id = ? AND is_live = 1', [userId]);
+    if (onAir.length && !onAir.some((s) => Number(s.managed_stream_id) === Number(slotId))) return null;
+    const def = await client.streamForSlot(slotId).catch(() => null);
+    return def && typeof def.id === 'string' && def.id ? def : null;
 }
 
 async function sendNow(slot, change, again) {
@@ -109,10 +130,8 @@ async function sendNow(slot, change, again) {
     if (fresh('title', title)) body.title = title;
     if (fresh('category', category)) body.category = category;
     if (!Object.keys(body).length) return null;
-    const onAir = await db.all('SELECT managed_stream_id FROM streams WHERE user_id = ? AND is_live = 1', [userId]);
-    if (onAir.length && !onAir.some((s) => Number(s.managed_stream_id) === Number(slot.id))) return null;
-    const def = await client.streamForSlot(slot.id).catch(() => null);
-    if (!def || typeof def.id !== 'string' || !def.id) return null;
+    const def = await streamOf(userId, slot.id);
+    if (!def) return null;
     let platforms;
     try {
         platforms = rowsOf(await client.request('PUT', `/api/v1/streams/${encodeURIComponent(def.id)}/channel-info`, { body, subject }));
@@ -134,14 +153,58 @@ async function sendNow(slot, change, again) {
  */
 function send(slot, change = {}, { by, again = false } = {}) {
     if (!slot || !slot.id || !slot.user_id || by == null || Number(by) !== Number(slot.user_id)) return Promise.resolve(null);
-    const key = Number(slot.user_id);
-    const run = (tails.get(key) || Promise.resolve()).then(() => sendNow(slot, change, again));
+    return inTurn(slot.user_id, () => sendNow(slot, change, again));
+}
+
+/** One person's calls to OpenRestream, one after another. */
+function inTurn(userId, fn) {
+    const key = Number(userId);
+    const run = (tails.get(key) || Promise.resolve()).then(fn);
     const tail = run.catch(() => {});
     tails.set(key, tail);
     tail.then(() => { if (tails.get(key) === tail) tails.delete(key); });
     return run;
 }
 
+const refuse = (status, code, message) => Object.assign(new Error(message), { status, code });
+
+async function pickNow(userId, platform, id) {
+    const was = last.get(userId);
+    const row = was && was.platforms.find((p) => p.platform === platform);
+    const choice = row && Array.isArray(row.choices) ? row.choices.find((c) => c.id === id) : null;
+    if (!choice) throw refuse(409, 'one_title.no_choice', 'That choice is gone. Set the category again to get new ones.');
+    if (!await switchedOn(userId)) throw refuse(503, 'one_title.off', 'One title everywhere is off. Switch it on first.');
+    const subject = await reachable(userId);
+    if (!subject) throw refuse(503, 'one_title.off', 'One title everywhere is not open yet.');
+    const slot = await db.get('SELECT id, user_id FROM managed_streams WHERE id = ?', [was.slot_id]);
+    const def = slot && Number(slot.user_id) === userId ? await streamOf(userId, slot.id) : null;
+    if (!def) throw refuse(409, 'one_title.no_stream', 'Another of your streams is live, or this one is gone. Nothing changed.');
+    let now;
+    try {
+        const answer = await client.request('PUT', `/api/v1/streams/${encodeURIComponent(def.id)}/channel-info`, { body: { category_ids: { [platform]: id } }, subject });
+        now = rowsOf(answer).find((p) => p.platform === platform) || refused(null).find((p) => p.platform === platform);
+    } catch (err) {
+        now = refused(err).find((p) => p.platform === platform);
+    }
+    if (now.state === 'set') now = { platform, name: NAMES[platform], state: 'set', message: `${NAMES[platform]} has the category ${choice.name}.`, connect_url: null };
+    else if (now.state !== 'unchanged' && !now.choices) now = { ...now, asked: row.asked, choices: row.choices };   // to pick again
+    const platforms = last.get(userId).platforms.map((p) => (p.platform === platform ? now : p));
+    last.set(userId, { ...last.get(userId), at: new Date().toISOString(), platforms });
+    // Every platform has it now: going live does not ask again for the name it was unsure of.
+    if (platforms.length === PLATFORMS.length && platforms.every((p) => p.state === 'set' || p.state === 'unchanged') && sent.has(userId)) {
+        sent.set(userId, { ...sent.get(userId), complete: true });
+    }
+    return stateOf(userId);
+}
+
+/** The person picks one of the categories a platform offered when it was unsure: it goes to that platform alone. */
+function pick(userId, platform, id) {
+    if (!PLATFORMS.includes(platform) || typeof id !== 'string' || !PLATFORM_ID.test(id)) {
+        return Promise.reject(refuse(400, 'one_title.pick', 'Pick one of the categories shown.'));
+    }
+    return inTurn(userId, () => pickNow(Number(userId), platform, id));
+}
+
 function _reset() { opened = null; sent.clear(); last.clear(); tails.clear(); }
 
-module.exports = { send, rests, stateOf, setOn, open, PLATFORMS, _reset };
+module.exports = { send, pick, rests, stateOf, setOn, open, PLATFORMS, _reset };
