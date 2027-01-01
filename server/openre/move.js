@@ -12,7 +12,8 @@
  *                      so a change is made wholly before the move (and compared) or wholly after it (on OpenRestream).
  *   settled(userId)    a stream start waits for its owner's move (restream-manager _fedToOpenre).
  *   watch(stream, …)   a moved person's first streams there (settings.streams): settings.watchMs after the feed, every
- *                      destination Live would have started (on, auto start, a key, not paused) must be live there, else
+ *                      destination Live would have started (on, auto start, a key, not paused) must be live there (a
+ *                      YouTube place linked to an account: with its broadcast, linked-ingest.js reached()), else
  *                      the person goes back by themselves: the feed stops, Live's own restreaming starts the stream's
  *                      destinations from Live's rows, and the admin status (report()) says who and why.
  */
@@ -200,7 +201,9 @@ async function look(streamId, userId) {
         const session = require('./live-feed').sessionOf(streamId);
         const outs = session ? await client.outputs.ofSession(session, { subject }) || [] : [];
         const live = new Set(outs.filter((o) => o.state === 'live' || o.live_at).map((o) => o.destination_id));
-        reached = want.filter((d) => live.has(d.id)).length;
+        // A linked YouTube place says live without a broadcast (nobody sees it there): it counts once its broadcast is made.
+        const linked = require('./linked-ingest');
+        for (const d of want) if (live.has(d.id) && await linked.reached(streamId, userId, d)) reached++;
     } catch (err) {
         console.warn(`[OpenRe.Stream] watch of stream ${streamId}: OpenRe.Stream did not answer (${err.message})`);
     }

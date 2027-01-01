@@ -210,6 +210,9 @@ function storeFor(userId, subject) {
                 throw Object.assign(new Error('A destination stays on its stream slot. Add it to the other slot instead.'), { status: 400 });
             }
             const { there, own } = split(fields);
+            // Turned on during a stream: OpenRestream starts it at once when it starts by itself, so it is made fresh first.
+            const live = there.enabled === true && !hit.d.enabled && (there.auto_start ?? hit.d.auto_start) ? await liveStreamOf(hit.ref.managed_stream_id) : null;
+            if (live) await require('./linked-ingest').place(live, hit.d, subject);
             const d = Object.keys(there).length ? await call(() => client.outputs.update(hit.d.id, there, as)) : hit.d;
             await saveOwn(hit.ref, own);
             forgetRows(userId);
@@ -245,12 +248,15 @@ function storeFor(userId, subject) {
             const liveFeed = require('./live-feed');
             const fed = await liveFeed.start(stream.id);
             if (fed === null) return { live: true };   // OpenRestream takes no feed of this stream: Live restreams it
+            // A place linked to an account gets its fresh key (YouTube its broadcast) before its output starts.
+            const fresh = () => require('./linked-ingest').place(stream, hit.d, subject);
             // Not up yet (the studio's first producer, a retry): this Start goes out once it is.
             if (fed === 'waiting' || (fed === 'busy' && ['starting', 'waiting'].includes(liveFeed.stateOf(stream.id)))) {
-                liveFeed.whenFed(stream.id, startKey(hit.d), () => client.outputs.start(hit.d.id, as));
+                liveFeed.whenFed(stream.id, startKey(hit.d), () => fresh().then(() => client.outputs.start(hit.d.id, as)));
                 return { status: 'starting', attempt: null };
             }
             if (fed === 'error') return { status: 'starting', attempt: null };
+            await fresh();
             const r = await call(() => client.outputs.start(hit.d.id, as));
             const o = r && r.output;
             return { status: o ? STATUS[o.state] || 'starting' : 'starting', attempt: o ? attemptOf(o.id, true) : null };
@@ -355,4 +361,4 @@ async function channelView(userId, liveStreams = []) {
     return { by: 'openre', rows, statuses };
 }
 
-module.exports = { forUser, ownOf, slotRows, channelView, live, settings, sameRow, _defs: defs, _seen: seen };
+module.exports = { forUser, ownOf, slotRows, channelView, live, settings, sameRow, refOf, _defs: defs, _seen: seen };
