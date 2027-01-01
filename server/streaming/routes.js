@@ -2787,13 +2787,16 @@ router.get('/:id/history', optionalAuth, async (req, res) => {
         const history = require('./stream-history');
         const media = require('../media-client');
         const access = require('../media-proxy/access');
+        const lookups = require('../media-proxy/lookups');
+        const canSeeHidden = !!(req.user && (Number(req.user.id) === Number(stream.user_id) || can(req.user, 'staff.content.view_private')));
         const h = await history.forStream(stream.id);
         let active = null;
         try { active = require('./recorder').getActiveRecording(stream.id)?.vodId || null; } catch { /* */ }
         const parts = await Promise.all(h.parts.map(async (p) => {
             let vod = null;
             try { vod = p.vod_id ? await media.getVod(p.vod_id) : null; } catch { /* Media unreachable: listed without it */ }
-            const seen = vod && await access.canView(req.user, vod).catch(() => false);
+            // History is a listing: an individual view grant does not make a part public.
+            const seen = vod && (canSeeHidden || lookups.isPublic(vod)) && await access.canView(req.user, vod).catch(() => false);
             const recording = !!(active && p.vod_id === active && stream.is_live);
             // A finished part plays from Media's timeline playlist when it has one (one period per shape), else its file.
             if (seen) media.setPlaybackUrls(vod, 'vod');
