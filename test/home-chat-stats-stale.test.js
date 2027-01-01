@@ -82,6 +82,9 @@ function mountedFixture() {
             setItem: (k, v) => storage.set(k, v),
         },
     });
+    // The board's cells and pills are home-hero-copy.js's (`board`), loaded before app-home.js as on the page.
+    vm.runInContext(fs.readFileSync(require.resolve('../public/js/home-hero-copy.js'), 'utf8'), ctx);
+    ctx.OVHomeHeroCopy = ctx.window.OVHomeHeroCopy;
     vm.runInContext(source, ctx);
     const renderHeroData = vm.runInContext('_renderHeroData', ctx);
     vm.runInContext(`
