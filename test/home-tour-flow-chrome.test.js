@@ -60,19 +60,19 @@ const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
                 .forEach((a) => a.effect.getKeyframes().forEach((k) => Object.keys(k).forEach((x) => { if (!['offset', 'computedOffset', 'easing', 'composite'].includes(x)) props.add(x); })));
             const xs = marks.map((m) => Math.round(m.left));
             return { labels: [...document.querySelectorAll('.tour-in-pick b')].map((b) => b.textContent), wiresIn: document.querySelectorAll('.tour-wire--in').length,
-                wiresOut: document.querySelectorAll('.tour-wire--out').length, ends, clash, over, arc: xs[4] > xs[0] + 40 && xs[4] > xs[8] + 40,
+                wiresOut: document.querySelectorAll('.tour-wire--out').length, ends, clash, over, arc: xs[xs.length >> 1] > xs[0] + 40 && xs[xs.length >> 1] > xs[xs.length - 1] + 40,
                 pktIn: document.querySelectorAll('.tour-pkt--in').length, pktOut: document.querySelectorAll('.tour-pkt--out').length,
                 props: [...props].sort(), docW: document.documentElement.scrollWidth };
         })()`);
         assert.deepStrictEqual(wide.labels, ['Camera', 'Screen', 'OBS', 'Code', 'Robot', 'Encoder'], 'every way in says what it is');
         assert.strictEqual(wide.wiresIn, 6, 'a wire from every way in');
-        assert.strictEqual(wide.wiresOut, 9, 'a wire to every site');
+        assert.strictEqual(wide.wiresOut, 8, 'a wire to every site');
         assert.ok(wide.ends.every((d) => d >= 0 && d <= 6), `each wire ends at its site's mark: ${wide.ends}`);
         assert.ok(wide.arc, 'the marks sit on an arc round the hub (the middle furthest out)');
         assert.ok(!wide.clash, 'no name sits on another mark or name');
         assert.ok(!wide.over, 'no wire runs over the hub\'s words');
         assert.strictEqual(wide.pktIn, 2, 'two packets come in');
-        assert.strictEqual(wide.pktOut, 9, 'one goes out along every wire at once');
+        assert.strictEqual(wide.pktOut, 8, 'one goes out along every wire at once');
         assert.deepStrictEqual(wide.props, ['opacity', 'transform'], `the light is the compositor's: ${wide.props}`);
         assert.strictEqual(wide.docW, 1280);
 
@@ -109,7 +109,7 @@ const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
                 namesWhole: names.every((n) => n.scrollWidth <= n.clientWidth),
                 docW: document.documentElement.scrollWidth };
         })()`);
-        assert.deepStrictEqual(phone, { wiresIn: 6, fromHub: 3, down: 6, startsUnder: true, cols: 3, bare: true, round: true, namesWhole: true, docW: 390 }, JSON.stringify(phone));
+        assert.deepStrictEqual(phone, { wiresIn: 6, fromHub: 3, down: 5, startsUnder: true, cols: 3, bare: true, round: true, namesWhole: true, docW: 390 }, JSON.stringify(phone));
         console.log('home-tour-flow-chrome: labelled ways in, an arc of round marks each wired from the hub, light on the compositor, still under Off, columns on a phone');
     } finally {
         await browser.close();

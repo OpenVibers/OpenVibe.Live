@@ -8,7 +8,7 @@
    - A notice is for a room this person owns or moderates; a frame about any other room is dropped. A moderated room
      counts only once Chat answered its read: a 403 (Chat does not show moderators the notices yet, or the person is no
      longer a moderator) takes the room's notices away, and its frames are dropped from then on.
-   - A line from RobotStreamer, Twitch, Kick or YouTube says so ("NightOwl on Twitch"). Live's relays only read those
+   - A line from Twitch, Kick or YouTube says so ("NightOwl on Twitch"). Live's relays only read those
      chats, so the notice says an answer here does not reach them.
    - Never a sound, never in a frame (an overlay or a captured page). Done asks Chat (POST …/help-notices/:id/done) to close
      it for all of the room's staff; Chat's frame then says who, "Done by NAME", for a moment. While Chat has no such route
@@ -126,7 +126,7 @@
                 : link('Answer in chat', `/@${encodeURIComponent(me)}`, 'fa-comment');
             acts.append(answer);
             if (where) {
-                // Live's relays (chat-relay-service.js, RobotStreamer's chat mirror) only read: nothing typed here goes back.
+                // Live's relays (chat-relay-service.js) only read: nothing typed here goes back.
                 const note = el('p', 'dash-help-where', `An answer in your chat does not reach ${where}. To reach ${who}, answer on ${where}.`);
                 note.id = `dash-help-where-${n.id}`;
                 answer.setAttribute('aria-describedby', note.id);

@@ -199,7 +199,7 @@ class WebRTCSFU extends EventEmitter {
 
     /**
      * A room on Live's own worker while the switch is on (it stays there until it ends). One that is not there yet is
-     * asked about too (a RobotStreamer relay starts at go-live, before the studio produces): draining, it will be.
+     * asked about too (a restream can start at go-live, before the studio produces): draining, it will be.
      */
     onLocal(roomId) {
         const room = roomId && this.rooms.get(roomId);
@@ -218,17 +218,17 @@ class WebRTCSFU extends EventEmitter {
 
     /**
      * Rooms from what the plane holds. WHIP and WHEP connections, the recorder's plain transports, the restreams'
-     * (with their FFmpeg), the site's player's and the browser studio's (held for their pages) and the RobotStreamer
-     * passthroughs outlive a Live; the rest closed with it.
+     * (with their FFmpeg) and the site's player's and the browser studio's (held for their pages) outlive a Live; the
+     * rest closed with it. An older plane may still hold a relay of the retired passthrough (`relay`): it is closed.
      */
     async _adoptPlane(objects) {
         for (const [roomId, room] of [...this.rooms]) if (!room.local) this._forgetPlaneRoom(roomId, room);   // Live's own rooms stay
         this._dropHeld();
-        const byRouter = new Map(), byTransport = new Map(), recordings = [], restreams = new Map(), processes = [], relays = [];
+        const byRouter = new Map(), byTransport = new Map(), recordings = [], restreams = new Map(), processes = [];
         const captures = new Map(), captureRuns = [], stills = [];
         for (const o of objects) {
             if (o._t === 'relay') {
-                relays.push(o);   // its plain consumers are the relay's own in the plane, not in this list
+                o.close();   // the plane closes the relay's own plain consumers with it (they are not in this list)
             } else if (o._t === 'process') {
                 (o.appData.capture ? captureRuns : processes).push(o);
             } else if (o._t === 'router') {
@@ -288,7 +288,6 @@ class WebRTCSFU extends EventEmitter {
         require('./whep-handler').adoptPlaneSessions(onPlane);
         await require('./recorder').adoptPlaneRecordings(recordings);
         await require('./restream-manager').adoptPlaneRestreams(processes, restreams);
-        await require('../integrations/rs-passthrough-relay').adoptPlaneRelays(relays);
     }
 
     /**
@@ -835,10 +834,8 @@ class WebRTCSFU extends EventEmitter {
         // Every rtcpMux:false plain transport burns TWO ports out of the worker's
         // rtcMinPort..rtcMaxPort range, which the .env.example sizes at just 101 ports
         // (10000-10100) and which WebRtcTransports draw from as well. Exhaustion shows up
-        // here as an opaque mediasoup error, and for the RS passthrough relay that means
-        // _run() throws -> _scheduleRestart() -> a brand new producer (new SSRC) on
-        // RobotStreamer. Name the failure so it is diagnosable instead of looking like a
-        // random relay restart.
+        // here as an opaque mediasoup error. Name the failure so it is diagnosable instead of
+        // looking like a random restream restart.
         let transport;
         try {
             transport = await room.router.createPlainTransport({
@@ -1016,97 +1013,6 @@ class WebRTCSFU extends EventEmitter {
             if (consumerId) room.consumers.delete(consumerId);
             try { transport.close(); } catch {}
             room.transports.delete(key);
-        }
-    }
-
-    /**
-     * Direct (in-process) RTP passthrough consumer for the RobotStreamer raw relay.
-     * A DirectTransport delivers the producer's ENCODED RTP to a callback in-process —
-     * lossless (no UDP socket, no packet drop) and with zero decode/re-encode. The relay
-     * forwards these packets straight into a werift PeerConnection that produces to RS,
-     * so RobotStreamer receives goosely's bit-exact original video (no second encode).
-     *
-     * Uses this router's own capabilities so canConsume always succeeds; the caller reads
-     * the returned consumer's payload type and mirrors it downstream. Subscribe to
-     * consumer.on('rtp', buf) for packets and call consumer.requestKeyFrame() on RS PLI.
-     * @returns {Promise<{ consumer, transport, transportKey, rtpParameters }>}
-     */
-    async createDirectPassthroughConsumer(roomId, producerId, rtpCapabilities = null) {
-        const room = this.rooms.get(roomId);
-        if (!room) throw new Error('Room not found');
-        const caps = rtpCapabilities || room.router.rtpCapabilities;
-        if (!room.router.canConsume({ producerId, rtpCapabilities: caps })) {
-            throw new Error('Cannot consume this producer for passthrough');
-        }
-
-        const transport = await room.router.createDirectTransport();
-        const consumer = await transport.consume({ producerId, rtpCapabilities: caps, paused: false });
-
-        const transportKey = `direct-${transport.id}`;
-        room.transports.set(transportKey, transport);
-        room.consumers.set(consumer.id, { consumer, peerId: '__rs_passthrough__' });
-
-        consumer.on('transportclose', () => {
-            room.consumers.delete(consumer.id);
-            room.transports.delete(transportKey);
-        });
-        consumer.on('producerclose', () => {
-            try { transport.close(); } catch {}
-            room.consumers.delete(consumer.id);
-            room.transports.delete(transportKey);
-        });
-
-        // Nudge the source for early keyframes so RS gets a decodable picture fast.
-        if (consumer.kind === 'video') {
-            for (const d of [0, 400, 1200]) setTimeout(() => { consumer.requestKeyFrame().catch(() => {}); }, d);
-        }
-
-        return { consumer, transport, transportKey, rtpParameters: consumer.rtpParameters };
-    }
-
-    closeDirectPassthroughConsumer(roomId, transportKey) {
-        const room = this.rooms.get(roomId);
-        if (!room) return;
-        const transport = room.transports.get(transportKey);
-        if (transport) {
-            try { transport.close(); } catch {}
-            room.transports.delete(transportKey);
-        }
-    }
-
-    /**
-     * Snapshot a plain consumer's liveness. When a downstream forwarder (the RS passthrough
-     * relay) stops seeing RTP, this says whether the fault is here — consumer closed by some
-     * other subsystem, paused, producer gone, or score collapsed — or further downstream.
-     * Never throws; returns a flat object safe to drop straight into a log line.
-     * @param {string} roomId
-     * @param {string} consumerId
-     */
-    plainConsumerState(roomId, consumerId) {
-        const room = this.rooms.get(roomId);
-        if (!room) return { found: false, reason: 'room-gone' };
-        const entry = room.consumers.get(consumerId);
-        if (!entry?.consumer) return { found: false, reason: 'consumer-gone' };
-        const c = entry.consumer;
-        let producerAlive = false;
-        try { producerAlive = !!room.producers.get(c.producerId) || !c.producerPaused; } catch { /* */ }
-        return {
-            found: true,
-            closed: !!c.closed,
-            paused: !!c.paused,
-            producerPaused: !!c.producerPaused,
-            producerAlive,
-            score: c.score?.score ?? null,
-            producerScore: c.score?.producerScore ?? null,
-        };
-    }
-
-    /** Ask a consumer's source to emit a keyframe (relays a downstream PLI to the encoder). */
-    async requestConsumerKeyFrame(roomId, consumerId) {
-        const room = this.rooms.get(roomId);
-        const entry = room?.consumers.get(consumerId);
-        if (entry?.consumer && !entry.consumer.closed && entry.consumer.kind === 'video') {
-            try { await entry.consumer.requestKeyFrame(); } catch { /* transient */ }
         }
     }
 

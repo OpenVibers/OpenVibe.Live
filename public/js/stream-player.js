@@ -757,7 +757,7 @@ function loadExternalScriptOnce(src) {
                 return;
             }
             existing.addEventListener('load', () => resolve(), { once: true });
-            existing.addEventListener('error', () => reject(new Error(`Failed to load ${src}`)), { once: true });
+            existing.addEventListener('error', () => { existing.remove(); reject(new Error(`Failed to load ${src}`)); }, { once: true });
             return;
         }
 
@@ -769,7 +769,8 @@ function loadExternalScriptOnce(src) {
             script.dataset.loaded = 'true';
             resolve();
         };
-        script.onerror = () => reject(new Error(`Failed to load ${src}`));
+        // Forget the failed element with its promise: a retry cannot wait on an already-fired error.
+        script.onerror = () => { script.remove(); reject(new Error(`Failed to load ${src}`)); };
         document.head.appendChild(script);
     }).catch((err) => {
         externalScriptPromises.delete(src);

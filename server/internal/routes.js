@@ -133,6 +133,19 @@ router.post('/openre/slots', guard('live.openre.slot.bind'), async (req, res) =>
     }
 });
 
+// ── Live now, here and elsewhere (live.live_now.read) ───────────────────────────
+// GET /internal/live-now/:subject → { openvibe, twitch, kick, youtube, since, checked_at } (server/live-now): OpenVibe.Chat
+// covers private messages while somebody streams anywhere. null: nothing linked there, or it cannot be told.
+router.get('/live-now/:subject', guard('live.live_now.read'), async (req, res) => {
+    try {
+        return res.json(await require('../live-now').liveNow(req.params.subject));
+    } catch (err) {
+        if (err.status === 400) return http.sendProblem(res, 400, 'request.invalid', { detail: err.message, ctx: http.requestContext(req.headers) });
+        console.error('[Internal] live-now error:', err.message);
+        return res.status(500).json({ ok: false, error: 'live-now failed' });
+    }
+});
+
 // ── Live's one feed (live.openre.feed.write) ─────────
 // A new OpenRestream WebRTC worker took over a feed Live sends (its old one drains) and asks for it
 // (server/openre/live-feed.js move()). Only OpenRestream itself; the feed is announced again, so the answer is 202.
