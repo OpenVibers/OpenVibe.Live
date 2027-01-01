@@ -6,8 +6,8 @@
  * restream resume and recording reconcile, and the shutdown's restreamManager.stopAll(), recorder.stopAll() and
  * webrtcSFU.closeAll() on SIGTERM. The test stops and starts it the way a deploy restarts Live. SEED=<n> first makes
  * user n and a public agent stream and prints it; with DEST_URL and DEST_KEY the stream gets that restream destination,
- * and with RS_TOKEN a RobotStreamer setting (passthrough, no chat mirror) for the test's fake RobotStreamer at
- * RS_API_TEST_ORIGIN. The boot's RobotStreamer restore and the shutdown's rsPassthroughRelay.stopAll() are server/index.js's.
+ * and with RS_TOKEN a stored RobotStreamer setting (passthrough, no chat mirror), which nothing calls: RobotStreamer
+ * support is removed, so server/index.js has no RobotStreamer restore at boot and no passthrough stop at shutdown.
  * Step 4: /ws/broadcast (broadcast-server.js, upgraded as server/index.js does) for the browser studio and the site's
  * player, and SEED also makes user n+100 a live browser-studio stream and a `stream` API token to go live with. On
  * SIGTERM the restart notice and broadcastServer.close() come first, as in server/index.js.
@@ -29,8 +29,6 @@ const restreams = require('../../server/streaming/restream-manager');
 const service = require('../../server/agent-streams/service');
 const broadcast = require('../../server/streaming/broadcast-server');
 const audio = require('../../server/ai/stream-audio');
-const robotStreamer = require('../../server/integrations/robotstreamer-service');
-const rsRelay = require('../../server/integrations/rs-passthrough-relay');
 
 require('../../server/streaming/calls-authority').removeStreamChannel = async () => {};
 // The studio's stream (users n+100) records nothing here: the recorder's check is the WHIP stream's, with one VOD.
@@ -69,7 +67,6 @@ async function main() {
     await db.initDb();
     const seeded = process.env.SEED ? await seed(Number(process.env.SEED)) : null;
     if (seeded && process.env.SEED_TWO === '1') seeded.second = await seed(Number(process.env.SEED) + 1);
-    for (const stream of await db.getLiveStreams()) robotStreamer.startForStream(stream).catch(() => {});   // server/index.js boot, 4
     await db.run('UPDATE streams SET last_heartbeat = ov_now() WHERE is_live = 1');   // server/index.js boot, 4e
     await sfu.init();
     for (const stream of await db.getLiveStreams()) {   // server/index.js boot, 5b
@@ -102,7 +99,6 @@ async function main() {
             recording: live && recorder.getActiveRecording(live.id) ? recorder.getActiveRecording(live.id).vodId : null,
             restreams: live ? [...restreams.sessions.values()].filter((r) => r.streamId === live.id)
                 .map((r) => ({ destId: r.destId, status: r.status, pid: (r.process && r.process.pid) || null })) : [],
-            relay: live && rsRelay.status(live.id) ? { state: rsRelay.status(live.id).state } : null,
         });
     });
 
@@ -148,14 +144,12 @@ async function main() {
         try { broadcast.announceRestart({ reconnectInMs: 500 }); } catch { /* as server/index.js */ }
         await new Promise((r) => setTimeout(r, 300));
         try { audio.stopAllCaptures(); } catch { /* as server/index.js (timeline-job stopAll) */ }
-        try { rsRelay.stopAll(); } catch { /* as server/index.js */ }
         try { restreams.stopAll(); } catch { /* as server/index.js */ }
         try { recorder.stopAll(); } catch { /* as server/index.js */ }
         try { broadcast.close(); } catch { /* as server/index.js */ }
         try { sfu.closeAll(); } catch { /* as server/index.js */ }
         server.closeAllConnections();
         server.close();
-        await require('../../server/integrations/rs-signoff').settled();   // as server/index.js: the end's write first
         await db.close().catch(() => {});
         process.exit(0);
     });

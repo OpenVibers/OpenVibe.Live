@@ -15,9 +15,9 @@
  * carries no PlainRTP: then the recorder makes no Media VOD for a WebRTC stream. Step 3, the restreams: a fake
  * destination (an RTMP ingest that takes only its key) gets the restream through both restarts from the same FFmpeg
  * (one process, the same pid), with no gap over 500 ms; the key is in nothing the plane prints or answers. Step 3b, the
- * RobotStreamer passthrough: a fake RobotStreamer (test/helpers/fake-robotstreamer.js, on 127.0.0.1) gets the stream
- * through both restarts from the same relay, over its one socket and producer, with no gap over 500 ms, and exactly one
- * relay afterwards; the token is in nothing the plane or Live prints, lists or answers. Off: RobotStreamer sees the cut.
+ * RobotStreamer passthrough, is gone (RobotStreamer support is removed): the stream keeps a stored RobotStreamer setting
+ * and a fake RobotStreamer (test/helpers/fake-robotstreamer.js, on 127.0.0.1) listens, yet neither Live nor the plane
+ * calls it at go-live, at either restart or at the end, the plane runs no relay, and the token is in no log line.
  */
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
@@ -915,13 +915,12 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
         assert.ok(recording.packets > 10 && recording.gap < 500 && recording.vods === 1, `the recording reaches Media before the restart: ${JSON.stringify(recording)}\n${live.log().slice(-4000)}`);
         // The restream (the WHIP ingest's resume) reaches the destination from one FFmpeg.
         for (let i = 0; dest && i < 200 && !(dest.report(Date.now() - 1000).chunks > 10); i++) await sleep(200);
-        // The RobotStreamer passthrough (WHIP's ICE-connected start) reaches the fake RobotStreamer.
-        for (let i = 0; i < 150 && !(rs.report(Date.now() - 1000).packets > 10); i++) await sleep(200);
-        const robot = rs.report(Date.now() - 1000);
-        assert.ok(robot.packets > 10 && robot.gap < 500 && robot.connections === 1 && robot.producers.length === 1,
-            `the passthrough reaches RobotStreamer before the restart: ${JSON.stringify(robot)}\n${live.log().slice(-4000)}`);
+        // RobotStreamer support is removed: WHIP's ICE-connected start calls RobotStreamer for nothing, the stored setting
+        // notwithstanding (no page load on its API, no socket to its video server).
+        const robot = { ...rs.report(0), calls: rs.tokens.length };
+        assert.deepEqual([robot.calls, robot.connections, robot.producers], [0, 0, []],
+            `Live makes no call to RobotStreamer at go-live: ${JSON.stringify(robot)}\n${live.log().slice(-4000)}`);
         const was = await state();
-        assert.equal(was.relay && was.relay.state, 'live');
         const restream = dest && { report: dest.report(Date.now() - 1000), pushers: dest.pushers(), sessions: was.restreams };
         if (dest) {
             assert.ok(restream.report.chunks > 10 && restream.report.gap < 500 && restream.report.connections === 1,
@@ -977,9 +976,8 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
         const deleteWhip = await fetch(new URL(whip, origin), { method: 'DELETE', headers: { Authorization: `Bearer ${first.seeded.ticket}` } });
         for (let i = 0; i < 20 && plane && mediaFake.report(0).stops < 1; i++) await sleep(100);
         for (let i = 0; dest && i < 80 && dest.pushers().length; i++) await sleep(100);
-        for (let i = 0; i < 100 && rs.report(0).open; i++) await sleep(100);
         return { results, was, restream, studio, viewer, studioWas, deleteWhep: deleteWhep.status, deleteWhip: deleteWhip.status, after: await state(), media: mediaFake.report(0),
-            pushersAfterEnd: dest ? dest.pushers() : [], robot, rsAfterEnd: rs.report(0),
+            pushersAfterEnd: dest ? dest.pushers() : [], robot, rsAfterEnd: { ...rs.report(0), calls: rs.tokens.length },
             keyIn: { plane: !!planeProc && planeProc.log().includes(key), live: lives.some((l) => l.log().includes(key)) },
             tokenIn: { plane: !!planeProc && planeProc.log().includes(rsToken), live: lives.some((l) => l.log().includes(rsToken)) } };
     } finally {
@@ -1275,14 +1273,9 @@ async function stillsScenario({ tmp, browser, pageUrl, vp8, restarts = 10 }) {
             assert.equal(state.recording, on.was.recording, `${signal}: the restarted Live carries the same recording on`);
             console.log(`media-plane-restart: on, Live ${signal} + start: ${report.frames} frames, longest gap ${report.gap} ms, publisher ${report.pub}; recording ${recording.packets} packets, longest gap ${recording.gap} ms`);
             const { rs, heard: seen } = on.results.find((r) => r.signal === signal);
-            const relayPid = on.results[0].heard.relays[0] && on.results[0].heard.relays[0].pid;
-            assert.equal(state.relay && state.relay.state, 'live', `${signal}: the restarted Live carries the RobotStreamer passthrough on, live`);
-            assert.deepEqual(seen.relays, [{ pid: relayPid, state: 'live' }], `${signal}: while Live is down the plane runs exactly one relay, the same process, live`);
-            assert.ok(rs.packets > 60 && rs.gap <= 500, `${signal}: RobotStreamer gets the video with no gap over 500 ms: ${JSON.stringify(rs)}`);
-            assert.deepEqual([rs.connections, rs.open, rs.producers], [1, 1, on.robot.producers], `${signal}: the same socket and producer on RobotStreamer: one relay, no restart`);
-            assert.ok(seen.hello.can.includes('rs-relay'), `${signal}: the plane says it runs the passthrough`);
+            assert.deepEqual(seen.relays, [], `${signal}: while Live is down the plane runs no RobotStreamer relay`);
+            assert.deepEqual([rs.packets, rs.connections, rs.producers], [0, 0, []], `${signal}: RobotStreamer gets nothing across the restart: ${JSON.stringify(rs)}`);
             assert.equal(seen.hasToken, false, `${signal}: the token is not in the plane's hello, list or events`);
-            console.log(`media-plane-restart: on, Live ${signal} + start: RobotStreamer relay ${relayPid} carried on, ${rs.packets} packets, longest gap ${rs.gap} ms`);
             if (!on.restream) continue;
             const { dest, heard } = on.results.find((r) => r.signal === signal);
             const pid = on.restream.sessions[0].pid;
@@ -1295,7 +1288,8 @@ async function stillsScenario({ tmp, browser, pageUrl, vp8, restarts = 10 }) {
             assert.equal(heard.hasKey, false, `${signal}: the key is not in the plane's hello or list`);
             console.log(`media-plane-restart: on, Live ${signal} + start: restream FFmpeg ${pid} carried on, ${dest.report.chunks} chunks, longest gap ${dest.report.gap} ms`);
         }
-        assert.deepEqual([on.rsAfterEnd.open, on.rsAfterEnd.producers], [0, []], 'the stream ended: its relay is stopped and RobotStreamer\'s socket closed');
+        assert.deepEqual([on.rsAfterEnd.calls, on.rsAfterEnd.connections, on.rsAfterEnd.producers], [0, 0, []],
+            `the stream ended: Live made no call to RobotStreamer over the whole run: ${JSON.stringify(on.rsAfterEnd)}`);
         assert.deepEqual(on.tokenIn, { plane: false, live: false }, 'the RobotStreamer token is in no log line of the plane or of Live');
         if (on.restream) {
             assert.deepEqual(on.pushersAfterEnd, [], 'the stream ended: its FFmpeg is stopped in the plane');
@@ -1408,8 +1402,8 @@ async function stillsScenario({ tmp, browser, pageUrl, vp8, restarts = 10 }) {
         console.log(`media-plane-restart: drain: A carried on by the plane through Live's restart with drain (longest gap ${drain.aAcross.gap} ms); B on Live's own worker (port ${drain.bPort}); A ended, the plane stopped, B went on (longest gap ${drain.bAcross.gap} ms)`);
 
         const off = await scenario({ plane: false, tmp, browser, pageUrl, seed: 2, vp8, ffmpeg });
-        const [{ report, recording, dest, rs }] = off.results;
-        assert.ok(rs.gap > 500, `switch off: RobotStreamer loses the video, as today: ${JSON.stringify(rs)}`);
+        const [{ report, recording, dest }] = off.results;
+        assert.deepEqual([off.rsAfterEnd.calls, off.rsAfterEnd.connections], [0, 0], `switch off: no call to RobotStreamer either: ${JSON.stringify(off.rsAfterEnd)}`);
         assert.ok(report.gap > 500, `switch off: the picture stops, as today: ${JSON.stringify(report)}`);
         if (off.restream) {
             assert.ok(dest.report.gap > 500, `switch off: the restream stops, as today: ${JSON.stringify(dest.report)}`);
