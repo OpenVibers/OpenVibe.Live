@@ -101,8 +101,8 @@ async function createPaste({ screenshot, user_id, ...fields } = {}, opts = {}) {
     return await request('POST', '', { body: fields, act, guard: opts.guard || null });
 }
 
-async function getPaste(slug) {
-    const out = await request('GET', `/${encodeURIComponent(slug)}`, { query: { no_view: 1 } });
+async function getPaste(slug, { timeoutMs } = {}) {
+    const out = await request('GET', `/${encodeURIComponent(slug)}`, { query: { no_view: 1 }, timeoutMs });
     return (out && out.paste) || out;
 }
 
