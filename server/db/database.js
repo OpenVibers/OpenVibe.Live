@@ -4683,6 +4683,27 @@ async function createMediaRequest({ streamer_id, stream_id, user_id, username, i
     );
 }
 
+// Admitting a viewer's request: their open requests are counted again under one advisory transaction lock per channel
+// and viewer, and the row is written in the same transaction, so two requests sent at once cannot both take the last
+// slot of the channel's per-viewer limit (both would count the same number before either row existed). A paid request
+// still being charged (status 'failed', charge_state 'charging') holds its slot too. A row joining the queue now
+// (status 'pending') gets the next position; within(id), if given, runs in the same transaction (a thrown error takes
+// the row back). → { id, value } | { full: true, count } | { duplicate: true } (migration 0097: the video is open already).
+async function admitMediaRequest(row, maxPerUser, within) {
+    return await getDb().tx(async () => {
+        await get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`live.media-queue:requester:${Number(row.streamer_id)}:${Number(row.user_id)}`]);
+        const open = await get(`SELECT COUNT(*) AS c FROM media_requests WHERE streamer_id = ? AND user_id = ?
+            AND (status IN ('pending', 'playing') OR charge_state = 'charging')`, [row.streamer_id, row.user_id]);
+        const count = Number(open?.c || 0);
+        if (count >= Number(maxPerUser)) return { full: true, count };
+        const queuePosition = (row.status || 'pending') === 'pending' ? (await getMediaRequestMaxQueuePosition(row.streamer_id)) + 1 : (row.queue_position ?? 0);
+        const r = await createMediaRequest({ ...row, queue_position: queuePosition });
+        if (!r || !r.changes || !r.lastInsertRowid) return { duplicate: true };
+        const id = Number(r.lastInsertRowid);
+        return { id, value: within ? await within(id) : undefined };
+    });
+}
+
 /** Drop a paid request whose charge was refused (nothing was taken); only while it is still 'charging'. */
 async function removeUnchargedMediaRequest(id) {
     return await run("DELETE FROM media_requests WHERE id = ? AND charge_state = 'charging'", [id]);
@@ -5559,7 +5580,7 @@ module.exports = {
     upsertWatchTime, getWatchTime, getTotalWatchTime,
     // Media Requests
     getMediaRequestSettingsByUserId, upsertMediaRequestSettings,
-    createMediaRequest, removeUnchargedMediaRequest, getMediaRequestById, getMediaRequestByStreamerAndId,
+    createMediaRequest, admitMediaRequest, removeUnchargedMediaRequest, getMediaRequestById, getMediaRequestByStreamerAndId,
     getActiveMediaRequestByStreamer, getNextPendingMediaRequest,
     getPendingMediaRequestsByStreamer, getRecentMediaRequestsByStreamer,
     countPendingMediaRequestsForUser, getMediaRequestMaxQueuePosition,

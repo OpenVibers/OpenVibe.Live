@@ -213,6 +213,46 @@ const token = (cap, aud = 'openvibe.live') => serviceAuth.signServiceToken({ iss
     assert.strictEqual((await post(mic, { key: 'tint_g:chat_line' })).json.ref.goal.id, micId, 'and a third call answers the stored result');
     assert.strictEqual(await micNow(), 300);
 
+    // tips-delivery::late-owner. A claim is busy until it is CLAIM_STALE_MS (120000 ms) old, then a retry takes it over.
+    // The first request, still running when it lost its claim, must not count the tip as well: it finds its claim gone
+    // before it moves the goal (409), and the stored answer replays without counting again. A fixed clock makes the
+    // ages exact.
+    const realNow = Date.now;
+    let clock = realNow();
+    Date.now = () => clock;
+    const aged = { ...job, interaction: { ...job.interaction, id: 'tint_age', amount: 0 } };
+    await d.prepare("INSERT INTO tips_deliveries (idempotency_key, effect, state, claimed_at) VALUES ('tint_age:chat_line', 'chat_line', 'pending', ?)").run(clock - 119999);
+    assert.strictEqual((await post(aged, { key: 'tint_age:chat_line' })).status, 409, 'a claim 119999 ms old is still busy');
+    await d.prepare("UPDATE tips_deliveries SET claimed_at = ? WHERE idempotency_key = 'tint_age:chat_line'").run(clock - 120000);
+    assert.strictEqual((await post(aged, { key: 'tint_age:chat_line' })).status, 200, 'one 120000 ms old is taken over');
+    const chatMessage = delivery.message;
+    let entered;
+    const inFirst = new Promise((r) => { entered = r; });
+    let letGo;
+    const held = new Promise((r) => { letGo = r; });
+    let holdOnce = true;
+    delivery.message = async (body) => {
+        if (holdOnce && body.key === 'tips:tint_late:chat_line') { holdOnce = false; entered(); await held; }
+        return chatMessage(body);
+    };
+    const late = { ...job, interaction: { ...job.interaction, id: 'tint_late', amount: 250 } };
+    const firstTry = post(late, { key: 'tint_late:chat_line' });
+    await inFirst;
+    clock += 120000;
+    const takeover = await post(late, { key: 'tint_late:chat_line' });
+    assert.strictEqual(takeover.status, 200, JSON.stringify(takeover.json));
+    assert.strictEqual(await micNow(), 550);
+    letGo();
+    const lateOwner = await firstTry;
+    assert.strictEqual(lateOwner.status, 409, JSON.stringify(lateOwner.json));
+    assert.strictEqual(await micNow(), 550, 'the late owner moves no goal');
+    const lateReplay = await post(late, { key: 'tint_late:chat_line' });
+    assert.deepStrictEqual([lateReplay.status, lateReplay.json], [200, takeover.json], 'the stored answer replays');
+    assert.strictEqual(await micNow(), 550, 'and counts nothing again');
+    assert.strictEqual((await d.prepare("SELECT state FROM tips_deliveries WHERE idempotency_key = 'tint_late:chat_line'").get()).state, 'done', "the late owner's refusal gave back nothing");
+    delivery.message = chatMessage;
+    Date.now = realNow;
+
     // A media request paid with a tip joins the queue at cost 0, requested by the supporter's own Live account.
     await d.prepare("INSERT INTO users (id, username, display_name, password_hash) OVERRIDING SYSTEM VALUE VALUES (502, 'fan', 'Fan', 'x')").run();
     const FAN = 'usr_01J0000000000000000000000F';
@@ -282,6 +322,41 @@ const token = (cap, aud = 'openvibe.live') => serviceAuth.signServiceToken({ iss
     assert.strictEqual(replay.status, 200, JSON.stringify(replay.json));
     assert.strictEqual((await db.getMediaRequestById(replay.json.ref.media_request_id)).status, 'pending');
 
+    // tips-delivery::last-slot. Two tips for different videos at once, with one slot left under the per-viewer limit:
+    // the limit is counted again as the row is written, under a lock per channel and viewer, so one fits and the other
+    // waits (409, retried). With two slots free, both fit. Both requests read the early count before either writes
+    // (a rendezvous on it), the order that let both through.
+    const realCount = db.countPendingMediaRequestsForUser;
+    let atCount = [];
+    db.countPendingMediaRequestsForUser = async (...args) => {
+        const n = await realCount(...args);
+        await new Promise((r) => { atCount.push(r); if (atCount.length === 2) { atCount.forEach((go) => go()); atCount = []; } });
+        return n;
+    };
+    const fanOpen = async () => Number((await d.prepare("SELECT COUNT(*) AS n FROM media_requests WHERE streamer_id = 501 AND user_id = 502 AND status IN ('pending', 'playing')").get()).n);
+    const open0 = await fanOpen();
+    await mq.updateSettings(501, { max_per_user: open0 + 1 });
+    const race = await Promise.all([tipMedia('tint_race1', 'https://media.example/race1.mp4'), tipMedia('tint_race2', 'https://media.example/race2.mp4')]);
+    assert.deepStrictEqual(race.map((x) => x.status).sort(), [200, 409], JSON.stringify(race.map((x) => x.json)));
+    assert.strictEqual(race.find((x) => x.status === 409).json.retry, true);
+    assert.strictEqual(await fanOpen(), open0 + 1, 'the last slot is taken once');
+    await mq.updateSettings(501, { max_per_user: open0 + 3 });
+    const both = await Promise.all([tipMedia('tint_race3', 'https://media.example/race3.mp4'), tipMedia('tint_race4', 'https://media.example/race4.mp4')]);
+    assert.deepStrictEqual(both.map((x) => x.status), [200, 200], JSON.stringify(both.map((x) => x.json)));
+    assert.strictEqual(await fanOpen(), open0 + 3);
+    // The same for a viewer's own !sr (MediaQueue.addRequest): two at once for the last slot, one is queued.
+    const extract = mq.extractStreamUrlForRequest;
+    mq.extractStreamUrlForRequest = async () => {};
+    await mq.updateSettings(501, { max_per_user: open0 + 4, currency: 'free' });
+    const sr = (n) => mq.addRequest({ streamerId: 501, streamId: null, userId: 502, username: 'fan', input: `https://media.example/sr${n}.mp4` });
+    const srRace = await Promise.allSettled([sr(1), sr(2)]);
+    assert.deepStrictEqual(srRace.map((x) => x.status).sort(), ['fulfilled', 'rejected']);
+    assert.match(srRace.find((x) => x.status === 'rejected').reason.message, /^You already have \d+ active request\(s\) in queue$/);
+    assert.strictEqual(await fanOpen(), open0 + 4);
+    mq.extractStreamUrlForRequest = extract;
+    db.countPendingMediaRequestsForUser = realCount;
+    await mq.updateSettings(501, { max_per_user: 100 });
+
     // A link the queue refuses stays final (422).
     mq.normalizeInput = async () => { throw new Error('Only http and https links are supported'); };
     off = await tipMedia('tint_bad', 'https://media.example/bad.mp4');
@@ -297,14 +372,14 @@ const token = (cap, aud = 'openvibe.live') => serviceAuth.signServiceToken({ iss
     await released('tint_db:media_request');
     assert.strictEqual((await tipMedia('tint_db', 'https://media.example/db.mp4')).status, 200);
     assert.strictEqual(await queuedFor('https://media.example/db.mp4'), 1);
-    // A failure after the row is written takes the row back with it: the retry queues it once, not "already queued"
+    // A failure after the row and the answer are written takes both back: the retry queues it once, not "already queued"
     // now and a second copy after it played.
-    const create = db.createMediaRequest;
-    db.createMediaRequest = async (row) => { await create(row); throw new Error('lost'); };
+    const admit = db.admitMediaRequest;
+    db.admitMediaRequest = (row, max, within) => admit(row, max, async (id) => { await within(id); throw new Error('lost'); });
     off = await tipMedia('tint_lost', 'https://media.example/lost.mp4');
     assert.strictEqual(off.status, 503);
     assert.strictEqual(await queuedFor('https://media.example/lost.mp4'), 0);
-    db.createMediaRequest = create;
+    db.admitMediaRequest = admit;
     await released('tint_lost:media_request');
     assert.strictEqual((await tipMedia('tint_lost', 'https://media.example/lost.mp4')).status, 200);
     assert.strictEqual(await queuedFor('https://media.example/lost.mp4'), 1);
@@ -342,6 +417,29 @@ const token = (cap, aud = 'openvibe.live') => serviceAuth.signServiceToken({ iss
     egress.assertPublicUrl = async () => { throw Object.assign(new Error('getaddrinfo ENOTFOUND nowhere.example'), { code: 'ENOTFOUND' }); };
     off = await tipMedia('tint_nx', 'https://nowhere.example/c/44');
     assert.deepStrictEqual([off.status, off.json.error], [422, 'Could not resolve that host']);
+    // tips-delivery::canonical-dns. yt-dlp names the page's own canonical URL (/c/99 for /c/98) and Live looks that
+    // up too: a resolver that fails on that second lookup may clear as well (503, retried, and the retry queues it);
+    // a canonical name that does not exist stays final (422).
+    probe = async () => ({ title: 'clip', duration: 20, thumbnail: '', url: 'https://clips.example/c/99', isLive: false });
+    let lookups = 0;
+    let secondLookup = null;
+    egress.assertPublicUrl = async (u) => { if (++lookups % 2 === 0 && secondLookup) throw secondLookup(); return u; };
+    secondLookup = () => Object.assign(new Error('queryA EAI_AGAIN clips.example'), { code: 'EAI_AGAIN' });
+    off = await tipMedia('tint_canon', 'https://clips.example/c/98');
+    assert.strictEqual(off.status, 503, JSON.stringify(off.json));
+    assert.strictEqual(lookups, 2, 'the canonical URL was the lookup that failed');
+    assert.strictEqual(await queuedFor('https://clips.example/c/99'), 0);
+    secondLookup = null;
+    await releasedKey('tint_canon:media_request');
+    const canonOk = await tipMedia('tint_canon', 'https://clips.example/c/98');
+    assert.strictEqual(canonOk.status, 200, JSON.stringify(canonOk.json));
+    assert.strictEqual(await queuedFor('https://clips.example/c/99'), 1);
+    lookups = 0;
+    secondLookup = () => Object.assign(new Error('getaddrinfo ENOTFOUND gone.example'), { code: 'ENOTFOUND' });
+    probe = async () => ({ title: 'clip', duration: 20, thumbnail: '', url: 'https://gone.example/c/97', isLive: false });
+    off = await tipMedia('tint_canon_nx', 'https://clips.example/c/96');
+    assert.deepStrictEqual([off.status, off.json.error], [422, 'Unsupported media URL. Supported: YouTube, Vimeo, direct audio/video files']);
+    assert.strictEqual(lookups, 2);
     // The viewer's !sr path reads the same words as before.
     egress.assertPublicUrl = async () => { throw Object.assign(new Error('queryA EAI_AGAIN clips.example'), { code: 'EAI_AGAIN' }); };
     await assert.rejects(mq.normalizeInput('https://clips.example/c/45', await mq.getSettings(501)), { message: 'Could not resolve that host' });

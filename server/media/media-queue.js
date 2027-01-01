@@ -329,9 +329,12 @@ class MediaQueue {
         }
 
         // A paid request is written first, out of the queue (status 'failed', charge_state
-        // 'charging'), so its charge is keyed by its id; it joins the queue once paid.
+        // 'charging'), so its charge is keyed by its id; it joins the queue once paid. The per-viewer
+        // limit is counted again when the row is written, under a lock per channel and viewer, so two
+        // requests sent at once cannot both take the last slot.
         const paid = cost > 0;
-        const result = await db.createMediaRequest({
+        const maxPerUser = Number(settings.max_per_user || DEFAULTS.max_per_user);
+        const result = await db.admitMediaRequest({
             streamer_id: streamerId,
             stream_id: streamId,
             user_id: userId,
@@ -345,13 +348,14 @@ class MediaQueue {
             duration_seconds: normalized.duration_seconds,
             cost,
             currency,
-            queue_position: paid ? 0 : await db.getMediaRequestMaxQueuePosition(streamerId) + 1,
+            queue_position: 0,
             status: paid ? 'failed' : 'pending',
             charge_state: paid ? 'charging' : null,
-        });
+        }, maxPerUser);
+        if (result.full) throw new Error(`You already have ${result.count} active request(s) in queue`);
         // The same video sent twice at once: both passed the check above, the database keeps one. Nothing is charged.
-        if (!result || !result.changes || !result.lastInsertRowid) throw new Error('That media is already in the queue');
-        const requestId = Number(result.lastInsertRowid);
+        if (result.duplicate) throw new Error('That media is already in the queue');
+        const requestId = result.id;
         let billingCharge = null;
         if (paid) {
             try {
@@ -895,6 +899,7 @@ class MediaQueue {
         // caller that already holds a payment (a tip's media request) can retry instead of refusing for good. The
         // message is the same either way: a viewer typing !sr sees what they saw before.
         let probeError = null;
+        let canonicalError = null;
         if (downloader.isAvailable()) {
             try {
                 await assertFetchableUrl(url);
@@ -906,8 +911,11 @@ class MediaQueue {
                 let info;
                 try { await downloader.ready(); info = await downloader.getInfo(href); } catch (err) { probeError = err; throw err; }
                 // yt-dlp reports the page's own canonical URL, which is fetched again later
-                // (stream-url extraction, downloads). Hold it to the same rule as the input.
-                if (info.url && info.url !== href) await assertFetchableUrl(new URL(info.url));
+                // (stream-url extraction, downloads). Hold it to the same rule as the input, and a lookup of
+                // it that may clear (a resolver timeout) is transient like the input's own.
+                if (info.url && info.url !== href) {
+                    try { await assertFetchableUrl(new URL(info.url)); } catch (err) { canonicalError = err; throw err; }
+                }
                 return {
                     canonical_url: info.url || href,
                     embed_url: null,
@@ -923,7 +931,7 @@ class MediaQueue {
         }
 
         const unsupported = new Error('Unsupported media URL. Supported: YouTube, Vimeo, direct audio/video files');
-        if (probeError && !this._isTerminalExtractionError(probeError.message)) unsupported.transient = true;
+        if (canonicalError ? canonicalError.transient : (probeError && !this._isTerminalExtractionError(probeError.message))) unsupported.transient = true;
         throw unsupported;
     }
 
