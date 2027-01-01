@@ -19,6 +19,8 @@
                                        it named and this page's gamepad go to it (ov-bot-key, ov-bot-pad) when the
                                        person is on the page and not in the frame: WASD and a controller drive from
                                        the stream page. Never a key typed into chat or a field, never with Ctrl/Alt/⌘.
+                                     ov-bot-keys           → onKeys(px): its stage game takes keys ({ keys, height });
+                                       a phone held upright gives them a strip under the picture (0: none)
 
    The stage's Viewer Deck (12-04: a `deck` stage element): ov-bot-deck-want → this page's deck (viewer-deck.js
    OVViewerDeck.snapshot(): the words each button says for this viewer) as ov-bot-deck { deck }, again on every
@@ -478,7 +480,38 @@
         };
     }
 
-    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, onIdle = () => {}, safeBottom = null, video = null, canvas = null, win = typeof window !== 'undefined' ? window : null }) {
+    // ── A stage game's keys under the picture (the owner, 12-31: "controllable keys … like arrow keys") ───────────────
+    // A game that takes keys (OpenVibe.Bot meta.input.keys) draws them at the frame's foot. On a phone held upright the
+    // picture is about 219 px high and the keys would cover it, so the page gives them a strip of their own under it:
+    // ov-bot-keys { keys, height } from the frame (height: what its keys need; KEYS_ROOM when it says none). The answer
+    // is kept per robot, so the next visit holds the strip before the frame has loaded; a game without keys forgets it.
+    const KEYS_KEY = 'ov:live:bot-keys';
+    const KEYS_ROOM = 190, KEYS_MIN = 120, KEYS_MAX = 320;
+    const KEYS_KEEP_MS = 14 * 24 * 60 * 60 * 1000;
+    /** ov-bot-keys → the strip's height in px, 0 for none. */
+    function keysRoom(d) {
+        if (!d || d.keys !== true) return 0;
+        const h = Number(d.height);
+        return Number.isFinite(h) && h > 0 ? Math.max(KEYS_MIN, Math.min(KEYS_MAX, Math.round(h))) : KEYS_ROOM;
+    }
+    function readKeys(win, robotId, now = Date.now()) {
+        try {
+            const s = win && win.localStorage;
+            if (!s || typeof robotId !== 'string' || !robotId) return 0;
+            const v = JSON.parse(s.getItem(`${KEYS_KEY}:${robotId}`) || 'null');
+            return v && now - Number(v.at) < KEYS_KEEP_MS ? keysRoom({ keys: true, height: v.h }) : 0;
+        } catch { return 0; }
+    }
+    function writeKeys(win, robotId, room, now = Date.now()) {
+        try {
+            const s = win && win.localStorage;
+            if (!s || typeof robotId !== 'string' || !robotId) return;
+            if (room > 0) s.setItem(`${KEYS_KEY}:${robotId}`, JSON.stringify({ h: room, at: now }));
+            else s.removeItem(`${KEYS_KEY}:${robotId}`);
+        } catch { /* storage off: this visit only */ }
+    }
+
+    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, onIdle = () => {}, onKeys = null, safeBottom = null, video = null, canvas = null, win = typeof window !== 'undefined' ? window : null }) {
         const src = embedSrc(botEmbed);
         if (!frame || !src || !win || typeof requestTicket !== 'function') return () => {};
         const origin = new URL(src).origin;
@@ -638,6 +671,8 @@
             }
             // The robot's stage has a game (OpenVibe.Bot public/stage-view.js, 12-03): it is played over the video.
             if (d.type === 'ov-bot-stage') { onStage({ game: d.game === true }); return; }
+            // Its game takes keys, and how high they stand: a phone gives them a strip under the picture.
+            if (d.type === 'ov-bot-keys') { if (typeof onKeys === 'function') onKeys(keysRoom(d)); return; }
             // The stage's chips faded while its player sits still (12-12, plan 10j): the page's own bar fades with them.
             if (d.type === 'ov-bot-idle') { onIdle(d.idle === true); return; }
             if (d.type === 'ov-bot-blur-controls') { onFocusPlayer(); return; }
@@ -729,5 +764,5 @@
         };
     }
 
-    return { createAvailability, watchStatus, OFFLINE_GRACE_MS, drawnRect, shownPicture, safeAreaSender, iframeAttrs, mount, listen, embedSrc, choiceKey, validView, defaultMode, effectiveMode, readChoice, writeChoice, clipPathFor, applyClip, setMode, notifyActivity, VIEW_MODES, PANEL_MODES, THEME_TOKENS, MIN_HEIGHT, MAX_HEIGHT };
+    return { keysRoom, readKeys, writeKeys, KEYS_ROOM, createAvailability, watchStatus, OFFLINE_GRACE_MS, drawnRect, shownPicture, safeAreaSender, iframeAttrs, mount, listen, embedSrc, choiceKey, validView, defaultMode, effectiveMode, readChoice, writeChoice, clipPathFor, applyClip, setMode, notifyActivity, VIEW_MODES, PANEL_MODES, THEME_TOKENS, MIN_HEIGHT, MAX_HEIGHT };
 });
