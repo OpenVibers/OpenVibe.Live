@@ -48,7 +48,7 @@ async function mediaMark(stream, { sfu, rtmp, jsmpeg, streamKeyOf }) {
 
 /**
  * One pass of the heartbeat loop over the live streams it measures: a stream OpenRestream holds is left to it (`held`);
- * one with dead air has its RTMP connection closed and is ended (`end`). → the ids ended
+ * one with dead air is ended (`end`), then its RTMP connection closed. → the ids ended
  */
 async function sweep(streams, { deadAir, held, end, ...sources }) {
     deadAir.keep(new Set(streams.map((x) => x.id)));
@@ -57,8 +57,9 @@ async function sweep(streams, { deadAir, held, end, ...sources }) {
         if (await held(stream)) continue;
         const mark = await mediaMark(stream, sources);
         if (mark == null || !deadAir.observe(stream.id, mark)) continue;
-        if (stream.protocol === 'rtmp') sources.rtmp.closePublisher(stream.id);
-        await end(stream);
+        // Ended first, then the connection closed: an OBS that reconnects meanwhile is refused as a second publisher,
+        // and one that reconnects after it gets a new stream, never the one being ended (it stayed on an ended row).
+        try { await end(stream); } finally { if (stream.protocol === 'rtmp') sources.rtmp.closePublisher(stream.id); }
         ended.push(stream.id);
     }
     return ended;

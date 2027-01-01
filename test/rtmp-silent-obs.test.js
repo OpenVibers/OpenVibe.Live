@@ -229,6 +229,44 @@ async function waitFor(fn, what, ms = 20000) {
     post.destroy();
     console.info('  ✓ JSMPEG: no part while silent, the next one within one check, dead air after 30 minutes');
 
+    // ── Ended before it is closed: an OBS that reconnects while its row is still being ended (a slow database) is
+    // refused as a second publisher, never put on the stream being ended; after the close it gets a new stream ───────
+    const r = await obs();
+    await r.send('video', video.config);
+    await r.picture();
+    assert.deepStrictEqual(await pass(), []);
+    t += 31 * MIN;
+    let letEnd, inEnd = false;
+    const slow = new Promise((resolve) => { letEnd = resolve; });
+    const ending = sweep(await db.getLiveStreams(), {
+        deadAir, sfu: { producerBytes: async () => 0 }, rtmp, jsmpeg: relay,
+        streamKeyOf: async (s) => s.managed_stream_key || (await db.getUserById(s.user_id)).stream_key,
+        held: async () => false,
+        end: async (s) => { inEnd = true; await slow; ended.push(s.id); await db.endStream(s.id, 'dead_air'); },
+    });
+    await waitFor(() => inEnd, 'dead air to start ending the stream');
+    const refusedBefore = logs.filter((l) => l.includes('Rejected duplicate publisher')).length;
+    const early = new NodeRtmpClient(`rtmp://127.0.0.1:${port}/live/${r.key}`);
+    early.on('error', () => {});
+    early.startPush();
+    await waitFor(() => logs.filter((l) => l.includes('Rejected duplicate publisher')).length > refusedBefore
+        || (rtmp.activeStreams.get(r.key) && rtmp.activeStreams.get(r.key).sessionId !== r.info.sessionId), 'the reconnect to be decided');
+    letEnd();
+    assert.deepStrictEqual(await ending, [r.streamId]);
+    assert.strictEqual(Number((await row(r.streamId)).is_live), 0);
+    const onEnded = rtmp.activeStreams.get(r.key);
+    assert.ok(!onEnded || Number(onEnded.streamId) !== r.streamId, 'no publisher is left on the stream dead air ended');
+    await waitFor(() => r.c.socket.destroyed, 'the silent connection to close');
+    early.stop();
+    const again = new NodeRtmpClient(`rtmp://127.0.0.1:${port}/live/${r.key}`);
+    again.on('error', () => {});
+    again.startPush();
+    const next = await waitFor(() => rtmp.activeStreams.get(r.key), 'OBS back after the close');
+    assert.notStrictEqual(Number(next.streamId), r.streamId, 'a new stream, not the ended one');
+    assert.strictEqual(Number((await row(next.streamId)).is_live), 1);
+    again.stop();
+    console.info('  ✓ dead air ends the stream before closing the connection: a reconnect never lands on the ended stream');
+
     console.log = console.info;
     console.info('rtmp-silent-obs: all checks passed');
     process.exit(0);

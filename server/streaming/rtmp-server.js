@@ -40,7 +40,8 @@ async function startRecordingAtFirstVideo({ publisher, streamId, streamKey }) {
         const mode = await db.resolveStreamRecordingMode(await db.getStreamById(streamId));
         if (!publisher.recordingReady()) return 'gone';
         if (mode === 'none') return 'none';
-        await recorder.startRecording(streamId, 'rtmp', { streamKey }, { mode, stillWanted: publisher.recordingReady });
+        // A publisher that sent nothing lately (the 20 s timeout of one that sends nothing) gets its part once media comes.
+        await recorder.startRecording(streamId, 'rtmp', { streamKey }, { mode, stillWanted: publisher.recordingReady, mediaFlow: publisher.flow });
         return seen;
     } catch (e) {
         console.warn(`[RTMP] recording start for stream ${streamId} failed: ${e.message}`);

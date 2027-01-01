@@ -296,6 +296,8 @@ class StreamRecorder {
         }
         const stillWanted = opts.stillWanted || (() => true);
         if (!stillWanted() || this.activeRecordings.has(streamId) || this._startClaims.has(streamId)) return;
+        // Every RTMP start (the first picture or its 20 s timeout, the heal, a disk-space retry) asks the same question.
+        if (protocol === 'rtmp' && this._awaitRtmpMedia(streamId, opts.mediaFlow, stillWanted)) return;
         // All callers (produce, reconcile, WHIP/RTMP, disk retry) claim the same slot before either await.
         const claim = {};
         this._startClaims.set(streamId, claim);
@@ -1072,6 +1074,19 @@ class StreamRecorder {
     }
 
     /**
+     * An RTMP publisher still connected that sent nothing in the last 10 s (`flow`, first-media.js): no part now (Media
+     * would record the server's cached last seconds, or nothing at all); the 15 s check starts it once media comes.
+     * → true when the start waits for media
+     */
+    _awaitRtmpMedia(streamId, flow, stillWanted) {
+        const { mediaFlowing, MEDIA_FRESH_MS } = require('./first-media');
+        if (!flow || mediaFlowing(flow)) { this._awaitingMedia.delete(streamId); return false; }
+        if (!this._awaitingMedia.has(streamId)) console.log(`[VOD] No media from RTMP stream ${streamId} for ${MEDIA_FRESH_MS / 1000} s: no new part until it sends again`);
+        this._awaitingMedia.set(streamId, () => mediaFlowing(flow) && stillWanted());
+        return true;
+    }
+
+    /**
      * Heal recordings for live streams that should be recording but aren't (server
      * restart / Media restart). RTMP and JSMPEG re-point Media at the still-connected publisher;
      * WebRTC re-creates PlainRTP consumers via a fresh rtp ingest.
@@ -1120,16 +1135,10 @@ class StreamRecorder {
                 if (!streamKey) { this._awaitingMedia.delete(sid); continue; } // Gone or its picture/timeout gate has not opened yet.
                 // Connected but sending nothing (12-31): Media would record only the server's cached last seconds, a new
                 // part every read timeout. None until media comes again; the 15 s check looks for it.
-                const { mediaFlowing } = require('./first-media');
-                if (flow && !mediaFlowing(flow)) {
-                    if (!this._awaitingMedia.has(sid)) console.log(`[VOD] No media from RTMP stream ${sid} for ${require('./first-media').MEDIA_FRESH_MS / 1000} s: no new part until it sends again`);
-                    this._awaitingMedia.set(sid, () => mediaFlowing(flow) && stillWanted());
-                    continue;
-                }
-                this._awaitingMedia.delete(sid);
+                if (this._awaitRtmpMedia(sid, flow, stillWanted)) continue;
                 this._healAttempts.set(sid, now);
                 console.log(`[VOD] Auto-healing RTMP recording for live stream ${sid} (mode: ${mode})`);
-                try { await this.startRecording(sid, 'rtmp', { streamKey }, { mode, stillWanted }); }
+                try { await this.startRecording(sid, 'rtmp', { streamKey }, { mode, stillWanted, mediaFlow: flow }); }
                 catch (e) { console.warn(`[VOD] heal failed for stream ${sid}:`, e.message); }
             } else if (proto === 'jsmpeg') {
                 const relay = require('./jsmpeg-relay');
@@ -1188,7 +1197,9 @@ class StreamRecorder {
         let back = false;
         for (const [sid, flowing] of this._awaitingMedia) {
             if (this.activeRecordings.has(sid)) { this._awaitingMedia.delete(sid); continue; }
-            try { if (flowing()) { back = true; this._healAttempts.delete(sid); } } catch { this._awaitingMedia.delete(sid); }
+            // Handed to the reconcile once: it starts the part, or finds the stream no longer wants one (recording
+            // switched off, recorded elsewhere) and the check does not reconcile again every 15 s.
+            try { if (flowing()) { back = true; this._healAttempts.delete(sid); this._awaitingMedia.delete(sid); } } catch { this._awaitingMedia.delete(sid); }
         }
         if (resumed.length || back) await this.reconcileLiveRecordings();
         return resumed;
