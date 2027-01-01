@@ -185,6 +185,40 @@ the same as before, pixel for pixel.
   go-live (`OPENRE_ACCOUNT_KEYS`) says so on its card, and that a typed key wins. OpenRestream's
   `stream_key_note` says what the account could not do. Both fields are only in the answer when they
   say something.
+- **A place without a key:** in the add form, when Twitch, Kick or YouTube is chosen and that account is connected
+  there for video (state connected, `can` has `video`; a connection only Live has does not count), the key field is
+  optional and says the key comes from the account by itself. Saved without one, the place is made at OpenRestream
+  with no typed key, and its card says the key comes at go-live. Not connected: the form asks for the key as before,
+  with Connect beside it. `POST /api/restream/destinations` refuses a Twitch, Kick or YouTube place without a key for
+  a person on OpenRestream who is not connected (`code: restream.key_needed`, in plain words), and keeps
+  "Stream key is required" for everybody else. Editing it, an empty key keeps it without one, so it is renamed or
+  turned off even while its account needs connecting again. Its Start (and Retry) during a stream goes to
+  OpenRestream, which fills the key from the account; with the account no longer giving one, the same
+  `restream.key_needed` answer, and nothing starts.
+
+### Post when I go live
+
+One more quiet row after that part, closed to one line, only while OpenRestream has `OPENRE_LIVE_POST` on (a 404,
+an error or no answer draws nothing). Live's server asks OpenRestream's `/api/v1/live-post` in the person's name
+(`server/openre/live-post.js`) and passes on only the place, its state and handle, the switch, the words, what happens
+at the end and its choices, the connect address and the last post; never a token.
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `GET /api/restream/live-post` | | `{ live_post: null }` or `{ live_post: { places: [{ place, name, state, handle, on, words, at_end, at_end_choices, message, connect, last }] } }` |
+| `PUT /api/restream/live-post/:place` | `{ on, words?, at_end? }` | the same as the GET, read again after the change; `{ live_post: null, saved: true }` when the change was taken but that read failed |
+| `POST /api/restream/live-post/nostr` | `{ bunker: 'bunker://…' }` | the same |
+
+A change OpenRestream took stands even when the read after it fails: the answer is `saved: true`, never "Nothing
+changed", and the page keeps the switch (or Nostr connected) as the person left it.
+
+Opened, it says what is posted (the picture, the title or the person's words, the link), that it is once a public
+stream and never for unlisted or private ones, and lets them choose the end (change the post, take it away, leave it,
+as each place can). Mastodon asks for the server and Bluesky for the handle, then go to OpenRestream's
+`/live-post/<place>/connect?server=` (or `?handle=`) `&next=` back to `/broadcast?restreams=post`; Nostr takes a
+`bunker://` address from the person's signer. Every place is off until the person switches it on. While this browser
+is live a Connect opens a new tab. A refusal is said in plain words (409 connect it first, 404 off, 502 away: nothing
+changed); an API token reads nothing and changes nothing.
 
 ## Your page there
 
@@ -279,6 +313,12 @@ never a real site).
 
 - `test/openre-accounts.test.js`: `/api/restream/accounts` switched off, away, on, Live's own connection,
   connect addresses, and a key from the account or typed.
+- `test/openre-live-post.test.js`: `/api/restream/live-post` off, away, on, switched, refused, Nostr, an API token
+  and a person on Live; a change saved but not read again; a place without a key while connected, not connected,
+  connected on Live only, or away, its Start during a stream, and its edit without a key.
+- `test/live-post-chrome.test.js`: "Post when I go live" and the key field in Chrome at 390 and 1280 px, light and
+  dark: absent (the same tab) while off, the places, the switch, words and end, a switch saved but not read again,
+  Connect, Nostr, and a keyless place, made and then edited while its account needs connecting again.
 - `test/one-chat-accounts-chrome.test.js`: the part in Chrome at 390 and 1280 px, light and dark. It is
   absent and the tab is unchanged while switched off; it shows the switches, the accounts and the way back
   when on. It also covers Chat's "Keep mine on OpenVibe".

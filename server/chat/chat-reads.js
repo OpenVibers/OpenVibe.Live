@@ -726,6 +726,18 @@ function recentChatters(streamId, sinceSec = 30, limit = 200) {
     }, () => null);
 }
 
+/** A stream's newest `limit` lines as Chat answers them (newest first), for the moments of all chats
+ *  (server/ai/chat-moments.js): the same read as recentChatters, asked in the same check, cached like the rest. */
+function recentStreamLines(streamId, limit = 500) {
+    const id = Number(streamId) || 0;
+    if (!id) return Promise.resolve([]);
+    return load(`rsl:${id}:${limit}`, async () => {
+        const out = await client.readMessages({ stream_id: id, limit: Math.min(500, Math.max(1, Number(limit) || 500)) });
+        if (!out || !Array.isArray(out.messages)) throw unavailable('recent messages');
+        return out.messages;
+    }, () => []);
+}
+
 /** The busiest `bucketSec` time-buckets of a stream between `sinceMs` and `untilMs` (default now), as offsets from
  *  `sinceMs`: [{ offset, count, people }]. Chat answers at most 10,000 buckets, so a stream that ended gives its end: up to
  *  now, a stream from two months ago asked for 184,000 and got a 400 (2026-10-23). */
@@ -983,7 +995,7 @@ module.exports = {
     siteStats, siteStatsPeek, homeCounts, topChatters, homeSeries, homeSeriesPeek,
     windowStats, windowStatsPeek, knownWindowStats, confirmedWindowStats, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
     moderationMessageScope, guestLineAuthor, channelMessages, channelMessagesPeek, streamMessagesInWindow, userHistory, relayHistory, channelSamples, searchMessages,
-    liveChatBuckets, recentChatText, recentChatters, spikeOffsets, firstChat, firstChatPeek,
+    liveChatBuckets, recentChatText, recentChatters, recentStreamLines, spikeOffsets, firstChat, firstChatPeek,
     pendingIp, relayUsers, relayUser, ttsOverride, ttsOverridePeek, isRelayUserHidden,
     soundCount, soundByCommand, soundByCommandPeek, dmBlocked, pendingSounds, recordSoundAsset, invalidate,
     _reset, _age, _size, _cacheMax, CACHE_TTL_MS, CACHE_KEEP_MS,
