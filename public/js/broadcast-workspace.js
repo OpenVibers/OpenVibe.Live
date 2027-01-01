@@ -5919,7 +5919,7 @@ function _glOneCameBack() {
  * One quiet row after the part above, closed to one line, only while OpenRestream has it on. Opened: Mastodon, Bluesky and
  * Nostr, each connected once (Mastodon and Bluesky sign in there and come back to ?restreams=post; Nostr takes a
  * bunker:// address), then switched on by the person. Nothing is posted until a place is switched on. */
-const _GL_POST_ICONS = { mastodon: 'fa-brands fa-mastodon', bluesky: 'fa-brands fa-bluesky', nostr: 'fa-solid fa-feather' };
+const _GL_POST_ICONS = { mastodon: 'fa-brands fa-mastodon', bluesky: 'fa-brands fa-bluesky', nostr: 'fa-solid fa-bolt' };
 const _GL_POST_END = { edit: 'Change it to say the stream ended', delete: 'Take the post away', keep: 'Leave it as it is' };
 let _glPostSeq = 0;
 
