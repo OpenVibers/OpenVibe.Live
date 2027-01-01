@@ -24,11 +24,11 @@
         state = null;
         root.removeEventListener('message', onMessage);
         root.removeEventListener('openvibe-auth-changed', again);
-        root.visualViewport?.removeEventListener('resize', fit);
         s.handle.destroy();
         s.host.remove();
         const w = box();
         if (w) w.classList.remove('is-chat-app', 'is-chat-ready');
+        fit();
     }
     // Another account, or signed out: the frame signs in again from the start.
     function again() {
@@ -63,6 +63,7 @@
 
     /** Put the chat in the window. false = Live's own list stays (it is already there, and stays connected). */
     function mount() {
+        fit();
         if (failed) return false;
         if (state && state.host.isConnected) return true;
         unmount();
@@ -85,10 +86,12 @@
         w.classList.add('is-chat-app');
         root.addEventListener('message', onMessage);
         root.addEventListener('openvibe-auth-changed', again);
-        root.visualViewport?.addEventListener('resize', fit);
         fit();
         return true;
     }
 
+    // The native list remains after the frame is gone, so its height follows the viewport for the page's lifetime.
+    root.visualViewport?.addEventListener('resize', fit);
+    fit();
     root.OVLiveChatWindow = { mount, unmount, get on() { return !!state; } };
 })(window);
