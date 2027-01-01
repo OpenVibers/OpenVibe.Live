@@ -2401,7 +2401,7 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
         if (hasOwn(req.body, 'unlisted')) fields.unlisted = !!cleanBooleanFlag(req.body.unlisted);
         // Who came from where (migration 0111): counts each place once a minute while live; off to begin with.
         if (hasOwn(req.body, 'where_from')) fields.where_from = !!cleanBooleanFlag(req.body.where_from);
-        // Moments from all chats (migration 0112): clips when several chats jump at once; off to begin with.
+        // Moments from all chats (migration 0113): clips when several chats jump at once; off to begin with.
         if (hasOwn(req.body, 'chat_moments')) fields.chat_moments = !!cleanBooleanFlag(req.body.chat_moments);
         // An unlisted slot keeps its name, and one with none is named, in the write itself (db.updateManagedStream): a
         // check here would read the slot as it was before a save running beside this one named it.

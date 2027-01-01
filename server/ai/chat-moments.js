@@ -16,7 +16,7 @@
  *   - one place alone is never a moment here (the chat-spike rule already covers it); two or more are.
  *
  * The moment starts LEAD_MS before the first line of the jump: people react late. Off unless LIVE_CHAT_MOMENTS=1, and for
- * each slot off until its streamer switches it on (managed_streams.chat_moments, migration 0112). Numbers only leave this
+ * each slot off until its streamer switches it on (managed_streams.chat_moments, migration 0113). Numbers only leave this
  * module: no name and no words of a line.
  */
 
