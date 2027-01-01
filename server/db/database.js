@@ -3605,6 +3605,25 @@ async function getRobotStreamerIntegrationForStream(userId, managedStreamId) {
     return null;
 }
 
+// After a passthrough ended (server/integrations/rs-signoff.js): when it ended (ms), until RobotStreamer shows the
+// robot offline, so a restart of Live looks again. Cleared only for that very end: a newer one stays.
+async function markRobotStreamerEnded(integrationId, atMs) {
+    await run('UPDATE robotstreamer_integrations SET passthrough_ended_at = ? WHERE id = ?', [atMs, integrationId]);
+}
+async function clearRobotStreamerEnded(integrationId, atMs) {
+    await run('UPDATE robotstreamer_integrations SET passthrough_ended_at = NULL WHERE id = ? AND passthrough_ended_at = ?', [integrationId, atMs]);
+}
+async function listRobotStreamerEndedSince(sinceMs) {
+    return await all(`SELECT id, user_id, robot_id, token, passthrough_ended_at FROM robotstreamer_integrations
+        WHERE passthrough_ended_at > ? AND token IS NOT NULL AND robot_id IS NOT NULL ORDER BY passthrough_ended_at`, [sinceMs]);
+}
+/** Does a live stream's slot send to this robot (its RobotStreamer row on)? */
+async function robotStreamerRobotWanted(robotId) {
+    return !!(await get(`SELECT 1 AS wanted FROM robotstreamer_integrations r JOIN streams s
+        ON s.user_id = r.user_id AND s.managed_stream_id = r.managed_stream_id AND s.is_live = 1
+        WHERE r.robot_id = ? AND r.enabled = 1 LIMIT 1`, [String(robotId)]));
+}
+
 async function deleteRobotStreamerIntegrationForSlot(userId, managedStreamId) {
     if (!managedStreamId) return;
     await run('DELETE FROM robotstreamer_integrations WHERE user_id = ? AND managed_stream_id = ?', [userId, managedStreamId]);
@@ -5654,6 +5673,7 @@ module.exports = {
     getRobotStreamerIntegrationByUserId, upsertRobotStreamerIntegration,
     getRobotStreamerIntegrationBySlot, getRobotStreamerIntegrationForStream, listRobotStreamerSignInsByUserId,
     deleteRobotStreamerIntegrationForSlot, refreshRobotStreamerIntegrationIfCurrent,
+    markRobotStreamerEnded, clearRobotStreamerEnded, listRobotStreamerEndedSince, robotStreamerRobotWanted,
     // Restream destinations
     getRestreamDestinationsByUserId, getRestreamDestinationById,
     markRestreamDestinationFailure, clearRestreamDestinationCooldown, restreamDestinationCooldownMs,
