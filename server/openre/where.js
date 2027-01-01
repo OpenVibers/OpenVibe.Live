@@ -136,12 +136,18 @@ async function setFallback(userId, managedStreamId, on) {
     return answer(updated || { ...ctx.stream, own_fallback: on }, await ownOf(ctx.subject));
 }
 
-/** Network's installer line with --restream, or null for anything that is not one. */
+/**
+ * Network's installer line for restreaming, or null for anything that is not one: only what pairs the machine (--network,
+ * --pairing, --code) and --restream. Whatever else Network adds for other uses stays out: its line turns on the job
+ * worker (--worker), which nobody asked for here.
+ */
+const PAIRS = ['--network', '--pairing', '--code'];
 function withRestream(installer) {
     const line = String(installer || '').trim();
     if (!INSTALLER.test(line)) return null;
-    if (line.split(' ').includes(RESTREAM_FLAG)) return line;
-    return line.includes(' sh -s --') ? `${line} ${RESTREAM_FLAG}` : `${line} -s -- ${RESTREAM_FLAG}`;
+    const given = (line.split(' sh -s -- ')[1] || '').split(' ');
+    const words = PAIRS.flatMap((f) => { const i = given.indexOf(f); return i >= 0 && given[i + 1] && !given[i + 1].startsWith('--') ? [f, given[i + 1]] : []; });
+    return [`${GET_LINK.command} -s --`, ...words, RESTREAM_FLAG].join(' ');
 }
 
 /**

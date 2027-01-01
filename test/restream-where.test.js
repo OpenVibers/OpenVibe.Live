@@ -42,7 +42,7 @@ const stub = http.createServer((req, res) => {
         if (req.method === 'POST' && req.url === '/api/v1/machines/pairings') {
             if (req.headers.authorization !== 'Bearer person-session-wanda') return send(401, { error: 'Authentication required' });
             return send(...(pairingAnswer || [201, { pairing: { code: PAIR_CODE, pairing_id: 'pair_1', expires_at: '2027-01-01T12:10:00.000Z',
-                installer: `curl -fsSL https://openvibe.link/install | sh -s -- --network ${url} --pairing pair_1 --code ${PAIR_CODE}` }, words: {} }]));
+                installer: `curl -fsSL https://openvibe.link/install | sh -s -- --network ${url} --pairing pair_1 --code ${PAIR_CODE} --worker` }, words: {} }]));   // as Network answers it: its line also turns on the job worker
         }
         if (req.method === 'GET' && req.url.startsWith('/api/v1/streams?')) {
             const ref = new URL(req.url, 'http://x').searchParams.get('external_ref');
