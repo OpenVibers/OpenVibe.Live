@@ -231,17 +231,41 @@ window.drawn = _keepMineRow(document.querySelector('.chat-settings-panel')).then
             assert.deepEqual(await p.evaluate('[location.pathname + location.search, document.getElementById("gl-one").open, document.getElementById("bc-ws-restream-details").open, window.toasts.pop()]'),
                 ['/broadcast', true, true, ['Twitch is connected.', 'success']]);
         });
-        // Two saves, the first one's answer last: it is older, so it draws nothing.
+        // held-anons-reply: Anons off is saved but its answer is held, then One chat off. The two switches are apart, so Off
+        // goes out and shows at once, and the older Anons answer (still "on") does not switch it back on when it comes.
         Object.assign(chat, { on: true, anons: true });
+        puts.length = 0;
         await visit('/?part=1', 390, 'vibe', async (p) => {
             await p.evaluate(`{ const real = window.api; let saves = 0;
                 window.api = async (url, opts) => { const late = opts && opts.method === 'PUT' && ++saves === 1; const r = await real(url, opts); if (late) await new Promise((go) => { window.letGo = go; }); return r; }; }
                 document.getElementById("gl-one").open = true; document.getElementById("gl-one-anons").click()`);
             await h.eventually(async () => assert.deepEqual(puts.pop(), { path: '/one-chat', body: { anons: false } }));
+            await h.eventually(async () => assert.equal(await p.evaluate('typeof window.letGo'), 'function'));
             await p.evaluate('document.getElementById("gl-one-on").click()');
+            await h.eventually(async () => assert.deepEqual(puts.pop(), { path: '/one-chat', body: { on: false } }, 'Off does not wait for the Anons answer'));
             await h.eventually(async () => assert.match(await p.evaluate('document.querySelector("#gl-one > summary").innerText'), /One chat off/));
             await p.evaluate('window.letGo(); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
             assert.match(await p.evaluate('document.querySelector("#gl-one > summary").innerText'), /One chat off/, 'the older answer does not switch it back on');
+            assert.deepEqual([chat.on, chat.anons], [false, false]);
+            assert.equal(await p.evaluate('!!document.getElementById("gl-one-anons")'), false);
+        });
+        // Off first and held before it is sent, then Anons off: Anons goes out alone, the panel shows Off while Off waits
+        // (its switch not pressable again), and once Off is sent both are saved and it stays off.
+        Object.assign(chat, { on: true, anons: true });
+        puts.length = 0;
+        await visit('/?part=1', 390, 'vibe', async (p) => {
+            await p.evaluate(`{ const real = window.api; let saves = 0;
+                window.api = async (url, opts) => { if (opts && opts.method === 'PUT' && ++saves === 1) await new Promise((go) => { window.letGo = go; }); return real(url, opts); }; }
+                document.getElementById("gl-one").open = true; document.getElementById("gl-one-on").click(); document.getElementById("gl-one-anons").click()`);
+            await h.eventually(async () => assert.deepEqual(puts.map((x) => x.body), [{ anons: false }], 'Anons does not wait for Off'));
+            await h.eventually(async () => assert.match(await p.evaluate('document.querySelector("#gl-one > summary").innerText'), /One chat off/));
+            assert.deepEqual(await p.evaluate('[document.getElementById("gl-one-on").checked, document.getElementById("gl-one-on").disabled, !!document.getElementById("gl-one-anons")]'),
+                [false, true, false], 'Off still being saved: shown as pressed');
+            await p.evaluate('window.letGo()');
+            await h.eventually(async () => assert.deepEqual(puts.map((x) => x.body), [{ anons: false }, { on: false }]));
+            await h.eventually(async () => assert.equal(await p.evaluate('document.getElementById("gl-one-on").disabled'), false));
+            assert.match(await p.evaluate('document.querySelector("#gl-one > summary").innerText'), /One chat off/);
+            assert.deepEqual([chat.on, chat.anons], [false, false]);
             assert.equal(await p.evaluate('!!document.getElementById("gl-one-anons")'), false);
         });
         puts.length = 0;
