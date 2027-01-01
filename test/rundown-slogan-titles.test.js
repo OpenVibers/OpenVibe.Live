@@ -30,12 +30,17 @@ const insights = require('../server/chat/insight-client');
         return Number((await db.run("INSERT INTO rundown_topics (slug, title, kind, first_seen_at, last_seen_at) VALUES (?, ?, 'tech', ?, ?) RETURNING id", [slug, title, now, now])).lastInsertRowid);
     };
     const take = async ({ topicId, title, own = 'public', vod = 'public', authority = { exists: true, visibility: 'public' },
-        date = now, status = 'live', noVod = false, episode = null, agent = undefined } = {}) => {
+        date = now, status = 'live', noVod = false, episode = null, agent = undefined, deleteSlot = false, unlistedSlot = false } = {}) => {
         const streamId = Number((await db.createStream({ user_id: user, title: 'Fixture stream', category: 'Other', protocol: 'rtmp' })).lastInsertRowid);
         if (agent !== undefined) {   // a session of an agent stream; null = an agent slot with no agent_streams row
             const slot = Number((await db.run("INSERT INTO managed_streams (user_id, title, kind, public_id) VALUES (?, 'Agent desk', 'agent', ?) RETURNING id",
                 [user, `ags_01J0000000000000000000SL${streamId}`])).lastInsertRowid);
             if (agent) await db.run("INSERT INTO agent_streams (managed_stream_id, task, visibility, mode, state, allow_sites, started_at) VALUES (?, '{}'::jsonb, ?, 'watch', 'ended', '[]'::jsonb, now())", [slot, agent]);
+            await db.run('UPDATE streams SET managed_stream_id = ? WHERE id = ?', [slot, streamId]);
+            if (deleteSlot) await db.deleteManagedStream(slot, user);   // its sessions keep kept_unlisted, the slot link goes
+        }
+        if (unlistedSlot) {   // a plain slot its streamer set unlisted after the take was written
+            const slot = Number((await db.run("INSERT INTO managed_streams (user_id, title, unlisted) VALUES (?, 'Quiet desk', true) RETURNING id", [user])).lastInsertRowid);
             await db.run('UPDATE streams SET managed_stream_id = ? WHERE id = ?', [slot, streamId]);
         }
         if (own) await share.register(streamId, SUB, own);
@@ -83,6 +88,9 @@ const insights = require('../server/chat/insight-client');
         ['hidden episode', { episode: 'hidden' }],
         // Episode and recording Everyone, but the agent stream is private, or its slot has no agent_streams row.
         ['private agent stream', { agent: 'private' }], ['unlisted agent stream', { agent: 'unlisted' }], ['agent slot with no row', { agent: null }],
+        // A private agent stream whose slot was deleted since, and a plain slot set unlisted: on no list, so no AI
+        // (migration 0078, db.listedSql).
+        ['deleted private agent stream', { agent: 'private', deleteSlot: true }], ['unlisted slot', { unlistedSlot: true }],
     ]) await take({ topicId: await topic(label), title: 'Excluded fixture ' + label, ...change });
     const agentTake = await take({ topicId: await topic('Public agent catalog'), title: 'Public agent desk take', agent: 'public' });
     const titles = await read.sloganTakeTitles();
