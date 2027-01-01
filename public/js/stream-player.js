@@ -1358,9 +1358,11 @@ function initJSMPEG(endpoint, stream) {
     const port = endpoint.videoPort || endpoint.video_port || endpoint.wsPort || 9710;
     const wsProtocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
     // The server names the relay's own host (a CDN in front of the site does not pass its ports). A named unlisted slot's
-    // picture opens with its name (jsmpeg-relay.js asks stream-gate.js), as its other reads by number do.
-    const slotAsk = stream && stream.unlisted && stream.managed_stream_slug ? `/?slot=${encodeURIComponent(stream.managed_stream_slug)}` : '';
-    const wsUrl = `${endpoint.wsUrl || `${wsProtocol}://${host}:${port}`}${slotAsk}`;
+    // picture opens with its name (jsmpeg-relay.js asks stream-gate.js), as its other reads by number do; one no name
+    // opens, with the view ticket its streamer or staff were given (the relay's host gets no ov_token cookie).
+    const ask = [stream && stream.unlisted && stream.managed_stream_slug && `slot=${encodeURIComponent(stream.managed_stream_slug)}`,
+        endpoint.viewTicket && `ticket=${encodeURIComponent(endpoint.viewTicket)}`].filter(Boolean).join('&');
+    const wsUrl = `${endpoint.wsUrl || `${wsProtocol}://${host}:${port}`}${ask ? `/?${ask}` : ''}`;
     const bufferProfile = getJsmpegBufferProfile();
 
     _setPlayerStatus({

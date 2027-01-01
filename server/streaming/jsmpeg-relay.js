@@ -79,18 +79,28 @@ async function refusedByOpenre(streamKey) {
  * which the player adds), a private agent stream's or a deleted hidden slot's for its streamer and staff only (signed
  * in by the ov_token cookie). The ports count up in pairs, so without this a port found by trying showed the picture
  * without the name. No live JSMPEG stream for the key, or a lookup that fails, refuses.
+ * The server's own reader comes in as a recording reader does: straight to 127.0.0.1, no forwarded header, at the key's
+ * path (ws://127.0.0.1:<port>/<key>, live-thumbs.js generateJSMPEGThumbnail), so the cards its streamer and staff still
+ * see keep their live picture; the key is never handed out, and a socket that nginx passed on carries its header.
+ * The relay's host is not the site's, so the ov_token cookie may not come: a view ticket the page was given
+ * (?ticket=, jsmpeg-view-ticket.js) stands for its person, who is asked about as if signed in.
  */
 async function viewerRefused(streamKey, req) {
+    if (isLocalReader(req) && matchesStreamPath(req.url, streamKey)) return false;
     try {
         const db = require('../db/database');
         const gate = require('./stream-gate');
         const id = await require('./first-media').jsmpegStreamIdForKey(streamKey, { live: true });
         const stream = id ? await db.get(gate.STREAM_GATE_SQL, [id]) : null;
         if (!stream || !stream.is_live) return true;
-        const slot = new URL(req.url || '/', 'http://localhost').searchParams.get('slot') || '';
+        const ask = new URL(req.url || '/', 'http://localhost').searchParams;
+        const slot = ask.get('slot') || '';
         const auth = require('../auth/auth');
         const user = await auth.authenticateWs(auth.extractToken(req)).catch(() => null);
-        return gate.unlistedStreamClosed({ user, query: { slot } }, stream);
+        if (!gate.unlistedStreamClosed({ user, query: { slot } }, stream)) return false;
+        const ticketed = require('./jsmpeg-view-ticket').userIdFor(ask.get('ticket'), id);
+        const person = ticketed ? await db.getUserById(ticketed) : null;
+        return !person || !!person.is_banned || gate.unlistedStreamClosed({ user: person, query: { slot } }, stream);
     } catch {
         return true;
     }

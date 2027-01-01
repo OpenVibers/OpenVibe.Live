@@ -346,6 +346,8 @@ async function channelPage(req, res) {
             // Preserve the endpoint today's player reads; the new playback descriptor is gated separately.
             const endpoint = await streamOffers.endpointFor(liveStream, { key: lsKey, jsmpegRelay, webrtcEndpoint, jsmpegPublicUrl: config.jsmpeg.publicUrl });
             if (endpoint !== undefined) liveStream.endpoint = endpoint;
+            // Its streamer's (or staff's) way into a JSMPEG picture no slot name opens: the relay's host gets no cookie.
+            await require('./jsmpeg-view-ticket').attach(liveStream, req, res);
             // Whether this live slot is being recorded server-side — if so, the client can
             // cut clips on the SERVER (no CPU-heavy client-side MediaRecorder buffer).
             try { liveStream.server_clip = recorder.canServerClip(liveStream.id); } catch { liveStream.server_clip = false; }
@@ -2846,6 +2848,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
         if (stream.is_live) {
             const endpoint = await streamOffers.endpointFor(stream, { key: jsmpegKey, jsmpegRelay, webrtcEndpoint, jsmpegPublicUrl: config.jsmpeg.publicUrl });
             if (endpoint !== undefined) stream.endpoint = endpoint;
+            await require('./jsmpeg-view-ticket').attach(stream, req, res);
             await attachPlaybackOffers([stream], { baseUrl: config.baseUrl });
             if (stream.playback) res.set('Cache-Control', 'private, no-store');
         }
