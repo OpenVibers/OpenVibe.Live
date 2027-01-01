@@ -69,14 +69,28 @@ async function set(userId, managedStreamId, where) {
     if (!WHERE.includes(where)) throw new WhereError(400, 'Choose OpenVibe\'s server or My machine');
     const ctx = await contextOf(userId, managedStreamId);
     if (!ctx) throw new WhereError(409, 'This slot cannot run its restreams on your own machine yet');
-    const live = (await db.getLiveStreamsByUserId(userId) || []).some((s) => s.managed_stream_id === ctx.slot.id);
-    if (live) throw new WhereError(409, 'Change this when this slot is not live', 'live');
+    const refuseLive = async () => {
+        const live = await db.get('SELECT 1 AS live FROM streams WHERE user_id = ? AND managed_stream_id = ? AND is_live = 1 LIMIT 1', [userId, ctx.slot.id]);
+        if (live) throw new WhereError(409, 'Change this when this slot is not live', 'live');
+    };
+    await refuseLive();
     const machines = await machinesOf(ctx.subject);
     if (where === 'own' && !machines.length) throw new WhereError(409, 'Your machine is not there yet. Start OpenVibe.Link on it first.', 'no_machine');
     try {
-        const updated = await client.updateStream(ctx.stream.id, { where }, { subject: ctx.subject });
+        // The slot can go live while OpenRestream is asked for the machines: the last live check and the write run under
+        // the locks every go-live takes, in its order (the slot, then the person's broadcast lifecycle: db.createStream,
+        // the OpenRestream mirror). A go-live that starts meanwhile waits for the write (at most the client's timeout); one
+        // that came first is seen here and nothing is written.
+        const updated = await db.getDb().tx(async () => {
+            await db.lockManagedStreamPublication(ctx.slot.id);
+            return await db.withBroadcastLifecycle(userId, async () => {
+                await refuseLive();
+                return await client.updateStream(ctx.stream.id, { where }, { subject: ctx.subject });
+            });
+        });
         return answer(updated || { where }, machines);
     } catch (err) {
+        if (err instanceof WhereError) throw err;
         if (err.code === 'openre.too_many_destinations') throw new WhereError(409, 'OpenVibe\'s server takes at most 10 places. Turn some off, then try again.', err.code);
         if (err.code === 'openre.own_machines_off') throw new WhereError(409, 'Your own machine cannot run restreams yet', err.code);
         throw err;

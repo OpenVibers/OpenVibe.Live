@@ -18,6 +18,8 @@ const defs = {
 let machines = [];
 let ownOff = false;
 let places = { std_w1: 3 };
+// Run while OpenRestream is asked for the machines, before it answers (the slot going live meanwhile).
+let duringMachines = null;
 const calls = [];
 const view = (d) => ({ id: d.id, owner: { type: 'user', id: d.owner }, where: d.where, protocols: ['rtmp'], external_refs: [] });
 
@@ -35,6 +37,11 @@ const stub = http.createServer((req, res) => {
         }
         if (req.method === 'GET' && req.url === '/api/v1/own-machines') {
             if (ownOff) return send(404, { code: 'openre.own_machines_off', detail: 'off' });
+            if (duringMachines) {
+                const run = duringMachines;
+                duringMachines = null;
+                return Promise.resolve(run()).then(() => send(200, { machines: machines.filter((m) => m.owner === req.headers['x-ov-subject']).map(({ owner, ...m }) => m) }));
+            }
             return send(200, { machines: machines.filter((m) => m.owner === req.headers['x-ov-subject']).map(({ owner, ...m }) => m) });
         }
         const m = /^\/api\/v1\/streams\/(std_\w+)$/.exec(req.url);
@@ -134,7 +141,21 @@ const stub = http.createServer((req, res) => {
     assert.ok(!calls.some((c) => c.method === 'PATCH'), 'nothing written while live');
     assert.strictEqual(defs.std_w1.where, 'own');
     await d.prepare('UPDATE streams SET is_live = 0 WHERE managed_stream_id = 901').run();
+    // live-during-machines: offline at the first check, live by the time the machines are known. The last check runs
+    // with the write under go-live's locks, so it is refused and nothing is written (it used to PATCH while live).
+    duringMachines = () => d.prepare("INSERT INTO streams (user_id, managed_stream_id, title, is_live) VALUES (801, 901, 'went live', 1)").run();
+    calls.length = 0;
+    await refused(where.set(801, 901, 'server'), 409, 'live');
+    assert.strictEqual(duringMachines, null, 'the slot went live during the machines lookup');
+    assert.ok(calls.some((c) => c.url === '/api/v1/own-machines'), 'machines were asked');
+    assert.ok(!calls.some((c) => c.method === 'PATCH'), 'nothing written when the slot went live during the machines lookup');
+    assert.strictEqual(defs.std_w1.where, 'own');
+    await d.prepare('UPDATE streams SET is_live = 0 WHERE managed_stream_id = 901').run();
+    // Offline throughout: written once.
+    calls.length = 0;
     assert.strictEqual((await where.set(801, 901, 'server')).where, 'server');
+    assert.strictEqual(calls.filter((c) => c.method === 'PATCH').length, 1, 'offline throughout: one write');
+    assert.strictEqual(defs.std_w1.where, 'server');
 
     console.log('restream-where: off by default, owner only, own needs a ready machine of theirs, nothing moves while live, back above 10 refused in plain words');
     stub.close();
