@@ -471,13 +471,16 @@ router.post('/bulk-delete-old', requireAuth, async (req, res) => {
             const t = Date.parse(String(row.created_at || '').replace(' ', 'T') + (String(row.created_at || '').includes('Z') ? '' : 'Z'));
             return Number.isFinite(t) && t <= cutoff;
         };
-        let vodCount = 0, clipCount = 0;
+        let vodCount = 0, clipCount = 0, vodFailed = 0, clipFailed = 0;
         if (deleteVods) {
             const out = await media.listVods({ user_id: req.user.id, include_private: 1, limit: 1000 });
             for (const v of (out?.vods || [])) {
                 if (!tooOld(v) || v.is_recording) continue;
-                if (action === 'delete') { if (await media.deleteVod(v.id).then(() => true, () => false)) await purge.afterDelete('vod', v.id); }
-                else await media.updateVod(v.id, { visibility: action }).then(() => require('../rundown/visibility').noteVodChange(v.id, v.stream_id, action, [])).catch(() => {});
+                // Only what Media confirmed counts: a refused or timed-out call is reported as failed, not done.
+                const ok = await (action === 'delete' ? media.deleteVod(v.id) : media.updateVod(v.id, { visibility: action })).then(() => true, () => false);
+                if (!ok) { vodFailed++; continue; }
+                if (action === 'delete') await purge.afterDelete('vod', v.id);
+                else await require('../rundown/visibility').noteVodChange(v.id, v.stream_id, action, []).catch(() => {});
                 vodCount++;
             }
         }
@@ -488,13 +491,15 @@ router.post('/bulk-delete-old', requireAuth, async (req, res) => {
                 // A clip of another channel is under that channel's rules here too, as it is one by one (clips.js).
                 const { deleteRight, visibilityRight } = require('./clips').rights;
                 if (await (action === 'delete' ? deleteRight : visibilityRight)(req.user, c) !== 'yes') continue;
-                if (action === 'delete') { if (await media.deleteClip(c.id).then(() => true, () => false)) await purge.afterDelete('clip', c.id); }
-                else await media.updateClip(c.id, { visibility: action }).catch(() => {});
+                const ok = await (action === 'delete' ? media.deleteClip(c.id) : media.updateClip(c.id, { visibility: action })).then(() => true, () => false);
+                if (!ok) { clipFailed++; continue; }
+                if (action === 'delete') await purge.afterDelete('clip', c.id);
                 clipCount++;
             }
         }
-        if (action !== 'delete') return res.json({ olderThanDays, action, updated: { vods: vodCount, clips: clipCount } });
-        res.json({ olderThanDays, deleted: { vods: vodCount, clips: clipCount }, filesDeleted: { vods: vodCount, clips: clipCount }, fileDeleteErrors: 0 });
+        const failed = { vods: vodFailed, clips: clipFailed };
+        if (action !== 'delete') return res.json({ olderThanDays, action, updated: { vods: vodCount, clips: clipCount }, failed });
+        res.json({ olderThanDays, deleted: { vods: vodCount, clips: clipCount }, filesDeleted: { vods: vodCount, clips: clipCount }, fileDeleteErrors: 0, failed });
     } catch (err) {
         mediaErr(res, err, 'Failed to bulk delete old media');
     }
