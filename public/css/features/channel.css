@@ -1796,6 +1796,9 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
     @media (max-width: 1180px) and (orientation: landscape) {
         body.mobile-chat-visible #page-channel .video-container,
         body.mobile-chat-visible #page-channel .video-container.is-vertical { width: calc(100% - var(--chat-ow, min(420px, 44vw))); }
+        /* Offline uses a guttered picture inside its main column: size the column, so the header and container query
+           for the most-watched cards follow the picture's edge as well. */
+        body.mobile-chat-visible #page-channel .ch-offline-area .stream-main { max-width: calc(100% - var(--chat-ow, min(420px, 44vw))); }
         /* The picture is then 492 px wide (878x321) or 414 (740x300), and Live's row ran 4 px past its edge. Both rows, Live's
            own and the shared one (its slot is .video-controls too), leave out the time live, the least used and the first a
            narrow phone leaves out, and wrap rather than run over. Full screen has the whole width again. */
