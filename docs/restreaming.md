@@ -188,6 +188,9 @@ the accounts, One chat everywhere, One title everywhere and Ban once ("Post when
   asked twice. While this browser is live, the link opens a new tab so the stream goes on.
   **Disconnect** asks one question first, saying what stops, then `DELETE /api/restream/accounts/:platform`
   (OpenRestream's `DELETE /api/v1/accounts/:platform`, in the person's name) answers `{ accounts, removed }`.
+  The page takes only that platform's row from the answer: with two Disconnects under way, the list in the one
+  answered last may be older than the other's, so each row keeps its own newest answer, and a Disconnect not yet
+  answered stays pressed when the part is drawn again.
   A connection only Live has is not offered a Disconnect here. Both Disconnects (this one and the live-post places')
   name the account that pressed them (`X-OV-Expected-Account`): signed in as another account by the time Yes is
   pressed (switched in another tab), they answer 409 `account_changed` and OpenRestream is not asked.
@@ -243,7 +246,8 @@ as each place can). Mastodon asks for the server and Bluesky for the handle, the
 `/live-post/<place>/connect?server=` (or `?handle=`) `&next=` back to `/broadcast?restreams=post`; Nostr takes a
 `bunker://` address from the person's signer. Every place is off until the person switches it on. While this browser
 is live a Connect opens a new tab. A connected place has Disconnect, with one question first that says nothing more is
-posted there (for Nostr, the person also removes OpenVibe from their signer). A refusal is said in plain words (409 connect it first, 404 off, 502 away: nothing
+posted there (for Nostr, the person also removes OpenVibe from their signer). As with the accounts, the page takes
+only that place from the answer, so a slower Disconnect's older list never brings back a place disconnected meanwhile. A refusal is said in plain words (409 connect it first, 404 off, 502 away: nothing
 changed); an API token reads nothing and changes nothing.
 
 ## Your page there

@@ -302,6 +302,30 @@ window.drawn = (async () => { await _wsLoadRestreamDests(${slotId}); await windo
             assert.equal(signIns[0].searchParams.get('handle'), 'alex.bsky.social');
         });
 
+        // Two Disconnects answered out of order: Nostr's answer, read while Mastodon was still there, comes after
+        // Mastodon's. Each place stays as its own answer left it: both gone.
+        Object.assign(places[0], { state: 'connected', handle: '@moved@mastodon.social', on: false });
+        Object.assign(places[2], { state: 'connected', handle: 'npub1qy…x9z4', on: false });
+        sent.length = 0;
+        await visit('/?part=1', 390, 'paper', async (p) => {
+            await p.evaluate(`{ const real = window.api; window.nostrIn = new Promise((r) => { window.nostrHeld = r; });
+                window.api = async (url, opts) => { const r = await real(url, opts);
+                    if (opts && opts.method === 'DELETE' && url.endsWith('/nostr')) { window.nostrHeld(); await new Promise((go) => { window.letNostr = go; }); }
+                    return r; }; }
+                window.answer = true; document.getElementById("gl-post").open = true; document.querySelector("[data-place=nostr] .gl-one-off").click()`);
+            await p.evaluate('window.nostrIn');   // done there, its answer held here
+            assert.deepEqual(sent.map((x) => `${x.method} ${x.path}`), ['DELETE /api/v1/live-post/nostr']);
+            assert.deepEqual(await p.evaluate('[document.querySelector("[data-place=nostr] .gl-one-off").disabled, document.querySelector("[data-place=mastodon] .gl-one-off").disabled]'), [true, false]);
+            await p.evaluate('document.querySelector("[data-place=mastodon] .gl-one-off").click()');
+            await h.eventually(async () => assert.equal(await p.evaluate('!!document.getElementById("gl-post-ask-mastodon")'), true, 'Mastodon gone'));
+            assert.equal(await p.evaluate('document.querySelector("[data-place=nostr] .gl-one-off").disabled'), true, 'drawn again: Nostr\'s Disconnect still pressed');
+            await p.evaluate('window.letNostr()');
+            await h.eventually(async () => assert.equal(await p.evaluate('!!document.getElementById("gl-post-ask-nostr")'), true, 'Nostr gone'));
+            assert.deepEqual(await p.evaluate('[!!document.getElementById("gl-post-ask-mastodon"), !!document.getElementById("gl-post-mastodon"), document.querySelectorAll("#gl-post .gl-one-off").length]'),
+                [true, false, 0], 'the older list does not bring Mastodon back: both disconnected');
+            assert.deepEqual(sent.map((x) => `${x.method} ${x.path}`), ['DELETE /api/v1/live-post/nostr', 'DELETE /api/v1/live-post/mastodon']);
+        });
+
         // ── A place without a key ─────────────────────────────────────────────────────────────────
         accounts = [
             { platform: 'twitch', state: 'connected', login: 'moved', can: ['chat', 'video'], connect_url: 'https://openre.stream/accounts/twitch/connect' },

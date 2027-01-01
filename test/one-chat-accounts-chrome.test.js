@@ -378,6 +378,30 @@ window.drawn = _keepMineRow(document.querySelector('.chat-settings-panel')).then
                 [['Twitch is disconnected.', 'success'], true, true], 'said, still open, the focus in the part');
             assert.match(await p.evaluate('document.querySelector("#gl-one > summary").innerText'), /1 of 3 connected/);
         });
+        // Two Disconnects answered out of order: Twitch's answer, read while Kick was still connected, comes after
+        // Kick's. Each account stays as its own answer left it: none connected.
+        accounts = accounts.map((a) => (a.platform === 'twitch' ? { ...a, state: 'connected', login: 'moved', can: ['chat', 'video'] } : a));
+        deleted.length = 0;
+        await visit('/?part=1', 1280, 'paper', async (p) => {
+            const row = (platform) => `document.querySelector('.gl-one-acct[data-platform="${platform}"]')`;
+            await p.evaluate(`{ const real = window.api; window.twitchIn = new Promise((r) => { window.twitchHeld = r; });
+                window.api = async (url, opts) => { const r = await real(url, opts);
+                    if (opts && opts.method === 'DELETE' && url.endsWith('/twitch')) { window.twitchHeld(); await new Promise((go) => { window.letTwitch = go; }); }
+                    return r; }; }
+                window.answer = true; document.getElementById("gl-one").open = true; ${row('twitch')}.querySelector(".gl-one-off").click()`);
+            await p.evaluate('window.twitchIn');   // done there, its answer held here
+            assert.deepEqual(deleted, ['twitch']);
+            assert.match(await p.evaluate('document.querySelector("#gl-one > summary").innerText'), /2 of 3 connected/);
+            assert.deepEqual(await p.evaluate(`[${row('twitch')}.querySelector(".gl-one-off").disabled, ${row('kick')}.querySelector(".gl-one-off").disabled]`), [true, false]);
+            await p.evaluate(`${row('kick')}.querySelector(".gl-one-off").click()`);
+            await h.eventually(async () => assert.equal(await p.evaluate(`${row('kick')}.querySelector(".gl-one-acct-state").textContent`), 'Not connected'));
+            assert.equal(await p.evaluate(`${row('twitch')}.querySelector(".gl-one-off").disabled`), true, "drawn again: Twitch's Disconnect still pressed");
+            await p.evaluate('window.letTwitch()');
+            await h.eventually(async () => assert.equal(await p.evaluate(`${row('twitch')}.querySelector(".gl-one-acct-state").textContent`), 'Not connected'));
+            assert.equal(await p.evaluate(`${row('kick')}.querySelector(".gl-one-acct-state").textContent`), 'Not connected', 'the older list does not bring Kick back');
+            assert.match(await p.evaluate('document.querySelector("#gl-one > summary").innerText'), /0 of 3 connected/);
+            assert.deepEqual(deleted, ['twitch', 'kick']);
+        });
         delete chat.ban_once;
 
         puts.length = 0;

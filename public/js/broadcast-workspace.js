@@ -5789,6 +5789,9 @@ let _glOneBusy = 0;     // saves not answered yet, either switch
 let _glOneMissed = false;   // one failed: once every save is answered, read what the server has
 let _glOneAway = false;
 let _glOneBanOff = false;   // Chat said Ban once is not on for OpenVibe yet: not drawn again on this page
+// Disconnects not answered yet (accounts by platform, post places by place): drawn again meanwhile, theirs stays pressed.
+const _glOneLeaving = new Set();
+const _glPostLeaving = new Set();
 const _glOne = { chat: null, accounts: null, title: null, post: null };
 
 function _glOneEl(tag, props = {}, ...kids) {
@@ -5966,7 +5969,7 @@ function _glOneAccounts(accounts) {
         const word = a.state === 'connect_again' || lacks.length ? 'Connect again' : 'Connect';
         const act = (a.state === 'connected' && !lacks.length) || !a.connect_url ? null : _glOneGo(_glOneConnectUrl(a), word, `${word} ${a.name}`);
         const off = a.state === 'connected' && !a.from ? _glOneEl('button', { type: 'button', class: 'btn btn-small btn-outline gl-one-off', text: 'Disconnect',
-            'aria-label': `Disconnect ${a.name}`, onclick: (e) => _glOneDisconnect(a, e.currentTarget) }) : null;
+            'aria-label': `Disconnect ${a.name}`, disabled: _glOneLeaving.has(a.platform), onclick: (e) => _glOneDisconnect(a, e.currentTarget) }) : null;
         list.append(_glOneEl('li', { class: `gl-one-acct is-${a.state}${lacks.length ? ' is-lacks' : ''}`, 'data-platform': a.platform },
             _glOneEl('span', { class: 'gl-one-acct-name' }, _glOneEl('i', { class: _GL_ONE_ICONS[a.platform] || 'fa-solid fa-globe', 'aria-hidden': 'true' }), ` ${a.name}`),
             _glOneEl('span', { class: 'gl-one-acct-state', text: state }), act, off));
@@ -5982,16 +5985,25 @@ async function _glOneDisconnect(a, button) {
         : 'your chat no longer reaches it'}. You can connect it again later.`;
     if (!await _glOneAsk(`Disconnect ${a.name}?`, stops)) return;
     button.disabled = true;
+    _glOneLeaving.add(a.platform);
     try {
         const r = await api(`/restream/accounts/${a.platform}`, { method: 'DELETE', headers: by });
         _glOneSeq++;   // a read still under way may have been answered before this change
-        _glOne.accounts = r && Array.isArray(r.accounts) ? r.accounts
-            : (_glOne.accounts || []).map((x) => (x.platform === a.platform ? { ...x, state: 'not_connected', login: null, can: [] } : x));
+        // Only this platform from the answer: its list was read before another Disconnect answered later may have
+        // been, so the others stay as their own answers left them. Each row is its own newest answer, in any order.
+        const all = r && Array.isArray(r.accounts) ? r.accounts : null;
+        const now = all && all.find((x) => x.platform === a.platform);
+        _glOne.accounts = _glOne.accounts
+            ? _glOne.accounts.map((x) => (x.platform === a.platform ? now || { ...x, state: 'not_connected', login: null, can: [] } : x))
+            : all;
         toast(`${a.name} is disconnected.`, 'success');
     } catch (e) {
         toast((e && e.message) || 'Could not disconnect it. Try again.', 'error');
-        if (button.isConnected) button.disabled = false;
+        const again = document.querySelector(`.gl-one-acct[data-platform="${a.platform}"] .gl-one-off`);
+        if (again) again.disabled = false;
         return;
+    } finally {
+        _glOneLeaving.delete(a.platform);
     }
     _glOneRedraw();
 }
@@ -6154,7 +6166,7 @@ function _glPostPlace(p) {
         if (p.last) li.append(p.last.url ? _glOneEl('a', { class: 'gl-one-acct-state', href: p.last.url, target: '_blank', rel: 'noopener', text: 'Your last post' })
             : (p.last.message ? _glOneEl('span', { class: 'gl-one-acct-state', text: p.last.message }) : null));
         li.append(_glOneEl('button', { type: 'button', class: 'btn btn-small btn-outline gl-one-off', text: 'Disconnect', 'aria-label': `Disconnect ${p.name}`,
-            onclick: (e) => _glPostDisconnect(p, e.currentTarget) }));
+            disabled: _glPostLeaving.has(p.place), onclick: (e) => _glPostDisconnect(p, e.currentTarget) }));
         return li;
     }
     if (p.message) li.append(_glOneEl('span', { class: 'gl-one-acct-state', text: p.message }));
@@ -6213,24 +6225,34 @@ async function _glPostDisconnect(p, button) {
     const by = _glOneBy();
     if (!await _glOneAsk(`Disconnect ${p.name}?`, `Nothing more is posted to ${p.name} when you go live, and OpenVibe signs out there. You can connect it again later.`)) return;
     button.disabled = true;
+    _glPostLeaving.add(p.place);
     try {
         const r = await api(`/restream/live-post/${p.place}`, { method: 'DELETE', headers: by });
         _glPostSeq++;   // a switch, words or end saved before it whose answer comes later draws nothing: the place is gone
-        _glPostTake(r && r.saved && !r.live_post ? _glPostKept(p.place, { state: 'not_connected', on: false, handle: null, last: null }) : r);
+        _glPostLeaving.delete(p.place);
+        const gone = { state: 'not_connected', on: false, handle: null, last: null };
+        // Only this place from the answer: its list was read before another Disconnect answered later may have been,
+        // so the other places stay as their own answers left them.
+        const now = r && r.live_post && Array.isArray(r.live_post.places) ? r.live_post.places.find((x) => x.place === p.place) : null;
+        _glPostTake(r && r.live_post && _glOne.post ? _glPostKept(p.place, now || gone, !!now)
+            : (r && r.saved && !r.live_post ? _glPostKept(p.place, gone) : r));
         toast(p.place === 'nostr' ? 'Nostr is disconnected. Also remove OpenVibe from your Nostr signer.' : `${p.name} is disconnected.`, 'success');
         const box = document.getElementById('gl-post');
         if (box) box.querySelector('summary').focus();
     } catch (e) {
         toast((e && e.message) || 'Could not disconnect it. Try again.', 'error');
-        if (button.isConnected) button.disabled = false;
+        _glPostLeaving.delete(p.place);
+        const again = document.querySelector(`#gl-post [data-place="${p.place}"] .gl-one-off`);
+        if (again) again.disabled = false;
     }
 }
 
-/** Saved there, but not read again ({ saved: true }): the places as shown, with this change in them. */
-function _glPostKept(place, change) {
+/** The places as shown, with this change in them (whole: that place as its own answer has it). For a change saved
+ *  there but not read again ({ saved: true }), and for a Disconnect, whose answer's other places may be older. */
+function _glPostKept(place, change, whole = false) {
     const post = _glOne.post;
     if (!post) return null;
-    return { live_post: { ...post, places: post.places.map((p) => (p.place === place ? { ...p, ...change } : p)) } };
+    return { live_post: { ...post, places: post.places.map((p) => (p.place === place ? (whole ? change : { ...p, ...change }) : p)) } };
 }
 
 function _glPostTake(r, focusId) {
