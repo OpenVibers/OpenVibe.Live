@@ -4225,7 +4225,10 @@ function _chatEventOf(m) {
         // The stream it announced (12-23): Live names its first frame first-<stream id>.jpg; a channel's own row also
         // carries the stream, a global one does not. Its card asks whether that broadcast is still on.
         const sid = Number((/\/api\/thumbnails\/first-(\d{1,12})\.jpg$/.exec(thumb || '') || [])[1]) || (!m.is_global && Number(m.stream_id)) || 0;
-        return { kind: 'live', id: m.id, name, username: streamerUsername, url, subject, at, key, thumb, streamId: Number.isSafeInteger(sid) && sid > 0 ? sid : null };
+        // Older Global history rows may have no stream id or picture. Chat sends their current display state alongside
+        // the announcement, so use that boolean rather than inventing a stream to ask about.
+        const liveCard = m.live_card && typeof m.live_card.live === 'boolean' ? { live: m.live_card.live } : null;
+        return { kind: 'live', id: m.id, name, username: streamerUsername, url, subject, at, key, thumb, streamId: Number.isSafeInteger(sid) && sid > 0 ? sid : null, liveCard };
     }
     const rd = text.match(_CHAT_EV_RUNDOWN_RE);
     if ((meta && meta.rundown_episode) || rd) {
@@ -4404,8 +4407,8 @@ function _chatEvApply(el, st) {
     replay.setAttribute('aria-label', who && who.textContent ? `Watch the replay of ${who.textContent}'s stream` : 'Watch the replay');
 }
 /** Point a card at its stream (or at none) and ask about it. */
-function _chatEvTrack(el, sid) {
-    if (!sid) { delete el.dataset.evStream; _chatEvApply(el, null); return; }
+function _chatEvTrack(el, sid, liveCard = null) {
+    if (!sid) { delete el.dataset.evStream; _chatEvApply(el, liveCard); return; }
     el.dataset.evStream = String(sid);
     const st = _chatEvStates.get(sid);
     _chatEvApply(el, st || null);
@@ -4640,7 +4643,7 @@ function renderChatEventCard(ev, opts = {}) {
             const faceEl = recent.querySelector('.chat-ev-face');
             if (faceEl && ev.username) faceEl.src = ev.subject ? `https://openvibe.network/avatar/u/${ev.subject}?s=64` : `https://openvibe.network/avatar/${encodeURIComponent(ev.username)}?s=64`;
             // The newer announcement's stream is the one the card is about now (an ended first one must not hide Watch).
-            if (!recent.classList.contains('chat-ev--here')) _chatEvTrack(recent, ev.streamId);
+            if (!recent.classList.contains('chat-ev--here')) _chatEvTrack(recent, ev.streamId, ev.liveCard);
             }
             return;
         }
@@ -4761,7 +4764,7 @@ function renderChatEventCard(ev, opts = {}) {
     _chatRowReply(el, _chatEventReplyFor(ev));
     el.classList.add('chat-event-compact');
     _chatAppendEvent(container, el, ev.kind);
-    if (ev.kind === 'live' && !here) _chatEvTrack(el, ev.streamId);
+    if (ev.kind === 'live' && !here) _chatEvTrack(el, ev.streamId, ev.liveCard);
     if (!_loadingHistory) {
         if (typeof _chatTrim === 'function') _chatTrim(container, MAIN_CHAT_MAX_MESSAGES);
         if (typeof queueFullscreenChatEntry === 'function') {
