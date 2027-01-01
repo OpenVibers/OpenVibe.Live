@@ -2900,7 +2900,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
 // One go-live per stream slot at a time. A second request while the first is still being created, or within 15 s of it
 // while that stream is live (a double tap, a retried request), answers with the same stream instead of opening a second
 // one. Two live streams for one slot split the room: on 2026-10-17 viewers' chat and TTS went to one stream while the
-// phone studio sat in the other, and the RobotStreamer relay, started on both, delivered every line twice.
+// phone studio sat in the other.
 const GO_LIVE_REPEAT_MS = 15_000;
 const _goLiveInFlight = new Map();   // managed stream id → Promise<{ status, body }>
 async function goLiveEndpoint(stream, managedStream) {

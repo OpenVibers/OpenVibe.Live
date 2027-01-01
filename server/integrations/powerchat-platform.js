@@ -135,8 +135,8 @@ function _warnUndeclared(key, message) {
 // Streamers choose, per stream slot and per restream destination, which chat is
 // merged into their PowerChat overlay (Broadcast page → slot settings / destination
 // editor). Everything defaults to ON; a missing row/column means "relay".
-// Slot switch: covers the slot's native chat, its RobotStreamer mirror and every
-// restream-destination relay attached to it. `streamId` may be null (offline channel
+// Slot switch: covers the slot's native chat and every restream-destination relay
+// attached to it. `streamId` may be null (offline channel
 // chat) → allowed.
 async function slotRelayEnabled(streamId) {
     if (!streamId) return true;

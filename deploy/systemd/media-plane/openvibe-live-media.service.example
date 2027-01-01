@@ -27,7 +27,7 @@ ExecStart=/usr/bin/env node /opt/openvibe.live/media-plane/server/media-plane/se
 Restart=always
 RestartSec=1
 # A plane that dies or stops lets go of everything at once. Its FFmpeg end with it by themselves (setpriv's
-# parent-death signal) and its RobotStreamer relays when their IPC channel closes; this is the net under that.
+# parent-death signal); this is the net under that.
 # control-group: whatever is left in the unit is signalled too, never left running for the next plane.
 KillMode=control-group
 # An FFmpeg whose input stopped ignores the SIGTERM; without this it got the SIGKILL 90 s later, holding the

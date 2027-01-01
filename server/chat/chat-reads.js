@@ -639,7 +639,7 @@ function userHistory(userId, { limit = 50, offset = 0 } = {}) {
 }
 
 // A relay row's username is stored prefixed: "[Label] name". The labels are the ones the relay
-// services write (PLATFORM_LABELS in chat-relay-service.js, "[RS] " in robotstreamer-service.js).
+// service writes (PLATFORM_LABELS in chat-relay-service.js); `rs` names rows kept from before.
 const RELAY_LABELS = { twitch: 'Twitch', kick: 'Kick', youtube: 'YT', rs: 'RS' };
 function relayUsername(platform, username) {
     const label = RELAY_LABELS[String(platform || '').toLowerCase()] || platform;
@@ -903,7 +903,7 @@ function soundByCommand(ownerId, command) {
     return load(`sbc:${id}:${cmd}`, async () => await remoteSoundByCommand(id, cmd), () => null)
         .then((v) => (v && v !== false ? v : null));   // false / null: Chat's none, or unreachable
 }
-/** The synchronous form (the RobotStreamer !sound lookup): the cached Chat answer, else null. */
+/** The synchronous form: the cached Chat answer, else null. */
 function soundByCommandPeek(ownerId, command) {
     const id = Number(ownerId) || 0;
     const cmd = normalizeCommand(command);

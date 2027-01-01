@@ -1,8 +1,7 @@
 'use strict';
 // One go-live per stream slot: two requests at once, or a repeat within 15 s while the stream is live, get the same
 // stream instead of a second one. On 2026-10-17 one go-live made streams 2620 and 2621 in the same second: viewers'
-// chat and TTS went to one while the phone studio sat in the other, and the RobotStreamer relay, started on both,
-// delivered every line twice.
+// chat and TTS went to one while the phone studio sat in the other.
 //
 //   node test/golive-single-stream.test.js
 const assert = require('assert');
@@ -20,8 +19,7 @@ console.warn = () => {};
     const signIn = async (req) => { const u = await db.getUserById(Number(req.headers['x-test-user'] || 0)); if (u) req.user = u; return u; };
     auth.requireAuth = async (req, res, next) => ((await signIn(req)) ? next() : res.status(401).json({ error: 'Authentication required' }));
     auth.optionalAuth = async (req, res, next) => { await signIn(req); next(); };
-    // No outside integrations from a test: RobotStreamer, chat relays, AI viewers, go-live notices.
-    require('../server/integrations/robotstreamer-service').startForStream = async () => {};
+    // No outside integrations from a test: chat relays, AI viewers, go-live notices.
     require('../server/integrations/chat-relay-service').startForStream = async () => {};
     require('../server/streaming/live-events').announceGoLive = () => {};
 
