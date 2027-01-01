@@ -43,9 +43,9 @@ const classifyText = live.classifyText;
 const isExplicit = live.isExplicit;
 
 /**
- * After a clip's AI overview is stored: a clip whose overview is sex_acts or minor_sexual is made private and
- * loses its description. A category-3 clip is blocked even when it is not AI-made, and Vision is asked for the
- * operator's report record (best effort; the clip is hidden even when Vision is unreachable).
+ * After a clip's AI overview is stored: a clip whose overview is sex_acts or minor_sexual is made private, and an
+ * AI-made one loses its AI-written description (a person's own description is kept). A category-3 clip is blocked
+ * even when it is not AI-made, and Vision is asked for the operator's report record (best effort; the clip is hidden even when Vision is unreachable).
  * → true when the clip was hidden by this call.
  */
 async function guardAutoClip(clip, overview) {
@@ -72,7 +72,9 @@ async function guardAutoClip(clip, overview) {
         }
         let changed = false;
         if (c.visibility !== 'private') {
-            await media.updateClip(clip.id, { visibility: 'private', description: '' });
+            // Only the AI's own words are cleared. A person's description is theirs: the clip is hidden and the text is
+            // kept for the operator (a wrong flag would otherwise lose what they typed for good).
+            await media.updateClip(clip.id, c.auto_generated ? { visibility: 'private', description: '' } : { visibility: 'private' });
             changed = true;
         }
         if (changed) console.warn(`[AI] Clip ${clip.id} made private: its AI overview is ${verdict.category} (${PLAIN[verdict.category]})`);
