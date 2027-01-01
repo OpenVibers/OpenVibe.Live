@@ -171,7 +171,7 @@
         const now = Date.now();
         for (const [id, b] of S.byWhom) if (b.until <= now) S.byWhom.delete(id);
         const tall = box.offsetHeight;
-        S.shared = studio && !!S.rooms.size && sharing();
+        S.shared = !!place() && !!S.rooms.size && sharing();
         if (S.shared) box.replaceChildren(el('p', 'dash-help-done', 'Help notices wait while you share a screen or a tab: viewers would see them here.'));
         else box.replaceChildren(...open.map((n) => card(n, studio)), ...[...S.byWhom.keys()].map(said));
         box.hidden = !box.childElementCount;
@@ -359,10 +359,10 @@
             S.key = key;
             for (const [id, n] of [...S.notices]) if (!roomOf(n)) S.notices.delete(id);
         }
+        // The known local share state is also checked on both surfaces; a browser-only change may have no event.
+        if (!S.shareTimer) S.shareTimer = setInterval(() => { if (!place()) stop(); else shareChanged(); }, 1000);
         if (place() !== 'studio') { connect(); return; }   // its open reads the lists
         S.feed = S.feed || {};
-        // A share started from the browser's own bar, or ended: the card follows within a second.
-        if (!S.shareTimer) S.shareTimer = setInterval(() => { if (place() !== 'studio') stop(); else if (sharing() !== S.shared) render(); }, 1000);
         refresh(S.feed);
     }
 
@@ -388,11 +388,20 @@
     });
     // A screen share is asked for (broadcast.js, call.js, before the browser's picker): the card goes before anything is
     // captured. Its answer hands over what was shared, which keeps the card out until each of its tracks ends.
+    function shareChanged() {
+        if (place() && S.rooms.size && sharing() !== S.shared) render();
+    }
     document.addEventListener('ov:display-capture', (e) => {
         const d = e.detail || {};
-        if (d.asking) S.asked.add(d.ask); else S.asked.delete(d.ask);
-        if (!d.asking && d.stream) try { for (const t of d.stream.getVideoTracks()) if (t.readyState === 'live') S.shares.add(t); } catch { /* not a stream */ }
-        if (place() === 'studio' && S.rooms.size) render();
+        if (d.asking === true) S.asked.add(d.ask);
+        else if (d.asking === false) S.asked.delete(d.ask);
+        if (d.asking === false && d.stream) try {
+            for (const t of d.stream.getVideoTracks()) if (t.readyState === 'live' && !S.shares.has(t)) {
+                S.shares.add(t);
+                t.addEventListener?.('ended', () => { S.shares.delete(t); shareChanged(); }, { once: true });
+            }
+        } catch { /* not a stream */ }
+        shareChanged();
     });
     // The session changed in another tab (signed out, signed in as another person, a new token): this tab's socket and list
     // still speak for the old one, so they close and what shows goes. Shown again only once /auth/me says it is still them.
