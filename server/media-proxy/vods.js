@@ -644,14 +644,26 @@ async function contextRecap(req, data) {
     if (!sid) return { recap: null, own: false };
     try {
         const recaps = require('../recap/recap');
-        // Its "moment" line and headline name only clips Media lists as public now (withClipsNow).
-        const r = await recaps.withClipsNow(await recaps.getRecap(sid));
-        if (!r || !r.write) return { recap: null, own: false };
-        const view = { stream_id: sid, grade: r.write.grade, headline: r.write.headline, moment: r.write.moment || null };
-        // Asked of the stored report itself (exact): the same chain read decides, and a superseded one is not shown.
-        if (await recaps.shownToEveryone(r.stream && r.stream.id != null ? r.stream.id : sid, { exact: true })) return { recap: view, own: false };
-        const owner = r.streamer && r.streamer.id != null ? r.streamer.id : (data.streamer && data.streamer.id);
-        return req.user && req.user.id != null && Number(req.user.id) === Number(owner) ? { recap: view, own: true } : { recap: null, own: false };
+        // Made from the report as it is stored after the waits below (recaps.unchangedSince): the AI's words removed while
+        // Media was asked, a rebuild or an erase is made again from its new version; still changing after a few tries, no
+        // report line this time (2026-12-31 review of 16c8ca15).
+        for (let attempt = 0; attempt < recaps.SETTLE_TRIES; attempt++) {
+            const stored = await recaps.storedRecap(sid);
+            // Its "moment" line and headline name only clips Media lists as public now (withClipsNow).
+            const r = stored && await recaps.withClipsNow(stored.report);
+            if (!r || !r.write) return { recap: null, own: false };
+            const view = { stream_id: sid, grade: r.write.grade, headline: r.write.headline, moment: r.write.moment || null };
+            // Asked of the stored report itself (exact): the same chain read decides, and a superseded one is not shown.
+            let out;
+            if (await recaps.shownToEveryone(r.stream && r.stream.id != null ? r.stream.id : sid, { exact: true })) out = { recap: view, own: false };
+            else {
+                const owner = r.streamer && r.streamer.id != null ? r.streamer.id : (data.streamer && data.streamer.id);
+                if (!(req.user && req.user.id != null && Number(req.user.id) === Number(owner))) return { recap: null, own: false };
+                out = { recap: view, own: true };
+            }
+            if (await recaps.unchangedSince(stored)) return out;
+        }
+        return { recap: null, own: false };
     } catch { return { recap: null, own: false }; }
 }
 

@@ -41,6 +41,10 @@ async function run() {
         read.episode = stub('episode', (id) => ({ episode: { title: 'Night of fridges', logline: 'A long talk about fridges.' }, stream: { id: Number(id), user: { username: 'goosely', display_name: 'Goosely' } }, segments: [], more: [] }));
         read.streamer = stub('streamer', (name) => ({ user: { username: name, display_name: 'Goosely' }, opted_out: false, topics: [{ title: 'Fridges' }] }));
         recap.getRecap = stub('recap', (id) => ({ ai: false, streamer: { username: 'goosely', display_name: 'Goosely' }, stream: { id, title: 'Fridge stream', duration_seconds: 3600, ended_at: '2026-12-20 10:00:00' }, write: { headline: 'A cold night', summary: 'Fridges, all night.', grade: 'A' }, vod: null }));
+        // The readers take the report with what it was read from (recap.storedRecap) and serve it only while it is still stored
+        // so after their waits (recap.unchangedSince): this stand-in is never rewritten.
+        recap.storedRecap = async (id) => { const report = await recap.getRecap(id); return report ? { id: Number(id), json: 'stand-in', report } : null; };
+        recap.unchangedSince = async () => true;
         // Main's rule (#1866): the report's head names it only when a stranger may read it (recap.shownToEveryone).
         let shown = 'yes';
         let shownCalls = 0;

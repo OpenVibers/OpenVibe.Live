@@ -321,13 +321,19 @@ async function channelRecapNow(req, res) {
     const limit = Math.max(1, Math.min(12, parseInt(req.query.limit || '6', 10) || 6));
     // Each report a stranger sees is checked with OpenVibe.Media (up to 5 s a page): a report not answered within
     // LIST_BUDGET_MS is left out this time, and the shorter list is kept by no shared cache.
-    const { rows: kept, complete: allShown } = own ? { rows: await recap.listRecaps(user.id, limit), complete: true }
-        : await recap.everyoneOnlyWithin(await recap.listRecaps(user.id, recap.lookAt(limit)), limit, { budgetMs: LIST_BUDGET_MS });
+    // The headlines wait on Media's clip lists in the same budget (listRecaps): one not answered is shown without them.
+    let headlinesCut = false;
+    const headlineOpts = { budgetMs: LIST_BUDGET_MS, onLate: () => { headlinesCut = true; } };
+    const { rows: kept, complete: allShown } = own ? { rows: await recap.listRecaps(user.id, limit, headlineOpts), complete: true }
+        : await recap.everyoneOnlyWithin(await recap.listRecaps(user.id, recap.lookAt(limit), headlineOpts), limit, { budgetMs: LIST_BUDGET_MS });
     // Their pictures as Media names them now, never the stored names; a list whose pictures Media did not give is not kept.
-    let complete = allShown;
-    const shown = await recap.listPicturesNow(kept, { own, budgetMs: LIST_BUDGET_MS, onLate: () => { complete = false; } });
+    let complete = allShown && !headlinesCut;
+    const pictured = await recap.listPicturesNow(kept, { own, budgetMs: LIST_BUDGET_MS, onLate: () => { complete = false; } });
     const verified = await require('../auth/identity-sync').subjectOf(user.id);
     if (subject && verified !== subject) return res.status(404).json({ error: 'Channel not found' });
+    // After the last wait: only reports still stored as they were read. One whose AI words were removed while Media was
+    // asked is left out this time, and the list is not kept (recap.storedNow; 2026-12-31 review of 16c8ca15).
+    const shown = await recap.storedNow(pictured, { onChanged: () => { complete = false; } });
     res.set('Cache-Control', strict || reader.userId || !complete ? 'private, no-store' : 'public, max-age=60');
     res.json({ recaps: shown, ...(verified ? { subject_id: verified, username: user.username } : {}) });
 }
@@ -354,37 +360,51 @@ router.get('/:streamId', optionalAuth, async (req, res) => {
         if (!owner && gate.eff.audience === 'public' && !everyone) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No report for this stream' }); }
         // Link holders and named people were let in by Live's record; Media may have made a recording stricter since.
         if (!owner && gate.eff.audience !== 'public' && !await recap.notStricterAtMedia(reportId, gate.eff.audience)) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No report for this stream' }); }
-        let r = await recap.getRecap(reportId);
-        if (!r) {
-            const dur = await recap.broadcastDuration(reportId);
-            if (dur && dur < recap.MIN_DURATION_SEC) return res.status(404).json({ error: 'Too short for a report', min_seconds: recap.MIN_DURATION_SEC });
-            r = await recap.buildRecap(reportId);
+        // The report is served as it is stored after the waits below (Media's clip lists, the picture, "more"): one that
+        // changed meanwhile (the AI's words removed by dropAiWriteup, a rebuild, an erase) is made again from its new
+        // version, and one still changing after a few tries is not served this time (2026-12-31 review of 16c8ca15).
+        for (let attempt = 0; attempt < recap.SETTLE_TRIES; attempt++) {
+            let stored = await recap.storedRecap(reportId);
+            if (!stored) {
+                const dur = await recap.broadcastDuration(reportId);
+                if (dur && dur < recap.MIN_DURATION_SEC) return res.status(404).json({ error: 'Too short for a report', min_seconds: recap.MIN_DURATION_SEC });
+                // Built on first view, then read back as stored: a removal or an erase right after the build is seen.
+                if (!await recap.buildRecap(reportId)) return res.status(404).json({ error: 'No report for this stream' });
+                stored = await recap.storedRecap(reportId);
+            }
+            if (!stored) return res.status(404).json({ error: 'No report for this stream' });
+            let r = stored.report;
+            // The broadcast resumed while this was read: the report found is not the one the gate above decided on.
+            if (!owner && Number(r.stream && r.stream.id) !== reportId) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No report for this stream' }); }
+            // Asked again right before it is sent: a report built on first view takes a while, and the episode, its
+            // recording or its agent stream may have been made stricter meanwhile. Stricter now than the gate above: nothing.
+            if (!owner) {
+                const again = await mayRead(reportId, reportStream.user_id, reader);
+                if (!again.ok || visibility.stricter(again.eff.audience, gate.eff.audience) !== gate.eff.audience) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No report for this stream' }); }
+            }
+            // The clips as Media lists them now: one deleted or made private, link-only or people-only since is not shown,
+            // and the write-up does not name it either.
+            r = await recap.withClipsNow(r);
+            // And the recording's picture as Media names it now: made private, it has new names and the stored one is blank.
+            const picture = await recap.vodPictureAt(r, { audience: owner ? null : gate.eff.audience });
+            r = picture.report;
+            // "More": the same check as the channel's list, in the same time budget; a cut one is not cached publicly.
+            let complete = true;
+            const cut = () => { complete = false; };
+            const { rows: others, complete: allShown } = await recap.everyoneOnlyWithin((await recap.listRecaps(r.streamer.id, recap.lookAt(6), { budgetMs: LIST_BUDGET_MS, onLate: cut })).filter((y) => y.stream_id !== reportId), 6, { budgetMs: LIST_BUDGET_MS });
+            if (!allShown) cut();
+            const more = await recap.storedNow(await recap.listPicturesNow(others, { budgetMs: LIST_BUDGET_MS, onLate: cut }), { onChanged: cut });
+            // Last: the report is still the one stored. Changed during the waits: made again from the new version.
+            if (!await recap.unchangedSince(stored)) continue;
+            // `everyone` was decided before the report was built and its picture read: a shared cache keeps the reply only when
+            // Media's answer for the picture just sent says Everyone too. The streamer gets the picture at whatever audience the
+            // recording has, and one made private meanwhile has a signed private name that no stranger's cache may hold.
+            const pictureShared = !r.vod || picture.audience === 'public';
+            res.set('Cache-Control', everyone && complete && pictureShared ? 'public, max-age=120' : 'private, no-store');
+            return res.json({ recap: r, more });
         }
-        if (!r) return res.status(404).json({ error: 'No report for this stream' });
-        // The broadcast resumed while this was read: the report found is not the one the gate above decided on.
-        if (!owner && Number(r.stream && r.stream.id) !== reportId) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No report for this stream' }); }
-        // Asked again right before it is sent: a report built on first view takes a while, and the episode, its
-        // recording or its agent stream may have been made stricter meanwhile. Stricter now than the gate above: nothing.
-        if (!owner) {
-            const again = await mayRead(reportId, reportStream.user_id, reader);
-            if (!again.ok || visibility.stricter(again.eff.audience, gate.eff.audience) !== gate.eff.audience) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No report for this stream' }); }
-        }
-        // The clips as Media lists them now: one deleted or made private, link-only or people-only since is not shown,
-        // and the write-up does not name it either.
-        r = await recap.withClipsNow(r);
-        // And the recording's picture as Media names it now: made private, it has new names and the stored one is blank.
-        const picture = await recap.vodPictureAt(r, { audience: owner ? null : gate.eff.audience });
-        r = picture.report;
-        // "More": the same check as the channel's list, in the same time budget; a cut one is not cached publicly.
-        const { rows: others, complete: allShown } = await recap.everyoneOnlyWithin((await recap.listRecaps(r.streamer.id, recap.lookAt(6))).filter((y) => y.stream_id !== reportId), 6, { budgetMs: LIST_BUDGET_MS });
-        let complete = allShown;
-        const more = await recap.listPicturesNow(others, { budgetMs: LIST_BUDGET_MS, onLate: () => { complete = false; } });
-        // `everyone` was decided before the report was built and its picture read: a shared cache keeps the reply only when
-        // Media's answer for the picture just sent says Everyone too. The streamer gets the picture at whatever audience the
-        // recording has, and one made private meanwhile has a signed private name that no stranger's cache may hold.
-        const pictureShared = !r.vod || picture.audience === 'public';
-        res.set('Cache-Control', everyone && complete && pictureShared ? 'public, max-age=120' : 'private, no-store');
-        res.json({ recap: r, more });
+        res.set('Cache-Control', 'no-store');
+        return res.status(503).json({ error: 'The report is being changed just now: try again in a moment' });
     } catch (err) {
         console.error('[Recap] route:', err.message);
         res.status(500).json({ error: 'Failed to build the report' });

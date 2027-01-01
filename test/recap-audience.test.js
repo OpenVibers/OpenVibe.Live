@@ -16,6 +16,12 @@ const db = require('../server/db/database');
     const served = [];
     recap.getRecap = async (id) => { served.push(id); return { stream_id: id, stream: { id }, streamer: { id: 0 }, headline: 'x' }; };
     recap.listRecaps = async () => [{ stream_id: privateId }, { stream_id: publicId }];
+    // The readers take the report with what it was read from (recap.storedRecap) and serve it only while it is still stored
+    // so after their waits (recap.unchangedSince): this stand-in is never rewritten.
+    recap.storedRecap = async (id) => { const report = await recap.getRecap(id); return report ? { id: Number(id), json: 'stand-in', report } : null; };
+    recap.unchangedSince = async () => true;
+    // The stand-in list rows were not read from stored reports: storedNow (the re-read after a list's waits) keeps them.
+    recap.storedNow = async (rows) => rows;
 
     await db.createUser({ username: 'recapper', email: 'recapper@x', password_hash: 'x', display_name: 'recapper', stream_key: 'recapper'.padEnd(32, '0') });
     const owner = Number((await db.get('SELECT id FROM users WHERE username = ?', ['recapper'])).id);

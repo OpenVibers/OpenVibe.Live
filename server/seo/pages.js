@@ -876,13 +876,22 @@ async function _recapMeta(streamId) {
     // of the page's one bounded read, so a stalled check is the unavailable page (which names nobody), not a wait.
     const recap = require('../recap/recap');
     const r = await _pageRead(`rc:${streamId}`, async () => {
-        const found = await recap.getRecap(streamId);
-        // Asked of the stored report the page would show (exact), so a broadcast that resumes past it does not approve it.
-        if (found && !(found.stream && await recap.shownToEveryone(found.stream.id, { exact: true }).catch(() => false))) return null;
-        // Its headline, summary and tags name only clips Media lists as public now (withClipsNow; Media silent: none),
-        // as on the report page: crawlers, link previews and the Markdown twin read this head. And the recording's picture
-        // as Media names it now (a name stored before it was made private is gone).
-        return found && await recap.vodPictureNow(await recap.withClipsNow(found));
+        // Made from the report as it is stored after the waits below (recap.unchangedSince): the AI's words removed while
+        // Media was asked, a rebuild or an erase is made again from its new version; one still changing after a few
+        // tries is the unavailable page, kept nowhere (2026-12-31 review of 16c8ca15).
+        for (let attempt = 0; attempt < recap.SETTLE_TRIES; attempt++) {
+            const stored = await recap.storedRecap(streamId);
+            if (!stored) return null;
+            const found = stored.report;
+            // Asked of the stored report the page would show (exact), so a broadcast that resumes past it does not approve it.
+            if (!(found.stream && await recap.shownToEveryone(found.stream.id, { exact: true }).catch(() => false))) return null;
+            // Its headline, summary and tags name only clips Media lists as public now (withClipsNow; Media silent: none),
+            // as on the report page: crawlers, link previews and the Markdown twin read this head. And the recording's picture
+            // as Media names it now (a name stored before it was made private is gone).
+            const out = await recap.vodPictureNow(await recap.withClipsNow(found));
+            if (await recap.unchangedSince(stored)) return out;
+        }
+        throw new Error('the report kept changing');
     });
     if (r === UNAVAILABLE) return _unavailableMeta(`/recap/${streamId}`, 'After-show report', 'this report', [['/moments', 'AI Moments'], ['/content', 'Content']]);
     if (!r) return null;

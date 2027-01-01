@@ -61,6 +61,10 @@ const db = require('../server/db/database');
         return { stream_id: id, stream: { id, title: s.title }, streamer: { id: ann }, headline: s.title };
     };
     recap.listRecaps = async () => [];
+    // The readers take the report with what it was read from (recap.storedRecap) and serve it only while it is still stored
+    // so after their waits (recap.unchangedSince): this stand-in is never rewritten.
+    recap.storedRecap = async (id) => { const report = await recap.getRecap(id); return report ? { id: Number(id), json: 'stand-in', report } : null; };
+    recap.unchangedSince = async () => true;
 
     const app = express();
     app.use('/api/recap', require('../server/recap/routes'));

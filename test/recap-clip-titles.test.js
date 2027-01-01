@@ -10,6 +10,9 @@
  *   - the readers of the stored headline do the same: the crawler head and its Markdown twin, the report page's "more
  *     nights like this", the channel's list and the home's Discover list (a silent Media there: no title, not kept);
  *   - the Moments card is made from the report as stored after its waits: the AI's words removed meanwhile, no card;
+ *   - so is every other reader (the report page, its "more", the channel list, Discover, the crawler head, the recording
+ *     page): the AI's words removed while Media's clip list was asked are not served (review of 16c8ca15), and the
+ *     channel list waits on Media's clip lists only within its budget;
  *   - a report stored before clips were kept, and a gone clip whose title a shown one shares, are left as they are.
  *
  *   node --import ./test/helpers/pg-preload.mjs test/recap-clip-titles.test.js
@@ -237,6 +240,78 @@ const ts = (minsAgo) => new Date(Date.now() - minsAgo * 60000).toISOString().rep
             letGo();
             assert.strictEqual(await pending, null, 'no AI card from the removed words');
         } finally { media.listClips = listed; letGo(); }
+
+        // ── remove-during-waits (review of 16c8ca15): every other reader of the stored report, held at its clip-list ask ──
+        // The AI report is made again, the reader is started and held at Media's clip list for sidR, the streamer removes the
+        // AI's words meanwhile, then Media answers: nothing served is made from the removed words.
+        const AI_WORDS = 'Big Win stole the show';
+        const channelUrl = `http://127.0.0.1:${server.address().port}/api/recap/channel/cliphost${run}`;
+        const duringAsk = async (start) => {
+            clipsOf.set(sidR, [winR, failR]);
+            assert.strictEqual((await recap.buildRecap(sidR, { ai: true })).ai, true, 'the AI report is made again');
+            const listedNow = media.listClips;
+            let release; const held = new Promise((ok) => { release = ok; });
+            let asked; const askedP = new Promise((ok) => { asked = ok; });
+            media.listClips = async (q) => {
+                if (Number(q.stream_id) === sidR && asked) { const tell = asked; asked = null; tell(); await held; }
+                return listedNow(q);
+            };
+            try {
+                const pending = start();
+                await askedP;
+                assert.strictEqual(await recap.dropAiWriteup(sidR, host), 'removed', 'the streamer presses the button meanwhile');
+                release();
+                return await pending;
+            } finally { media.listClips = listedNow; release(); }
+        };
+        const itemR = (rows) => (rows || []).find((y) => Number(y.stream_id) === sidR);
+        // The report page itself: made again from the stored version after the removal.
+        const pageR = await duringAsk(() => get(sidR));
+        assert.strictEqual(pageR.status, 200, JSON.stringify(pageR.json));
+        assert.strictEqual(pageR.json.recap.ai, false, 'the report page serves the report as stored after the wait');
+        assert.ok(!JSON.stringify(pageR.json.recap).includes(AI_WORDS), 'the report page does not serve the removed AI headline');
+        // The channel's list.
+        const chanR = await duringAsk(async () => { const res = await fetch(channelUrl); return { cache: res.headers.get('cache-control'), json: await res.json() }; });
+        const chanItem = itemR(chanR.json.recaps);
+        assert.ok(!chanItem || !chanItem.headline.includes(AI_WORDS), 'the channel list does not serve the removed AI headline');
+        if (!chanItem) assert.ok(!/public/.test(chanR.cache), 'a list left short is not kept publicly');
+        // "More nights like this" beside another report.
+        const moreR = await duringAsk(async () => { const res = await fetch(`http://127.0.0.1:${server.address().port}/api/recap/${sidT}`); return { cache: res.headers.get('cache-control'), json: await res.json() }; });
+        const moreItem = itemR(moreR.json.more);
+        assert.ok(!moreItem || !moreItem.headline.includes(AI_WORDS), '"more" does not serve the removed AI headline');
+        if (!moreItem) assert.ok(!/public/.test(moreR.cache), 'a "more" left short is not kept publicly');
+        // The home's Discover list.
+        let discoverCut = 0;
+        const discoverR = itemR(await duringAsk(() => recap.listRecentRecaps(60, null, { budgetMs: 2000, onLate: () => { discoverCut++; } })));
+        assert.ok(!discoverR || !discoverR.headline.includes(AI_WORDS), 'Discover does not serve the removed AI headline');
+        if (!discoverR) assert.ok(discoverCut > 0, 'a Discover list left short is not kept');
+        // The crawler head (and so its Markdown twin).
+        seo._clearCache();
+        const headR = await duringAsk(() => seo._pageMeta(`/recap/${sidR}`));
+        assert.ok(headR, 'the crawler head is built');
+        assert.ok(!JSON.stringify(headR).includes(AI_WORDS), 'the crawler head does not serve the removed AI headline');
+        // The recording page's report line.
+        const ctxR = await duringAsk(() => require('../server/media-proxy/vods').contextRecap({ user: null }, { stream: { id: sidR }, streamer: { id: host } }));
+        assert.ok(!ctxR.recap || !JSON.stringify(ctxR.recap).includes(AI_WORDS), 'the recording page does not serve the removed AI headline');
+
+        // The channel's list waits on Media's clip lists only within its budget: one not answered is shown without the
+        // clip titles and the list is not kept publicly (it waited up to CLIP_CHECK_MS a part before).
+        clipsOf.set(sidR, [winR, failR]);
+        assert.strictEqual((await recap.buildRecap(sidR, { ai: true })).ai, true);
+        const answering = media.listClips;
+        let unhang; const hung = new Promise((ok) => { unhang = ok; });
+        media.listClips = async (q) => { if (Number(q.stream_id) === sidR) await hung; return answering(q); };
+        let guard;
+        try {
+            const tooLong = new Promise((ok) => { guard = setTimeout(ok, 4000, 'too long'); });
+            const res = await Promise.race([fetch(channelUrl), tooLong]);
+            assert.notStrictEqual(res, 'too long', 'the channel list answers within its budget while Media is silent');
+            const body = await res.json();
+            assert.ok(!/public/.test(res.headers.get('cache-control')), 'a list whose headlines Media did not answer for is not kept publicly');
+            const silentItem = itemR(body.recaps);
+            assert.ok(silentItem, 'the report is listed');
+            assert.strictEqual(silentItem.headline, 'a clip stole the show', 'Media silent: no clip title');
+        } finally { clearTimeout(guard); media.listClips = answering; unhang(); }
 
         // ── Left as they are ────────────────────────────────────────────────────
         const old = { stream: { id: 1 }, ai: true, write: { headline: 'Big Win night', summary: 's', moment: 'm', grade: 'B' } };
