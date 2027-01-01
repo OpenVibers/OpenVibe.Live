@@ -1609,8 +1609,8 @@ async function start() {
         // OBS started: the chats of their other platforms and their AI bots start with the ingest (streaming/on-air.js).
         require('./streaming/on-air').start(streamId).catch((err) => console.warn(`[RTMP] stream ${streamId}: ${err.message}`));
     });
-    rtmpServer.on('unpublish', ({ streamId }) => {
-        restreamManager.stopAllForStream(streamId);
+    rtmpServer.on('unpublish', ({ streamId, lost }) => {
+        restreamManager.stopAllForStream(streamId, { lost });   // lost: OBS went without a goodbye
         // OBS stopped: the chat relays and AI bots end with the ingest.
         require('./streaming/on-air').stop(streamId);
     });
@@ -1805,8 +1805,8 @@ async function start() {
         chatRelayService.stopForStream(stream.id);
         // Stop AI chatbots for this stream
         try { require('./integrations/ai-chatbot-service').stopForStream(stream.id); } catch { /* non-critical */ }
-        // Stop any active restreams for this stream
-        restreamManager.stopAllForStream(stream.id);
+        // Stop any active restreams for this stream: a stall Live gives up on is a loss, OpenRestream holds its feed
+        restreamManager.stopAllForStream(stream.id, { lost: true });
         // Close signaling room and notify viewers
         broadcastServer.endStream(stream.id);
         const user = await db.getUserById(stream.user_id);

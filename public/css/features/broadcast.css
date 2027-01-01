@@ -3768,6 +3768,10 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .rs-where-wait { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .rs-where-close { display: block; margin-left: auto; }
 @media (pointer: coarse) { .rs-where-opt, .rs-where .btn, .rs-where-sheet .btn, .rs-where-sheet a { min-height: 44px; } .rs-where-sheet a { display: inline-flex; align-items: center; } .rs-where .btn, .rs-where-sheet .btn { min-width: 44px; } }
+/* The stream that never drops (public/js/restream-hold.js): one line while the places show "Back in a moment". */
+.rs-hold { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: .82rem; color: var(--text-primary); }
+.rs-hold-text { flex: 1 1 14em; min-width: 0; overflow-wrap: anywhere; }
+@media (pointer: coarse) { .rs-hold .btn { min-height: 44px; min-width: 44px; } }
 /* A place whose key comes from the connected account, or what that account could not do (OpenRestream stream_key_note). */
 .bc-ws-restream-keynote { margin: 6px 0 0; font-size: .78rem; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
 /* One chat and your accounts (public/js/broadcast-workspace.js _glOneDraw): one quiet line under the places until opened. */
