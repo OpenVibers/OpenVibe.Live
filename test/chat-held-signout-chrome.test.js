@@ -26,6 +26,10 @@ const PLAIN = 'everyone may read this line', HELD = 'automod held this hateful l
 // Chat gives a writer their own held line unmarked (it looks posted to them); their other lines are everyone's.
 const OWN = 'the writer\'s own held line', MINE = 'the writer\'s public line', LIVE = 'a line that came live';
 const writerRow = (id, message) => row(id, message, { user_id: 7, username: 'writer' });
+// Live's own sign-out, as app.js has it (from its start to the next function), run in another window of the browser.
+const appJs = fs.readFileSync(path.join(root, 'js/app.js'), 'utf8');
+const logoutSrc = appJs.slice(appJs.indexOf('function logout() {'), appJs.indexOf('\nasync function loadUser()'));
+assert.ok(logoutSrc.startsWith('function logout() {') && logoutSrc.length < 4000, 'app.js has its logout()');
 
 const app = [
     // ?as=writer: a viewer who wrote a held line; ?as=guest: nobody signed in. Otherwise an admin.
@@ -324,6 +328,61 @@ let browser;
             assert.ok(!await p.evaluate(has('body', HELD)), 'a late catch-up of the admin\'s is not drawn for the guest');
             assert.deepStrictEqual(errorsOf(p), [], 'no page errors');
             await p.close();
+        }
+        // 9. Signed out in another window of this browser (app.js logout(), the code as the file has it): it forgets every copy of
+        //    the rooms, and this window's chat, which never hears of it (its currentUser is still the admin), does not write the
+        //    admin's copy back: not by the live line's debounce, a link card, an edit, the floating list's new rows, nor a read sent
+        //    before the sign-out that answers after it. A token renewed by the other window (the same sign-in) keeps the copy going.
+        {
+            const ctx = await browser.newContext();
+            const b = await h.openPage(browser, ctx, { width: 1280, height: 900 });
+            await b.goto(base, { maxMs: 5000 });
+            await b.evaluate('hydrateActiveChatHistory(null).then(() => true)');
+            await waitFor(b, has('#global-chat-messages .chat-msg.chat-msg-held', HELD), 'the admin\'s Global page shows the held line');
+            assert.ok((await b.evaluate("localStorage.getItem('ovchat:v1:u1:global') || ''")).includes(HELD), 'the admin\'s own copy keeps it');
+            await b.evaluate(`window.__timers = []; _chatCacheNoteLive(${JSON.stringify(row(504, LIVE))}); true`);
+            await b.evaluate("window.__gate = new Promise((r) => { window.__let = r; }); window.__asked = false; window.__h = hydrateWidgetOnly(); true");
+            await waitFor(b, 'window.__asked === true', 'the admin\'s read was sent');
+
+            const a = await h.openPage(browser, ctx, { width: 1280, height: 900 });
+            await a.goto(base, { maxMs: 5000 });
+            await a.evaluate(`(async () => {
+                window.__posted = new Promise((resolve) => { window._signalLiveSessionChange = resolve; });
+                window._setSsoHint = (v) => localStorage.setItem('ov_sso_hint', v);
+                window.onAuthChange = window.toast = window.navigate = () => {}; window.currentPage = 'home';
+                (0, eval)(${JSON.stringify(logoutSrc)});
+                logout();
+                await Promise.race([window.__posted, new Promise((r) => setTimeout(r, 3000))]);
+                return true; })()`);
+            const kept = "Object.keys(localStorage).filter((k) => k.startsWith('ovchat:') && String(localStorage.getItem(k)).includes(" + JSON.stringify(HELD) + "))";
+            assert.deepStrictEqual(await b.evaluate(kept), [], 'the other window\'s sign-out forgot the admin\'s copy');
+            assert.strictEqual(await b.evaluate("localStorage.getItem('token')"), null, 'and the sign-in');
+
+            await b.evaluate(`(() => { window.__timers.splice(0).forEach((t) => t.fn());
+                _chatCacheEmbeds(502, [{ url: 'https://example.com/' }]);
+                _chatCacheEdit(501, { message: 'edited', edited_at: new Date().toISOString() });
+                _fcwCacheAppend([${JSON.stringify(row(508, HELD, { held: { why: 'word' } }))}]);
+                return true; })()`);
+            assert.deepStrictEqual(await b.evaluate(kept), [], 'no late write of this window puts the admin\'s held line back');
+            await b.evaluate('window.__gate = null; window.__let(); window.__h.then(() => true)');
+            assert.deepStrictEqual(await b.evaluate(kept), [], 'nor does the admin\'s read that answers after the sign-out');
+            assert.deepStrictEqual(errorsOf(b), [], 'no page errors');
+            await a.close();
+            await b.close();
+
+            // The other window renews the token of the same sign-in: this window's copy goes on.
+            const jwt = (sub, n) => ['e30', Buffer.from(JSON.stringify({ sub, exp: Math.floor(NOW / 1000) + 3600, n })).toString('base64url'), 'sig'].join('.');
+            const c = await h.openPage(browser, await browser.newContext(), { width: 1280, height: 900 });
+            await c.goto(base, { maxMs: 5000 });
+            await c.evaluate(`localStorage.setItem('token', ${JSON.stringify(jwt('net-1', 1))}); ${signedIn}`);
+            await c.evaluate('hydrateActiveChatHistory(null).then(() => true)');
+            await c.evaluate(`localStorage.setItem('token', ${JSON.stringify(jwt('net-1', 2))}); window.__timers = []; _chatCacheNoteLive(${JSON.stringify(row(509, LIVE))}); window.__timers.splice(0).forEach((t) => t.fn()); true`);
+            assert.ok((await c.evaluate("localStorage.getItem('ovchat:v1:u1:global') || ''")).includes(LIVE), 'a renewed token of the same sign-in keeps the copy going');
+            // Another account signed in there since: this window's admin copy is not written for them.
+            await c.evaluate(`localStorage.clear(); localStorage.setItem('token', ${JSON.stringify(jwt('net-2', 1))}); _chatCacheNoteLive(${JSON.stringify(row(510, LIVE + ' again'))}); window.__timers.splice(0).forEach((t) => t.fn()); _fcwCacheAppend([${JSON.stringify(row(511, HELD, { held: { why: 'word' } }))}]); true`);
+            assert.deepStrictEqual(await c.evaluate("Object.keys(localStorage).filter((k) => k.startsWith('ovchat:'))"), [], 'nor for another account signed in since');
+            assert.deepStrictEqual(errorsOf(c), [], 'no page errors');
+            await c.close();
         }
         console.log('chat-held-signout-chrome: signed out, no list keeps a held line, a late answer or late cache write of the admin\'s is dropped, a writer\'s own held line goes, an old guest copy draws none, a late catch-up is dropped, and the same account keeps its list');
     } finally {

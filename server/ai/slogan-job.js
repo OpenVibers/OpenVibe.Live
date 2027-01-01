@@ -131,15 +131,7 @@ async function _generate() {
             if (blurb) users.push({ name: String(r.username).slice(0, 120), text: String(blurb).replace(/\s+/g, ' ').slice(0, 180) });
         }
 
-        // ── Streamer AI overviews + recent VOD AI overviews ──
-        let streamers = [];
-        try {
-            const rows = await db.all(`SELECT u.username, COALESCE(so.overview_short, so.overview) AS ov
-                FROM streamer_overviews so JOIN users u ON so.user_id = u.id
-                WHERE COALESCE(u.is_banned,0)=0 AND COALESCE(u.is_test,0)=0 AND so.overview IS NOT NULL
-                ORDER BY so.generated_at DESC LIMIT 8`) || [];
-            streamers = rows.map(r => ({ name: String(r.username).slice(0, 120), text: String(r.ov || '').replace(/\s+/g, ' ').slice(0, 180) }));
-        } catch { /* */ }
+        // ── Recent VOD AI overviews + streamer AI overviews ──
         let vods = [];
         try {
             // VODs live in OpenVibe.Media; overviews live in Live's vod_ai_state.
@@ -149,6 +141,23 @@ async function _generate() {
                 .map(async v => ({ name: String(v.title || '').slice(0, 60), text: String((db.getVodAiState && (await db.getVodAiState(v.id))?.ai_overview_short) || v.ai_overview_short || '').replace(/\s+/g, ' ').slice(0, 140) }))))
                 .filter(v => v.text.trim().length > 1);
         } catch { /* */ }
+        // Each streamer's overview as the channel page shows it (media-proxy/hidden-streams.js overviewShown): none while
+        // it may tell of a stream that is hidden now, or when the streamer hid it; a failed read sends none. Read after the
+        // other inputs, so a stream made private while those were answering counts; hidden ones do not use up the eight.
+        const hidden = require('../media-proxy/hidden-streams');
+        const shownText = async (rows) => {
+            const shown = await Promise.all(rows.map(r => hidden.overviewShown(r.id).catch(() => null)));
+            return rows.map((r, i) => ({ id: r.id, name: String(r.username).slice(0, 120), text: String((shown[i] && (shown[i].overview_short || shown[i].overview)) || '').replace(/\s+/g, ' ').slice(0, 180) }))
+                .filter(s => s.text.trim());
+        };
+        let streamers = [];
+        try {
+            const rows = await db.all(`SELECT u.id, u.username
+                FROM streamer_overviews so JOIN users u ON so.user_id = u.id
+                WHERE COALESCE(u.is_banned,0)=0 AND COALESCE(u.is_test,0)=0 AND so.overview IS NOT NULL
+                ORDER BY so.generated_at DESC LIMIT 24`) || [];
+            streamers = (await shownText(rows)).slice(0, 8);
+        } catch { streamers = []; }
 
         // Recheck authority last, after the other inputs, so retracting a take while those
         // reads are in flight never sends its title. Keep the existing AI input shape.
@@ -156,6 +165,11 @@ async function _generate() {
             const titles = await require('../rundown/read').sloganTakeTitles();
             if (titles.length) global = [global.slice(0, 1480), 'Public Rundown takes: ' + titles.join(' · ')].filter(Boolean).join('\n');
         } catch { /* Public take context is optional. */ }
+        // The take titles wait on Media too: a recording made private meanwhile dropped its owner's kept answer
+        // (hidden-streams.js forgetRecording), so the overviews chosen above are read once more right before the send
+        // (kept answers make it cheap), and one withheld now is left out.
+        try { streamers = streamers.length ? await shownText(streamers) : []; } catch { streamers = []; }
+        streamers = streamers.map(({ name, text }) => ({ name, text }));
 
         const parsed = await aiService.structured('live.hero.slogans', {
             global: String(global || '').slice(0, 4000), users, streamers, vods,

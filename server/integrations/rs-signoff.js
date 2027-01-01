@@ -34,6 +34,7 @@ const GAVE_UP = 'RobotStreamer still shows you live. Signing off again did not h
 
 const jobs = new Map();    // robot id → the check in progress
 const notes = new Map();   // user id → { text, robotId }: what the streamer's RobotStreamer row says
+const writes = new Set();  // the end's writes to the slot's row on their way (settled() waits for them)
 
 const log = (robotId, line) => console.log(`[RS Sign-off ${robotId}]`, line);
 const relayParts = () => require('./rs-passthrough-relay')._internals;
@@ -130,11 +131,26 @@ function setNote(job, text) {
     if (text) notes.set(String(job.userId), { text, robotId: job.robotId }); else notes.delete(String(job.userId));
 }
 
+/** A write of the end to the slot's row, kept until it is done: the shutdown waits for it before the database closes. */
+function keep(write) {
+    let p;
+    try { p = Promise.resolve(write()).catch(() => {}); } catch { return Promise.resolve(); }
+    writes.add(p);
+    p.finally(() => writes.delete(p));
+    return p;
+}
+/** The end of a passthrough on its slot's row (also from rs-passthrough-relay stopAll(): the next Live looks). */
+function markEnded(integrationId, atMs) {
+    return keep(() => require('../db/database').markRobotStreamerEnded(integrationId, atMs));
+}
+/** Resolves once every end write begun so far is done (or failed): called before the database closes. */
+function settled() { return Promise.all([...writes]).then(() => {}); }
+
 /** Done with this end: nothing more to look at after a restart either (a newer end stays on the row). */
 async function finish(job, note = null) {
     if (jobs.get(job.robotId) === job) jobs.delete(job.robotId);
     setNote(job, note);
-    if (job.integrationId) await require('../db/database').clearRobotStreamerEnded(job.integrationId, job.endedAt).catch(() => {});
+    if (job.integrationId) await keep(() => require('../db/database').clearRobotStreamerEnded(job.integrationId, job.endedAt));
 }
 /** Ended by a go-live (or by this robot being wanted again): its end stays on the row, the new passthrough's end follows. */
 function drop(job) { if (jobs.get(job.robotId) === job) jobs.delete(job.robotId); setNote(job, null); }
@@ -220,7 +236,7 @@ function start({ robotId, token, integrationId = null, userId = null, endedAt = 
 function ended(session) {
     if (!enabled() || !session.robotId || !session.token) return null;
     const endedAt = Date.now();
-    if (session.integrationId) require('../db/database').markRobotStreamerEnded(session.integrationId, endedAt).catch(() => {});
+    if (session.integrationId) markEnded(session.integrationId, endedAt);
     return start({ ...session, endedAt });
 }
 
@@ -256,4 +272,4 @@ function noteFor(userId) { return notes.get(String(userId))?.text || null; }
 /** Is an end of this user's still being looked at? Their page asks on for that long: a note may come late. */
 function pendingFor(userId) { return [...jobs.values()].some((j) => j.userId != null && String(j.userId) === String(userId)); }
 
-module.exports = { start, ended, cancel, resume, noteFor, pendingFor, robotState, times, jobs, notes, STILL, GAVE_UP };
+module.exports = { start, ended, cancel, resume, markEnded, settled, noteFor, pendingFor, robotState, times, jobs, notes, STILL, GAVE_UP };
