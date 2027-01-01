@@ -107,7 +107,8 @@ transaction): a stream left wider than its sheet (by an older release, or a shee
 down to it, and a stream that already matches, or is narrower, is left as it is. When that check fails the save is
 refused and nothing moves.
 The viewers already watching a stream the sheet narrowed are closed once the sheet's write commits, and the share's
-viewers are asked again after its answer.
+viewers are asked again after its answer. A write that rolls back closes nobody, also when the stream's row could not
+be read back after it.
 
 Without a ticket a private stream's page answers `404` and the socket refuses the join (`4003 View ticket required`).
 There is no other way in.

@@ -15,7 +15,8 @@
  *   - the narrowing commits with the sheet (the sharing system's onAudienceChange hook): a read that fails after the
  *     sheet answered cannot leave it undone, and a narrowing that fails refuses the sheet's write, so neither moves;
  *   - a caller that left before the answer reached them is followed all the same (their removed people's tickets);
- *   - the viewers already watching go once the sheet's write commits, never before it and never when it rolls back.
+ *   - the viewers already watching go once the sheet's write commits, never before it and never when it rolls back,
+ *     also when the stream's row cannot be read back after its write (readback-rollback).
  *
  * Sign-in is stubbed with an x-test-user header (as agent-share-ended-tickets.test.js does); everything after that is
  * production.
@@ -388,6 +389,51 @@ async function check(name, fn) {
                 broadcast.closeAgentViewers = doors.broadcast;
                 whep.closeAgentViewers = doors.whep;
                 privacy.queue = doors.queue;
+            }
+        });
+        await check('readback-rollback: a readback that fails inside the sheet\'s write closes nobody; a narrowing that works closes after its commit', async () => {
+            const broadcast = require('../server/streaming/broadcast-server');
+            const whep = require('../server/streaming/whep-handler');
+            const doors = { broadcast: broadcast.closeAgentViewers, whep: whep.closeAgentViewers, get: db.get };
+            const closes = [];
+            broadcast.closeAgentViewers = (ms, keep) => {
+                closes.push({ ms, inTx: db.getDb().inTransaction(), link: keep({ via: 'link', subject: null }), owner: keep({ via: 'owner', subject: null }) });
+                return 0;
+            };
+            whep.closeAgentViewers = () => 0;
+            try {
+                const p = await make('public');
+                // The stream's row, written, cannot be read back once (service.update's getByManagedStreamId).
+                let failed = 0;
+                db.get = async (sql, params) => {
+                    if (!failed && db.getDb().inTransaction() && /latest_step_status/.test(sql) && /WHERE ms\.id = \?\s*$/.test(sql)
+                        && Array.isArray(params) && Number(params[0]) === p.ms) {
+                        failed++;
+                        throw new Error('readback refused once');
+                    }
+                    return await doors.get(sql, params);
+                };
+                const put = await call('PUT', `/api/v1/agent-stream/${p.id}/share`, { as: ANN, body: { audience: 'link' }, headers: { 'sec-fetch-site': 'same-origin' } });
+                await sharing._followed();
+                db.get = doors.get;
+                assert.strictEqual(failed, 1, 'the readback failed after the row was written');
+                assert.ok(put.status >= 400, `the sheet's write is refused (${put.status})`);
+                assert.strictEqual(await visibilityOf(p), 'public', 'the stream rolled back to public');
+                assert.deepStrictEqual(closes.filter((c) => c.ms === p.ms && !c.link), [], 'and no guest of the still-public stream was disconnected');
+                // Saved again, it narrows: the guests go once the sheet committed, the owner stays.
+                closes.length = 0;
+                const again = await call('PUT', `/api/v1/agent-stream/${p.id}/share`, { as: ANN, body: { audience: 'link' }, headers: { 'sec-fetch-site': 'same-origin' } });
+                await sharing._followed();
+                assert.strictEqual(again.status, 200, JSON.stringify(again.data));
+                assert.strictEqual(await visibilityOf(p), 'unlisted');
+                const mine = closes.filter((c) => c.ms === p.ms);
+                assert.ok(mine.length >= 1, 'the narrowing closed the stream\'s guests');
+                assert.ok(mine.every((c) => !c.inTx), 'only after the sheet\'s transaction committed');
+                assert.ok(mine.every((c) => !c.link && c.owner), 'the link\'s viewers go, the owner\'s stay');
+            } finally {
+                db.get = doors.get;
+                broadcast.closeAgentViewers = doors.broadcast;
+                whep.closeAgentViewers = doors.whep;
             }
         });
         await check('a refused Share sheet write changes nothing', async () => {

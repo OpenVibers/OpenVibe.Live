@@ -325,16 +325,19 @@ async function update(row, { set = {}, event = null, expireGuestViews = false })
     // And the guests already watching go too: their sockets and WHEP sessions, not only their next join (./viewers).
     // A row that cannot be read back counts as not public. A change made inside a caller's transaction (the Share
     // sheet's, service.followShareAudience) closes them once that commits: closed before, a guest joining again in
-    // between still found the old row and its ticket running, and stayed; a write rolled back closes nobody.
-    let next;
-    try { next = await getByManagedStreamId(row.managed_stream_id); } catch (err) {
-        if (expireGuestViews) require('./viewers').closeGuests(row.managed_stream_id, null);
-        throw err;
-    }
-    if (expireGuestViews) {
+    // between still found the old row and its ticket running, and stayed; a write rolled back closes nobody, and that
+    // holds for a readback that fails too (its throw rolls the caller's transaction back, so the stream is unchanged).
+    const closeGuests = (next) => {
+        if (!expireGuestViews) return;
         const close = () => require('./viewers').closeGuests(row.managed_stream_id, next);
         if (db.getDb().inTransaction()) db.getDb().afterCommit(close); else close();
+    };
+    let next;
+    try { next = await getByManagedStreamId(row.managed_stream_id); } catch (err) {
+        closeGuests(null);
+        throw err;
     }
+    closeGuests(next);
     return next;
 }
 
