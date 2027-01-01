@@ -1661,6 +1661,10 @@ async function initWebRTC(stream, options = {}) {
         const _takeBackSfuViewer = () => {
             const held = player && player._sfuResume;
             if (!_takeBackDue() || held.ws === player.ws) return false;
+            // A cleared watchSent armed the open handler's fallback. Only the take-back
+            // (or its refusal) should decide whether this connected transport needs a watch.
+            _watchOnWelcome = false;
+            if (_viewerRewatchTimer) { clearTimeout(_viewerRewatchTimer); _viewerRewatchTimer = null; }
             held.ws = player.ws;
             if (sendPlayerSignal({ type: 'sfu-viewer-resume', transportId: held.transportId, key: held.key })) return true;
             // The ask could not go (the socket is backed up or closing): no answer will come, so watch again now.
@@ -1895,13 +1899,13 @@ async function initWebRTC(stream, options = {}) {
                             hint: 'If this takes a while, the live feed may still be warming up on the server.',
                             showDiagnostics: true,
                         });
+                        _takeBackSfuViewer();
                         // The server sends this as it starts listening, so the open handler's ask goes now. A studio
                         // that is connected said 'broadcaster-ready' first and that ask already went: never a second.
                         if (_watchOnWelcome) {
                             _watchOnWelcome = false;
                             if (_viewerRewatchTimer && !_watchedJustNow(2000)) scheduleViewerRewatch(0);
                         }
-                        _takeBackSfuViewer();
                         break;
                     case 'sfu-viewer-resumed':
                         // The answer to the take-back: kept, the picture never stopped; not kept, watch again as today.
@@ -4204,17 +4208,17 @@ function _dvrPreviewPaint(clientX, fingerY) {
         const lo = Math.max(box.left, wrapRect.left) - wrapRect.left + half;
         const hi = Math.min(box.right, wrapRect.right) - wrapRect.left - half;
         prev.style.left = `${Math.max(lo, Math.min(clientX - wrapRect.left, Math.max(lo, hi)))}px`;
-        if (dvrState.previewFingerY == null) return true;
+        const r = prev.getBoundingClientRect();
+        if (dvrState.previewFingerY == null) return r.top >= box.top + 2;
         // A finger covers the bar under it, and a fingertip is about 44 px across: the card ends 24 px above where it
         // touches, and fits in the player above that.
-        const r = prev.getBoundingClientRect();
         const raise = Math.max(0, r.bottom - (dvrState.previewFingerY - 24));
         if (raise) prev.style.bottom = `calc(100% + ${8 + Math.ceil(raise)}px)`;
         return r.top - raise >= box.top + 2;
     };
     prev.classList.remove('is-small', 'is-tight');
     prev.hidden = false;
-    // A phone's player is short: a smaller picture, else the time alone, rather than a card cut off by the player's top.
+    // A short player: a smaller picture, else the time alone, rather than a card cut off by the player's top.
     if (!place()) { prev.classList.add('is-small'); if (!place()) { prev.classList.replace('is-small', 'is-tight'); place(); } }
     const thumb = prev.querySelector('.dvr-preview-thumb');
     if (thumb && cell && cell.url) {
