@@ -154,10 +154,16 @@ let server;
     oauth.getValidAccessToken = realToken;
     quiet('  ✓ the slot\'s linked account is the one on the tab\'s destinations');
 
-    assert.deepStrictEqual((await db.getRestreamDestinationsByUserId(userId)).map((r) => JSON.stringify(r)).sort(), rowsBefore, 'Live\'s rows: not written');
+    // Live's rows keep only Live's own switches as the tab last set them, for the way back (destinations.js saveOwn); what is
+    // OpenRestream's (name, address, key, on, quality) is never written there.
+    const OWN = ['channel_url', 'chat_relay', 'keep_title', 'page_error', 'powerchat_relay', 'powerchat_count_views', 'connection_id', 'updated_at', 'revision'];
+    const without = (r) => JSON.stringify(Object.entries(typeof r === 'string' ? JSON.parse(r) : r).filter(([k]) => !OWN.includes(k)));
+    assert.deepStrictEqual((await db.getRestreamDestinationsByUserId(userId)).map(without).sort(), rowsBefore.map(without).sort(), 'Live\'s rows: nothing of OpenRestream\'s written');
 
     // Somebody on Live: PowerChat reads Live's row, as before.
     process.env.LIVE_RESTREAM_BY = 'live';
+    assert.strictEqual(await pc.destRelayEnabled(ids.kick, userId), true, 'back on Live: as the person last set it in the tab');
+    await db.run('UPDATE restream_destinations SET powerchat_relay = 0 WHERE id = ?', [ids.kick]);
     assert.strictEqual(await pc.destRelayEnabled(ids.kick, userId), false, 'on Live: Live\'s row (PowerChat relay off)');
     assert.strictEqual(await pc.destRelayEnabled(ids.kick), false, 'no person named: Live\'s row');
     quiet('  ✓ a person on Live: Live\'s rows, as before');

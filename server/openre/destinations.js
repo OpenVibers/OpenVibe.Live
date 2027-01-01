@@ -8,12 +8,14 @@
  * below. Both answer Live's row shape, so restream-routes.js sanitizeDest and the pages see no difference:
  *   id               the number a page names it by (openre_destination_refs): the Live row it was moved from when
  *                    exactly one matches (same slot, platform, name, address, the key's last four), else a new number
- *                    from restream_destinations' own sequence. Nothing else reads Live's old rows.
+ *                    from restream_destinations' own sequence.
  *   stream_key       only its last four: OpenRestream never gives a key back (a key is write-only there).
  *   Live's own       the chat relay switch and channel, keep the title, PowerChat's switches and the linked account
- *                    stay in the ref row: they are features of Live, not of OpenRestream. Their readers read them
- *                    through forUser too (the chat relay, keep the title, the linked account) or ownOf (PowerChat),
- *                    so what the tab saves is what they act on.
+ *                    stay in the ref row: they are features of Live, not of OpenRestream. A change of them is written to
+ *                    the Live row of the same number too (when there is one), so the way back (move.js look(), or
+ *                    LIVE_RESTREAM_BY set back) finds them as the person last set them. Their readers read them through
+ *                    forUser() (the chat relay, keep the title, the linked account) or ownOf() (PowerChat), never from
+ *                    Live's rows alone, so what the tab saves is what they act on.
  * statusOf(stream) is restream-manager getStreamStatus for the stream's outputs there; start() hands the stream's one
  * feed over first (live-feed.js) when it is not yet, so a destination turned on during a stream goes live. A Start
  * pressed while the feed still waits (the studio's first producer) is sent once it is up (live-feed.js whenFed); one
@@ -114,7 +116,13 @@ function split(fields) {
 }
 async function saveOwn(ref, own) {
     const keys = Object.keys(own);
-    if (keys.length) await db.run(`UPDATE openre_destination_refs SET ${keys.map((k) => `${k} = ?`).join(', ')} WHERE id = ?`, [...keys.map((k) => own[k]), ref.id]);
+    if (!keys.length) return;
+    const set = keys.map((k) => `${k} = ?`).join(', ');
+    const values = keys.map((k) => own[k]);
+    await db.run(`UPDATE openre_destination_refs SET ${set} WHERE id = ?`, [...values, ref.id]);
+    // The Live row it was moved from: the same number, the same person (a number made here has no row there).
+    await db.run(`UPDATE restream_destinations SET ${set}, updated_at = ov_now(), revision = revision + 1 WHERE id = ? AND user_id = ?`,
+        [...values, ref.id, ref.user_id]);
 }
 
 // Output id → the attempt number Live's pages order runs by (restream-manager's own counter: one order per boot).
@@ -152,8 +160,14 @@ function storeFor(userId, subject) {
         }
         return rows;
     };
+    const refById = (id) => db.get('SELECT * FROM openre_destination_refs WHERE id = ? AND user_id = ?', [Number(id), userId]);
     const find = async (id) => {
-        const ref = await db.get('SELECT * FROM openre_destination_refs WHERE id = ? AND user_id = ?', [Number(id), userId]);
+        let ref = await refById(id);
+        if (!ref) {
+            // Just moved, and the tab was open from before: its numbers are made from Live's rows on first sight.
+            for (const s of await db.getManagedStreamsByUserId(userId) || []) await bySlot(s.id);
+            ref = await refById(id);
+        }
         if (!ref) return null;
         // Not there (removed on openre.stream): not found. The ref stays: a number is never given to another destination.
         return (await bySlot(ref.managed_stream_id)).find((x) => x.ref.openre_id === ref.openre_id) || null;
@@ -219,8 +233,11 @@ function storeFor(userId, subject) {
             forgetRows(userId);
         },
         clearCooldown: async () => {},   // OpenRestream lifts it itself on a Start (outputs.startDestination)
-        setPageError: async (dest, text) => db.run('UPDATE openre_destination_refs SET page_error = ? WHERE id = ? AND user_id = ?',
-            [text == null ? null : String(text).slice(0, 300), dest.id, userId]),
+        async setPageError(dest, text) {
+            const words = text == null ? null : String(text).slice(0, 300);
+            await db.run('UPDATE openre_destination_refs SET page_error = ? WHERE id = ? AND user_id = ?', [words, dest.id, userId]);
+            await db.run('UPDATE restream_destinations SET page_error = ? WHERE id = ? AND user_id = ?', [words, dest.id, userId]);   // as saveOwn
+        },
         /** Start: the stream's feed first (it may not have been handed over: nothing was on), then this output. */
         async start(dest, stream) {
             const hit = await find(dest.id);
@@ -301,13 +318,14 @@ async function forUser(userId) {
  * Live's own switches of one of this person's destinations (chat relay and channel, keep the title, PowerChat's two,
  * the linked account), without asking OpenRestream: the ref row for a person on it, else Live's row. The ones the
  * Restream tab wrote, for the readers that check a switch often (PowerChat for every relayed line and viewer count).
- * No person named: Live's row, as before.
+ * No person named: the destination's own person decides (a number is one destination's on both sides).
  */
 async function ownOf(userId, destId) {
-    if (userId != null && await openreSubject(userId)) {
-        return db.get('SELECT * FROM openre_destination_refs WHERE id = ? AND user_id = ?', [Number(destId), Number(userId)]);
-    }
-    return db.get('SELECT * FROM restream_destinations WHERE id = ?', [Number(destId)]);
+    const id = Number(destId);
+    if (!Number.isSafeInteger(id) || id < 1) return null;
+    const who = userId != null ? Number(userId) : Number((await db.get('SELECT user_id FROM openre_destination_refs WHERE id = ?', [id]))?.user_id) || null;
+    if (who && await openreSubject(who)) return await db.get('SELECT * FROM openre_destination_refs WHERE id = ? AND user_id = ?', [id, who]) || null;
+    return db.get('SELECT * FROM restream_destinations WHERE id = ?', [id]);
 }
 
 /** A slot's destinations for the public reads (viewer counts): Live's rows, or the person's there, kept a moment. */
@@ -337,4 +355,4 @@ async function channelView(userId, liveStreams = []) {
     return { by: 'openre', rows, statuses };
 }
 
-module.exports = { forUser, ownOf, slotRows, channelView, live, settings, _defs: defs, _seen: seen };
+module.exports = { forUser, ownOf, slotRows, channelView, live, settings, sameRow, _defs: defs, _seen: seen };

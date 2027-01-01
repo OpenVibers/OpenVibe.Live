@@ -2661,9 +2661,12 @@ class RestreamManager extends EventEmitter {
      * is restreamed by Live as before.
      */
     async _fedToOpenre(streamId, userId, run) {
+        const move = require('../openre/move');
+        await move.settled(userId);   // its owner is being moved: the way they restream is known once that is done
         if (await require('../openre/restream-by').restreamBy(userId) !== 'openre') return false;
         if (run && run.cancelled) return true;   // the stream ended meanwhile: nothing starts, here or there
         const r = await require('../openre/live-feed').start(streamId);
+        move.watch(streamId, userId, r);   // a moved person's first streams: the same destinations live, or back to Live
         if (r !== null) return true;
         console.log(`[Restream] stream ${streamId} cannot be handed to OpenRe.Stream (no feed it takes); Live restreams it`);
         return false;

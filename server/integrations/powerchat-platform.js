@@ -171,7 +171,7 @@ async function destRelayEnabled(destId, userId = null) {
     if (!destId) return true;
     try {
         const d = await require('../openre/destinations').ownOf(userId, destId);
-        return !d || d.powerchat_relay !== 0;
+        return !d || Number(d.powerchat_relay) !== 0;
     } catch { return true; }
 }
 
@@ -465,7 +465,7 @@ async function totalViewersForStream(s) {
         for (const b of ext.breakdown || []) {
             if (!b.count) continue;
             const d = b.destId ? await require('../openre/destinations').ownOf(s.user_id, b.destId) : null;
-            if (d && d.powerchat_count_views === 0) continue;
+            if (d && Number(d.powerchat_count_views) === 0) continue;
             total += b.count;
         }
     } catch { /* restream manager unavailable — OpenVibe count only */ }

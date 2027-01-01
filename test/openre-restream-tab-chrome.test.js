@@ -133,7 +133,7 @@ window.drawn = (async () => { await _wsLoadRestreamDests(${slotId}); await loadR
         manager.sessions.clear();
 
         // After: moved to OpenRestream; the same runs are its outputs of the stream's feed.
-        await ore.move(slotId);
+        await ore.move(slotId, { failures: true });
         process.env.LIVE_RESTREAM_BY = 'person';
         await db.run("UPDATE users SET restream_by = 'openre' WHERE id = 901");
         const there = (platform, name) => [...ore.dests.values()].find((d) => d.platform === platform && d.name === name).id;

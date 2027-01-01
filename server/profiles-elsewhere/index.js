@@ -204,8 +204,8 @@ function check({ site: name, field, value }) {
 }
 
 /**
- * A title the streamer saved on OpenVibe, to each other site switched on for the slot (restream_destinations
- * keep_title, off to begin with). by: who set it. Only the slot's owner's own title (theirs, or their Auto title)
+ * A title the streamer saved on OpenVibe, to each other site switched on for the slot (the destination's
+ * keep_title, off to begin with; on OpenRestream for a person restreaming there: server/openre/destinations.js). by: who set it. Only the slot's owner's own title (theirs, or their Auto title)
  * goes there: staff who edit someone's slot change it on OpenVibe, never on the streamer's account elsewhere, which
  * the page editor does not let them change either. Each site alone: its result is written on its own row (page_error, null when it
  * took it), and one failing stops no other.
