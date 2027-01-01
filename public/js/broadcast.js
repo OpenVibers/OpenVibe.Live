@@ -4747,7 +4747,7 @@ async function stopRestreamDest(destId) {
 let _lastRestreamStatuses = {};
 /** streamId → server-side RobotStreamer passthrough status (null when no relay session). */
 let _lastRsServerStatuses = {};
-let _rsSignoffNote = null, _rsSignoffTimer = null;
+let _rsSignoffNote = null, _rsSignoffPending = false, _rsSignoffTimer = null;
 /** streamId → its slot (null for none), from the same answer; null when the server sent none. */
 let _lastRestreamSlots = null;
 /** Server clock minus this browser's, so retry countdowns follow the server's clock. */
@@ -4880,6 +4880,7 @@ async function pollRestreamStatus() {
         if (action === _rsServerActionVersion) {
             _lastRsServerStatuses = data.robotstreamer || {};
             _rsSignoffNote = typeof data.robotstreamer_signoff === 'string' ? data.robotstreamer_signoff : null;
+            _rsSignoffPending = data.robotstreamer_signoff_pending === true;
             const streamId = rsServerStreamIdFor(null);
             if (rsServerPassthrough() && streamId) showRsServerState(streamId, _lastRsServerStatuses[streamId]);
         }
@@ -4977,7 +4978,7 @@ function rsSignoffLine() {
 
 /**
  * After the last stream ended the status poll stops; RobotStreamer is looked at 2.5 minutes later. So ask again every
- * 30 s for 3 minutes, and on while the server has something to say (2 hours at most).
+ * 30 s for 3 minutes, and on while the server still looks or has something to say (2 hours at most).
  */
 function followRsSignoff(n = 0) {
     clearTimeout(_rsSignoffTimer);
@@ -4985,7 +4986,7 @@ function followRsSignoff(n = 0) {
     _rsSignoffTimer = setTimeout(async () => {
         if (isStreaming()) return;
         await pollRestreamStatus();
-        if (n < 6 || _rsSignoffNote) followRsSignoff(n + 1);
+        if (n < 6 || _rsSignoffPending || _rsSignoffNote) followRsSignoff(n + 1);
     }, 30000);
 }
 

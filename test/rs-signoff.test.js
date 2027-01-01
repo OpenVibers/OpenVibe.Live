@@ -239,7 +239,10 @@ async function until(what, fn, ms = 15000) {
             const real = db.robotStreamerRobotWanted; let asked = 0;
             db.robotStreamerRobotWanted = async (id) => { if (++asked === 2) throw new Error('no answer'); return real(id); };
             const job = signoff.start(before('51'));
+            assert.equal(signoff.pendingFor(901), true, 'the page is told that the end is still looked at');
+            assert.equal(signoff.pendingFor(902), false, 'and nobody else is');
             await job.done;
+            assert.equal(signoff.pendingFor(901), false, 'done: the page may stop asking');
             db.robotStreamerRobotWanted = real;
             assert.ok(asked >= 4, `asked again after no answer (${asked})`);
             assert.equal(job.tries, 1); assert.equal(fake.robot.online, false, 'freed all the same');
