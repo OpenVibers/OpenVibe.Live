@@ -433,7 +433,7 @@ async function check(name, fn) {
             assert.strictEqual(frame.style.height, undefined, 'the overlay fills its slot; it is not a card to resize');
             assert.strictEqual(sized && sized.mode, 'overlay');
             await send({ type: 'ov-bot-size', robot_id: 'rob_sim123', mode: 'overlay', height: 390, hit: [] });
-            assert.strictEqual(frame.style.clipPath, '', 'no boxes: no clip rather than a frame that swallows the video');
+            assert.strictEqual(frame.style.clipPath, 'path("M0 0 Z")', 'no boxes: nothing to press, so the frame keeps a zero-area clip instead of swallowing the video');
             await send({ type: 'ov-bot-size', robot_id: 'rob_sim123', mode: 'panel', height: 500 });
             assert.strictEqual(frame.style.clipPath, '', 'the full panel is a normal card again');
             await send({ type: 'ov-bot-open-panel', robot_id: 'rob_sim123' });

@@ -8,6 +8,7 @@ const http = require('http');
 // connect time (no second DNS resolution to rebind), on every redirect, and — through a loopback
 // proxy set in yt-dlp's environment — on the connections yt-dlp and ffmpeg make themselves.
 const egress = require('../net/egress');
+const { publicMediaRequest } = require('../web/serializers');
 async function assertFetchableUrl(url) {
     try { await egress.assertPublicUrl(url); }
     catch (e) {
@@ -742,7 +743,7 @@ class MediaQueue {
     async getState(streamerId) {
         // This state is public (GET /api/media/channel/:username) and broadcast to every viewer in
         // chat. Server file paths and raw yt-dlp errors are not viewer information; nothing renders them.
-        const publicRow = (r) => { if (!r) return r; const { file_path, last_error, ...rest } = r; void file_path; return { ...rest, failed: !!last_error }; };
+        const publicRow = publicMediaRequest;
         const state = {
             settings: await this.getSettings(streamerId),
             now_playing: publicRow(await db.getActiveMediaRequestByStreamer(streamerId)),
@@ -940,7 +941,8 @@ class MediaQueue {
 
     async broadcastNowPlaying(streamerId, request) {
         try {
-            const nowPlaying = request && { ...request };
+            // Every viewer in chat gets this frame: the same public shape as getState.
+            const nowPlaying = publicMediaRequest(request);
             await attachRequesterNames([nowPlaying]);
             await this.broadcast(streamerId, {
                 type: 'media_now_playing',
