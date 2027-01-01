@@ -1987,8 +1987,8 @@ router.get('/channel/:username/resolve/:ref', optionalAuth, async (req, res) => 
         // Resolve the ref to a managed stream
         const managed = await db.getManagedStreamByIdOrSlug(channel.user_id, ref);
         if (!managed) return res.status(404).json({ error: 'Managed stream not found' });
-        // An unlisted slot answers its streamer (or staff), or a ref that opens it: its name, or its number while it has
-        // none. Its number counts up, so answering by it would tell the name (and the live stream) to anyone counting.
+        // An unlisted slot answers its streamer (or staff), or a ref that opens it: its name. Its number counts up, so
+        // answering by it would tell the name (and the live stream) to anyone counting.
         if (managed.unlisted
             && !(req.user && (Number(req.user.id) === Number(managed.user_id) || require('../auth/permissions').isStaff(req.user)))
             && !db.unlistedSlotOpens(managed, ref)) {

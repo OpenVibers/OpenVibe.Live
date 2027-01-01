@@ -5,7 +5,8 @@
 //   - a named unlisted slot's stream joins with its name (&slot=<name>), and for its streamer and staff, never by the
 //     number alone (signed out or another account);
 //   - a session kept unlisted after its slot was deleted (migration 0079) joins for its streamer and staff only;
-//   - a listed stream, and an unlisted slot with no name yet, join by the number as before;
+//   - a listed stream joins by the number as before; an unlisted slot with no name yet (made so before the save named
+//     it) joins for its streamer and staff only, as its number counts up;
 //   - an agent stream is still decided by its view ticket alone (a ticket holder is neither streamer nor staff);
 //   - the links handed out name the slot: the channel read's stream carries the name the player and the PIP add, and the
 //     page's public playback offer (whose viewer address carries only streamId and role) is not made for a stream that
@@ -79,12 +80,17 @@ function fakeSocket() {
     assert.strictEqual(await join(sid, { as: ann }), 'joins', 'its streamer joins by the number');
     assert.strictEqual(await join(sid, { as: staff }), 'joins', 'and staff');
 
-    // Listed, and unlisted before it had a name: the number joins, as before.
+    // Listed: the number joins, as before. Unlisted before it had a name: its number counts up, so a stranger does not.
     const openSid = await live(bob, await slot(bob, `open${run}`, 'Open'), 'Open stream');
     assert.strictEqual(await join(openSid), 'joins', 'a listed stream joins by its number');
     const unnamed = await slot(ann, null, 'Old room', { unlisted: true });
     const unnamedSid = await live(ann, unnamed, 'Old room stream');
-    assert.strictEqual(await join(unnamedSid), 'joins', 'an unlisted slot with no name yet joins by its number, its only link');
+    for (const as of [null, bob]) {
+        assert.strictEqual(await join(unnamedSid, { as }), 4004, `${as ? 'another account' : 'signed out'}: an unlisted slot with no name does not join by its number`);
+        assert.strictEqual(await join(unnamedSid, { as, q: `&slot=${unnamed}` }), 4004, 'nor with the slot\'s number');
+    }
+    assert.strictEqual(await join(unnamedSid, { as: ann }), 'joins', 'its streamer joins it');
+    assert.strictEqual(await join(unnamedSid, { as: staff }), 'joins', 'and staff');
 
     // A session kept unlisted when its slot went.
     const keptSid = await live(ann, null, 'Gone room stream');
