@@ -11,7 +11,9 @@
  *   - a game with keys, upright: a 190 px strip right under the picture, above chat; the picture keeps its place and
  *     size, all of it in view and none of it under a key; a held key with a moving thumb scrolls nothing; chat's box
  *     takes the focus and the strip folds; the next visit holds the strip from the start (no shift), and a kept strip
- *     the frame does not confirm goes;
+ *     the frame does not confirm goes; the frame saying it again writes nothing more to storage;
+ *   - the same, in full screen (the player fills the screen; the strip is outside it): the frame keeps to the picture
+ *     and every key stays on the screen, over the picture, as before the strip; out of full screen the strip is back;
  *   - on its side and on a computer the same game changes nothing.
  * OV_STAGE_KEYS_SHOTS=<dir> saves the pictures (live-*.png).
  */
@@ -52,14 +54,16 @@ window.WebSocket=class{constructor(){}send(){}close(){}};
 const realSet=setTimeout.bind(window); let keysTimer=null;
 window.setTimeout=(fn,ms,...a)=>{if(ms===15000){keysTimer=fn;return realSet(()=>{},2147483647);}return realSet(fn,ms,...a);};
 window.advanceKeys=()=>{const f=keysTimer;keysTimer=null;if(f)f();return !!f;};
-window.held=[];window.spoofs=0;
-addEventListener('message',e=>{const d=e.data||{};if(d.type==='fixture-pad'&&e.origin==='${bot}')window.pad=d;if(d.type==='fixture-held'&&e.origin==='${bot}')held.push(d.key);if(d.type==='fixture-spoof-done')spoofs++;});
+window.held=[];window.spoofs=0;window.keyWrites=0;window.againDone=0;
+{const set=Storage.prototype.setItem;Storage.prototype.setItem=function(k,v){if(k==='ov:live:bot-keys:${ROBOT}')keyWrites++;return set.call(this,k,v);};}
+addEventListener('message',e=>{const d=e.data||{};if(d.type==='fixture-pad'&&e.origin==='${bot}')window.pad=d;if(d.type==='fixture-held'&&e.origin==='${bot}')held.push(d.key);if(d.type==='fixture-spoof-done')spoofs++;if(d.type==='fixture-again-done'&&e.origin==='${bot}')againDone++;});
+window.sayAgain=()=>document.querySelector('#ch-bot-overlay-slot iframe').contentWindow.postMessage({type:'fixture-keys-again'},'${bot}');
 window.facts=()=>{const R=(s)=>{const el=document.querySelector(s);if(!el)return null;const r=el.getBoundingClientRect();return {top:r.top,bottom:r.bottom,left:r.left,right:r.right,width:r.width,height:r.height};};
  const pg=document.getElementById('page-channel'),fr=document.querySelector('#ch-bot-overlay-slot iframe'),vc=document.getElementById('video-container'),cs=getComputedStyle(vc);
  return {video:R('#video-container'),canvas:R('#video-canvas'),frame:fr?R('#ch-bot-overlay-slot iframe'):null,room:R('.ch-bot-keys-room'),chat:R('#chat-sidebar'),input:R('#chat-input'),
   keys:pg.classList.contains('ch-bot-keys'),typing:pg.classList.contains('ch-bot-typing'),overflow:cs.overflow,clip:cs.clipPath,mode:_applyBotEmbed.mode,
   scrollW:document.documentElement.scrollWidth,innerW:innerWidth,innerH:innerHeight,scrollY:scrollY,layoutScroll:document.querySelector('.stream-layout').scrollTop,
-  shifts:window.shifts,pad:window.pad||null,held:window.held.slice(),kept:localStorage.getItem('ov:live:bot-keys:${ROBOT}')};};
+  shifts:window.shifts,pad:window.pad||null,writes:window.keyWrites,full:document.fullscreenElement===vc,held:window.held.slice(),kept:localStorage.getItem('ov:live:bot-keys:${ROBOT}')};};
 </script><script src="/bot-embed.js"></script><script>${apply}
 document.getElementById('ch-live-area').style.display='';
 for(const el of document.querySelectorAll('#video-container .video-placeholder,#stream-switch-overlay'))el.style.display='none';
@@ -92,6 +96,7 @@ let rect=null;
 function report(){const ks=keys?[...document.querySelectorAll('.k')].map(box):[];say({type:'ov-bot-size',mode:'overlay',hit:ks});parent.postMessage({type:'fixture-pad',keys:ks,rect,h:innerHeight},P);}
 addEventListener('message',(e)=>{if(e.source!==parent||e.origin!==P)return;const d=e.data||{};
  if(d.type==='ov-bot-theme')for(const [k,v] of Object.entries(d.tokens||{}))document.documentElement.style.setProperty(k,v);
+ if(d.type==='fixture-keys-again'&&keys){for(let i=0;i<5;i++)say({type:'ov-bot-keys',keys:true});parent.postMessage({type:'fixture-again-done'},P);}
  if(d.type==='ov-bot-video'&&d.rect){rect=d.rect;Object.assign(game.style,{left:rect.x+'px',top:rect.y+'px',width:rect.w+'px',height:rect.h+'px'});game.hidden=false;report();}});
 pad.addEventListener('pointerdown',(e)=>{const b=e.target.closest('.k');if(!b)return;b.classList.add('is-down');parent.postMessage({type:'fixture-held',key:b.dataset.k},P);});
 addEventListener('pointerup',()=>{for(const b of document.querySelectorAll('.is-down'))b.classList.remove('is-down');});
@@ -219,6 +224,38 @@ const touch = (p, type, x, y) => p.send('Input.dispatchTouchEvent', { type, touc
             await p.evaluate("document.getElementById('chat-input').blur()");
             assert.equal((await p.evaluate('facts()')).room.height, 190, `${name}: the strip comes back`);
 
+            // The frame says the same again: nothing more is written to storage (it is synchronous).
+            assert.equal((await p.evaluate('facts()')).writes, 1, `${name}: the first answer is kept once`);
+            await p.evaluate('sayAgain()');
+            await h.eventually(async () => assert.equal(await p.evaluate('againDone'), 1), { timeout: 5000, every: 25 });
+            await p.evaluate('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
+            assert.equal((await p.evaluate('facts()')).writes, 1, `${name}: the same answer again writes nothing`);
+
+            // Full screen (the player's button: the video container itself): the strip is outside it, so the frame keeps
+            // to the picture and the keys stay over the picture, on the screen, in reach.
+            const fs1 = await p.send('Runtime.evaluate', { expression: "document.getElementById('video-container').requestFullscreen().then(() => true, (e) => String(e))", awaitPromise: true, userGesture: true, returnByValue: true });
+            assert.equal(fs1.result.value, true, `${name}: full screen opens`);
+            const full = await h.eventually(async () => {
+                const g = await p.evaluate('facts()');
+                assert.ok(g.full && Math.abs(g.video.height - g.innerH) <= 1, `${name} full screen: the player fills the screen ${JSON.stringify(g.video)}`);
+                assert.ok(g.pad && Math.abs(g.pad.h - g.frame.height) <= 1 && g.pad.keys.length === 6, `${name} full screen: the frame drew its keys again`);
+                return g;
+            }, { timeout: 5000, every: 25 });
+            assert.ok(full.frame.bottom <= full.innerH + 0.5, `${name} full screen: the frame ends on the screen (${full.frame.bottom} of ${full.innerH})`);
+            near(full.frame.bottom, full.video.bottom, `${name} full screen: the frame ends with the picture`);
+            assert.equal(full.overflow, 'hidden', `${name} full screen: the player keeps its box`);
+            for (const k of full.pad.keys) {
+                const top = full.frame.top + k.y, bottom = top + k.h;
+                assert.ok(top >= 0 && bottom <= full.innerH + 0.5, `${name} full screen: key ${k.k} is on the screen (${top}–${bottom} of ${full.innerH})`);
+            }
+            await shot(p, `${name}-fullscreen`);
+            await p.evaluate('document.exitFullscreen()');
+            await h.eventually(async () => {
+                const g = await p.evaluate('facts()');
+                assert.ok(!g.full && g.room.height === 190, `${name}: out of full screen the strip is back`);
+                near(g.frame.bottom, g.room.bottom, `${name}: and the frame reaches over it again`);
+            }, { timeout: 5000, every: 25 });
+
             // The next visit holds the strip before the frame has said anything: nothing moves while it loads.
             await gotoReady(p, url(theme, 1), { mounted: '#video-container' });
             const early = await p.evaluate('before');
@@ -226,6 +263,7 @@ const touch = (p, type, x, y) => p.send('Input.dispatchTouchEvent', { type, touc
             const again = await framed(p, true);
             for (const k of ['video', 'room', 'chat']) near(again[k].top, early[k].top, `${name} again: ${k} did not move`);
             assert.equal(again.shifts, 0, `${name} again: no layout shift`);
+            assert.equal(again.writes, 1, `${name} again: the frame's first answer renews the kept one, once`);
             // The robot's game no longer takes keys and the frame says nothing: the kept strip goes, and is forgotten.
             await gotoReady(p, url(theme, 0), { mounted: '#video-container' });
             assert.equal((await p.evaluate('before')).room.height, 190, 'kept at first');

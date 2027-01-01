@@ -2342,14 +2342,16 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
    and chat: the frame reaches down over it (the player's box lets it out below only), the picture keeps its place and
    size, and a thumb that slips off a key scrolls nothing. While a field has the focus the strip folds and the frame is cut
    at the picture again, so chat's box keeps its room over the keyboard. On its side, on a computer, and for a portrait
-   stream nothing changes. */
+   stream nothing changes. In full screen the player fills the screen and the strip is outside it: the frame keeps to the
+   picture there and the keys stay at its foot, over the picture, in reach (the frame let out below would put them under
+   the screen's edge). */
 .ch-bot-keys-room { display: none; }
 @media (max-width: 768px) and (orientation: portrait) {
-    #page-channel.ch-is-live.ch-bot-keys .stream-layout:not(.has-vertical-video, .ov-never.ov-never) .ch-bot-overlay-slot { bottom: calc(-1 * var(--ch-bot-keys-h, 190px)); }
-    #page-channel.ch-is-live.ch-bot-keys:not(.ch-bot-typing) .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .stream-main > .video-container {
+    #page-channel.ch-is-live.ch-bot-keys .stream-layout:not(.has-vertical-video, .ov-never.ov-never) .video-container:not(:fullscreen) .ch-bot-overlay-slot { bottom: calc(-1 * var(--ch-bot-keys-h, 190px)); }
+    #page-channel.ch-is-live.ch-bot-keys:not(.ch-bot-typing) .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .stream-main > .video-container:not(:fullscreen) {
         overflow: visible; clip-path: inset(0 0 calc(-1 * var(--ch-bot-keys-h, 190px)) 0); }
     /* The glow behind a picture of another shape stays in the player's box (scale 1.25 × inset 10% = the box). */
-    #page-channel.ch-is-live.ch-bot-keys .stream-layout:not(.has-vertical-video, .ov-never.ov-never) .player-shape-glow { clip-path: inset(10%); }
+    #page-channel.ch-is-live.ch-bot-keys .stream-layout:not(.has-vertical-video, .ov-never.ov-never) .video-container:not(:fullscreen) .player-shape-glow { clip-path: inset(10%); }
     #page-channel.ch-is-live.ch-bot-keys:not(.ch-bot-typing) .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .stream-main > .ch-bot-keys-room {
         display: block; order: 0; flex: none; height: var(--ch-bot-keys-h, 190px); background: var(--bg-primary);
         border-bottom: 1px solid var(--border); touch-action: none; overscroll-behavior: contain; }

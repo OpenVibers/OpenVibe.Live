@@ -3761,6 +3761,11 @@ function _applyBotEmbed(botEmbed, username) {
     function setKeys(room) {
         if (!robotId || _applyBotEmbed.keysFor !== robotId) return;
         clearTimeout(_applyBotEmbed.keysWait);
+        // The frame says it again on every load of its stage: the same answer, once this visit has kept it, writes
+        // nothing (localStorage is synchronous). The first answer of a visit is written even when it is the kept one,
+        // so a game that still takes keys is not forgotten after two weeks.
+        if (room === _applyBotEmbed.keys && _applyBotEmbed.keysSaid) return;
+        _applyBotEmbed.keysSaid = true;
         if (BotEmbed.writeKeys) BotEmbed.writeKeys(window, robotId, room);
         if (room === _applyBotEmbed.keys) return;
         _applyBotEmbed.keys = room;
@@ -3844,6 +3849,7 @@ function _applyBotEmbed(botEmbed, username) {
         if (typeof BotEmbed === 'undefined') return;
         if (_applyBotEmbed.keysFor !== robotId) {
             _applyBotEmbed.keysFor = robotId;
+            _applyBotEmbed.keysSaid = false;
             clearTimeout(_applyBotEmbed.keysWait);
             _applyBotEmbed.keys = robotId && BotEmbed.readKeys ? BotEmbed.readKeys(window, robotId) : 0;
             if (_applyBotEmbed.keys) _applyBotEmbed.keysWait = setTimeout(() => setKeys(0), 15000);
