@@ -122,7 +122,7 @@ let server;
     assert.deepStrictEqual(asked.pop(), { method: 'POST', path: '/api/v1/streams/std_asker/polls', subject: STREAMER,
         body: { question: 'Which map next?', options: ['Left', 'Right'], seconds: 120 } }, 'sent in the streamer\'s name');
     assert.deepStrictEqual(r.body.poll, { id: POLL, question: 'Which map next?', state: 'open', options: [{ n: 1, label: 'Left', votes: 0 }, { n: 2, label: 'Right', votes: 0 }],
-        total: 0, ends_at: '2027-01-01T12:02:02.000Z', ended_at: null });
+        total: 0, ends_at: '2027-01-01T12:02:02.000Z', ended_at: null, anon_votes: false });
     refuse = Object.assign(new Error('running'), { status: 409, code: 'openre.poll_running' });
     assert.deepStrictEqual((await start(good)).body, { error: 'A poll is running: end it first.' }, 'one running poll a stream');
     refuse = null;
@@ -130,7 +130,7 @@ let server;
     // ── Reading: anybody who may see the stream, the counts only, one read for many viewers ───────
     asked.length = 0;
     r = await call('GET', `/polls/stream/${sid}`);
-    assert.deepStrictEqual(Object.keys(r.body.poll), ['id', 'question', 'state', 'options', 'total', 'ends_at', 'ended_at'], 'no names, no platforms');
+    assert.deepStrictEqual(Object.keys(r.body.poll), ['id', 'question', 'state', 'options', 'total', 'ends_at', 'ended_at', 'anon_votes'], 'no names, no platforms');
     await call('GET', `/polls/stream/${sid}`, { user: 802 });
     assert.strictEqual(asked.length, 1, 'viewers within 1.5 s share one read');
     assert.strictEqual(asked[0].subject, undefined, 'read as Live');

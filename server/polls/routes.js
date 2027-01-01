@@ -10,7 +10,9 @@
  *
  *   GET  /api/polls/stream/:id        whoever may see the stream: { on, poll } — the running poll, or the last one for a
  *                                     minute after its end: { id, question, state, options: [{ n, label, votes }],
- *                                     total, ends_at, ended_at }. Nobody's name, only how many.
+ *                                     total, ends_at, ended_at, anon_votes }. Nobody's name, only how many. anon_votes:
+ *                                     OpenRestream counts anons' votes (its poll says how many are anons' only then;
+ *                                     one before that refuses them), so the page offers an anon the buttons.
  *   GET  /api/polls/channel/:username the same for the OBS overlay (/obs/poll/<username>[/<slot>], ?slot=<id or name>)
  *   POST /api/polls/:pollId/votes     { choice: 1…, stream: <id> } (?slot= as the page): a signed-in person as themselves, an
  *                                     anon as "anon:<opaque>" (an HMAC over the poll and the address: one connection one
@@ -20,7 +22,9 @@
  *   POST /api/polls/slot/:id/end      the streamer ends it now
  *
  * The stream's chat is told through chat-delivery (a system line, OpenVibe.Chat): the question and how to vote when it
- * starts, the result once Live sees it ended. Each line has its own key, so Chat keeps it once when two processes send it.
+ * starts, the result once Live sees it ended (any read up to ten minutes after the end, not only while the page still
+ * shows it). Each line has its own key, so Chat keeps it once when two processes send it; a line Chat did not take
+ * (chat-client gave up) is sent again on a read 30 s later, and the start line on any read while the poll runs.
  */
 const crypto = require('crypto');
 const express = require('express');
@@ -34,13 +38,15 @@ const SECONDS = [60, 120, 300];
 const KEEP_MS = 60 * 1000;       // the result stays on the page this long
 const FRESH_MS = 1500;           // every viewer of a stream shares one read this long
 const DEF_MS = 5 * 60 * 1000;    // a slot's OpenRestream definition, remembered
+const TELL_MS = 10 * 60 * 1000;  // a result is told on a read up to this long after the end, never an old poll's
+const RETELL_MS = 30 * 1000;     // a line Chat did not take is sent again on a read after this
 const settings = { now: () => Date.now() };   // tests move the clock
 
 const on = () => process.env.LIVE_POLLS === '1' && client.enabled();
 const reads = new Map();   // Live stream id → { at, promise }
 const defs = new Map();    // slot id → { at, id }
 
-const told = new Set();    // `${poll id}:start|result`: this process sent that line
+const told = new Map();    // `${poll id}:start|result` → 'sending' | 'sent' | again-after (ms): this process's lines
 
 /** The result in words: "Dust wins with 3 of 5 votes.", a tie, or no votes. */
 function resultWords(p) {
@@ -51,17 +57,23 @@ function resultWords(p) {
     return won.length > 1 ? `A tie: ${won.map((o) => o.label).join(' and ')}, ${votes(top)} each.` : `${won[0].label} wins with ${top} of ${votes(p.total)}.`;
 }
 
-/** One line in the stream's chat: "Which map next? Type 1 for Dust, 2 for Inferno", then the result. Once each. */
+/** One line in the stream's chat: "Which map next? Type 1 for Dust, 2 for Inferno", then the result. Once each: marked
+ *  sent only when Chat took it (or refused it for good: a 4xx, a 409 for a key it already holds); otherwise a later read
+ *  sends it again with the same key and the same body, so Chat still keeps it once. */
 function tell(stream, p, what) {
     const key = `${p.id}:${what}`;
-    if (told.has(key) || !stream || !stream.user_id) return;
-    told.add(key);
-    if (told.size > 2000) told.delete(told.values().next().value);
+    const was = told.get(key);
+    if (was === 'sending' || was === 'sent' || (typeof was === 'number' && was > settings.now()) || !stream || !stream.user_id) return;
+    told.delete(key);
+    told.set(key, 'sending');
+    if (told.size > 2000) told.delete(told.keys().next().value);
     const message = what === 'start' ? `📊 ${p.question} Type ${p.options.map((o) => `${o.n} for ${o.label}`).join(', ')}`
         : `📊 ${p.question} ${resultWords(p)}`;
-    require('../chat/chat-delivery').message({ stream_id: Number(stream.id), channel_user_id: Number(stream.user_id), user_id: null,
+    const again = () => { if (told.get(key) === 'sending') told.set(key, settings.now() + RETELL_MS); };
+    require('../chat/chat-delivery').messageOutcome({ stream_id: Number(stream.id), channel_user_id: Number(stream.user_id), user_id: null,
         username: 'Ask everybody', message: message.slice(0, 480), message_type: 'system',
-        metadata: { kind: 'poll', poll_id: p.id, state: p.state }, key: `poll:${key}` }).catch(() => {});
+        metadata: { kind: 'poll', poll_id: p.id, state: p.state }, key: `poll:${key}` })
+        .then((r) => { if (r && (r.ok || r.terminal || (r.status >= 200 && r.status < 300))) told.set(key, 'sent'); else again(); }, again);
 }
 
 // The address as Live reads it behind Cloudflare and nginx (index.js: trust proxy), as one form for IPv4.
@@ -72,14 +84,16 @@ const anonVoter = (pollId, req) => `anon:${crypto.createHmac('sha256', String(re
 
 class PollError extends Error { constructor(status, message) { super(message); this.status = status; } }
 
-/** The poll as the page draws it, or null (none, not OpenRestream's shape, or ended more than a minute ago). */
-function shown(p) {
+/** The poll as the page draws it, or null (none, not OpenRestream's shape, or ended more than keep ago). */
+function shown(p, keep = KEEP_MS) {
     if (!p || !POLL_ID.test(String(p.id)) || !Array.isArray(p.options)) return null;
     const open = p.state === 'open';
-    if (!open && !(Date.parse(p.ended_at) > settings.now() - KEEP_MS)) return null;
+    if (!open && !(Date.parse(p.ended_at) > settings.now() - keep)) return null;
     const options = p.options.map((o, i) => ({ n: i + 1, label: String(o.label || '').slice(0, 40), votes: Math.max(0, Number(o.votes) || 0) }));
     return { id: p.id, question: String(p.question || '').slice(0, 200), state: open ? 'open' : 'ended', options,
-        total: options.reduce((a, o) => a + o.votes, 0), ends_at: p.ends_at || null, ended_at: open ? null : p.ended_at || null };
+        total: options.reduce((a, o) => a + o.votes, 0), ends_at: p.ends_at || null, ended_at: open ? null : p.ended_at || null,
+        // An OpenRestream that counts anons says how many of the total are theirs; one that refuses them says nothing.
+        anon_votes: typeof p.anons === 'number' };
 }
 
 async function definitionOf(slotId) {
@@ -116,7 +130,11 @@ async function current(stream) {
     if (!def) return { on: false, poll: null };
     const r = await ask('GET', `/api/v1/streams/${encodeURIComponent(def)}/polls/current`);
     const poll = shown(r && r.poll);
-    if (poll && poll.state === 'ended') tell(stream, poll, 'result');
+    if (poll && poll.state === 'open') tell(stream, poll, 'start');   // again, if Chat did not take it at the start
+    else {
+        const ended = shown(r && r.poll, TELL_MS);   // read after the page stopped showing it: told all the same
+        if (ended && ended.state === 'ended') tell(stream, ended, 'result');
+    }
     return { on: true, poll };
 }
 

@@ -26,7 +26,7 @@ const shared = path.dirname(require.resolve('openvibe-shared/package.json'));
 const { gotoReady } = require('./helpers/chrome-ready');
 const db = require('../server/db/database');
 const client = require('../server/openre/openre-client');
-require('../server/chat/chat-delivery').message = async () => null;   // the chat lines: everybody-plays-anons.test.js
+require('../server/chat/chat-delivery').messageOutcome = async () => ({ ok: true, status: 200, id: 1, terminal: false });   // the chat lines: everybody-plays-anons.test.js
 const polls = require('../server/polls/routes');
 
 const POLL = 'pol_01J00000000000000000000005';

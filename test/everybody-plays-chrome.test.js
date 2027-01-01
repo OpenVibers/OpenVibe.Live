@@ -4,7 +4,11 @@
 //    "1 minute" start the poll by keyboard; the running poll shows its bars and "End now".
 //  - the channel page, under the player: the question, one button an answer with its live bar, the count and the time
 //    left; a signed-in viewer votes by keyboard (pressed, "You voted for 2"); an anon votes too, as an opaque "anon:…"
-//    voter; the result stays after the end.
+//    voter, once OpenRestream counts anons (before that an anon reads "Sign in to vote here." and gets no buttons); the
+//    result stays after the end.
+//  - SPA navigation: the script runs once, the fragments come later. The channel page, then Go live (the studio's
+//    fragment inserted): Ask everybody appears and opens; the studio, then a channel: its poll shows and takes a vote; a
+//    studio fragment put in anew gets its button again.
 // At 390 and 1280 px, light and dark: no sideways scroll, 44 px answers, a named region, buttons a screen reader names
 // with their counts. OV_SHOTS=<dir> keeps the pictures. No request leaves this machine.
 const assert = require('node:assert/strict');
@@ -50,8 +54,9 @@ const POLL = 'pol_01J00000000000000000000002';
 
     let there = null;
     const votes = new Map();   // voter → choice, as OpenRestream counts them (each person once)
+    let anonsCounted = false;   // an OpenRestream with anon votes says how many of the total are anons
     const view = () => { const options = there.options.map((o) => ({ ...o, votes: [...votes.values()].filter((c) => c === o.n).length + (o.chat || 0) }));
-        return { ...there, options, total: options.reduce((a, o) => a + o.votes, 0) }; };
+        return { ...there, options, total: options.reduce((a, o) => a + o.votes, 0), ...(anonsCounted ? { anons: [...votes.keys()].filter((v) => v.startsWith('anon:')).length } : {}) }; };
     client.streamForSlot = async () => ({ id: 'std_host' });
     client.request = async (method, p, opts = {}) => {
         if (p === '/api/v1/streams/std_host/polls/current') return { poll: there && view() };
@@ -71,10 +76,11 @@ const POLL = 'pol_01J00000000000000000000002';
     app.use((req, _res, next) => { polls._reset(); next(); });   // every read fresh: the test does not wait out the shared 1.5 s
     app.use('/api/polls', polls.router);
 
+    const STUDIO = '<div class="bc-controls" id="bc-live-section"><div class="bc-ctrl-buttons"><button class="bc-ctrl-btn" type="button">Clip</button></div></div>';
+    const CHANNEL = '<div class="video-container" style="aspect-ratio:16/9;background:#000"></div><section class="ov-poll ch-poll" id="ch-poll" hidden></section>';
     const page = (kind, user) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/kit.css"><link rel="stylesheet" href="/poll.css"></head><body><main style="padding:12px">
-${kind === 'studio' ? '<div class="bc-controls" id="bc-live-section"><div class="bc-ctrl-buttons"><button class="bc-ctrl-btn" type="button">Clip</button></div></div>'
-        : '<div class="video-container" style="aspect-ratio:16/9;background:#000"></div><section class="ov-poll ch-poll" id="ch-poll" hidden></section>'}
+${kind === 'studio' ? STUDIO : CHANNEL}
 </main><script>
 var currentStreamId = ${sid};
 var currentUser = ${user ? `{ id: ${user} }` : 'null'};
@@ -188,7 +194,17 @@ async function api(url, opts = {}) {
                 assert.equal(await p.evaluate('document.querySelector("#ch-poll .ov-poll-say[role=status]").textContent'), 'You voted for 2. You can change it until the end.', 'said in a status');
                 assert.ok(tree.some(([role, name]) => role === 'heading' && name === 'Which map next?'), 'the question is a heading');
             });
+            // ── An OpenRestream without anon votes: an anon reads how to vote, no buttons ───────
+            await visit('/@host?user=0', width, theme, async (p, pic) => {
+                await until(p, '!document.getElementById("ch-poll").hidden', 'anons see the poll');
+                const before = await pic('channel-anon-not-yet');
+                assert.match(before.words, /Which map next\?\s*Sign in to vote here\. On Twitch or Kick, type 1 or 2 in chat\./);
+                assert.equal(await p.evaluate('document.querySelectorAll("#ch-poll button.ov-poll-opt").length'), 0, 'no button that cannot count');
+                assert.match(before.words, /1\. Left\s*3 votes, 60%/, 'the counts still show');
+                assert.equal(before.sideways, false, `${width} px, ${theme}: no sideways scroll`);
+            });
             // ── An anon votes with the buttons, by keyboard; no sign-in asked ───────────────────
+            anonsCounted = true;
             await visit('/@host?user=0', width, theme, async (p, pic) => {
                 await until(p, '!document.getElementById("ch-poll").hidden', 'anons see the poll');
                 await p.evaluate('document.querySelector(".ov-poll-opt[data-n=\\"1\\"]").focus()');
@@ -209,7 +225,36 @@ async function api(url, opts = {}) {
                 assert.equal(await p.evaluate('document.querySelectorAll("#ch-poll button.ov-poll-opt").length'), 0, 'no answers to press after the end');
                 await pic('channel-result');
             });
+            anonsCounted = false;
         }
+
+        // ── SPA navigation: the script ran on one page, the other's fragment comes later ────────────
+        there = null; votes.clear();
+        const insert = (p, where, html) => p.evaluate(`history.pushState({}, '', ${JSON.stringify(where)}); document.querySelector('main').insertAdjacentHTML('beforeend', ${JSON.stringify(html)})`);
+        await visit('/@host?user=811', 1280, 'vibe', async (p) => {
+            await until(p, 'document.readyState === "complete" && !document.getElementById("bc-btn-poll")', 'the channel page alone: no studio yet');
+            await insert(p, '/broadcast', STUDIO);   // Go live: navigate('/broadcast') inserts the studio's fragment
+            await until(p, '!!document.getElementById("bc-btn-poll") && !document.getElementById("bc-btn-poll").hidden', 'Ask everybody, after channel → studio');
+            await p.evaluate('document.getElementById("bc-btn-poll").click()');
+            await until(p, 'document.activeElement && document.activeElement.name === "question"', 'its form opens');
+            assert.equal(await p.evaluate('document.querySelectorAll("#bc-btn-poll").length'), 1, 'one button');
+            // The fragment put in anew (the studio drawn again): the new one gets its button.
+            await p.evaluate('document.getElementById("bc-live-section").remove()');
+            await insert(p, '/broadcast', STUDIO);
+            await until(p, '!!document.getElementById("bc-btn-poll") && !document.getElementById("bc-btn-poll").hidden', 'Ask everybody again in a new fragment');
+            assert.equal(await p.evaluate('document.querySelectorAll("#bc-btn-poll, #bc-poll-panel").length'), 2, 'one button and one panel');
+        });
+        there = { id: POLL, question: 'Which map next?', state: 'open', options: [{ n: 1, label: 'Left', chat: 3 }, { n: 2, label: 'Right', chat: 1 }],
+            ends_at: new Date(Date.now() + 60000).toISOString(), ended_at: null };
+        await visit('/studio?user=811', 1280, 'vibe', async (p) => {
+            await until(p, '!document.getElementById("bc-btn-poll").hidden', 'the studio first');
+            await p.evaluate('history.pushState({}, "", "/")');
+            await insert(p, '/@host', CHANNEL);   // then a channel: its fragment under the player
+            await until(p, '!document.getElementById("ch-poll").hidden', 'the poll shows, after studio → channel');
+            await p.evaluate('document.querySelector("#ch-poll .ov-poll-opt[data-n=\\"2\\"]").click()');
+            await until(p, 'document.querySelector("#ch-poll .ov-poll-opt[data-n=\\"2\\"]").getAttribute("aria-pressed") === "true"', 'and takes a vote');
+            assert.ok(votes.has('usr_01J000000000000000000000HS'), 'counted as the signed-in streamer');
+        });
         say('everybody-plays-chrome: ok');
     } finally {
         await browser.close();

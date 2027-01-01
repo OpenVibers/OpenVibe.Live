@@ -4,6 +4,8 @@
 // polls cannot be tied together; nobody banned here or by address votes; 20 votes a minute an address. The stream's chat
 // is told once when a poll starts and once with its result, the same line from every process. The OBS overlay reads the
 // channel's poll by name, and the streamer's own read carries the overlay's address. Nothing while LIVE_POLLS is off.
+// An anon is offered the buttons only once OpenRestream counts anons (its poll says `anons`). A line Chat did not take is
+// sent again on a later read, and a result read only after the page stopped showing it is still told, once.
 // OpenRestream and Chat are faked.
 const assert = require('assert');
 const http = require('http');
@@ -27,6 +29,8 @@ const polls = require('../server/polls/routes');
 
 const POLL = 'pol_01J00000000000000000000003';
 const NEXT = 'pol_01J00000000000000000000004';
+const THIRD = 'pol_01J00000000000000000000005';
+const FOURTH = 'pol_01J00000000000000000000006';
 let clock = Date.parse('2027-01-01T12:00:00Z');
 polls.settings.now = () => clock;
 
@@ -45,23 +49,28 @@ let server;
     const asked = [];
     let there = null;
     let refuse = null;
-    const lines = [];
-    delivery.message = async (body) => { lines.push(body); return lines.length; };
+    const lines = [];   // every line Live sent Chat, one an attempt
+    let chatAway = false;   // Chat answers 5xx until chat-client gives up: { ok: false, terminal: false }
+    delivery.messageOutcome = async (body) => { lines.push(body); return chatAway ? { ok: false, status: 0, id: null, terminal: false } : { ok: true, status: 200, id: lines.length, terminal: false }; };
+    delivery.message = async () => { throw new Error('the poll lines go through messageOutcome'); };
+    let anonsCounted = false;   // OpenRestream with anon votes: its poll says how many of the total are anons
+    const view = () => (there && anonsCounted ? { ...there, anons: 0 } : there);
+    const ids = [POLL, NEXT, THIRD, FOURTH];
     client.streamForSlot = async () => ({ id: 'std_mapper' });
     client.request = async (method, path, opts = {}) => {
         asked.push({ method, path, body: opts.body, subject: opts.subject });
-        if (method === 'GET' && path === '/api/v1/streams/std_mapper/polls/current') return { poll: there };
+        if (method === 'GET' && path === '/api/v1/streams/std_mapper/polls/current') return { poll: view() };
         if (method === 'POST' && path === '/api/v1/streams/std_mapper/polls') {
-            there = { id: there && there.id === POLL ? NEXT : POLL, question: opts.body.question, state: 'open', options: opts.body.options.map((label, i) => ({ n: i + 1, label, votes: 0 })),
+            there = { id: ids.shift(), question: opts.body.question, state: 'open', options: opts.body.options.map((label, i) => ({ n: i + 1, label, votes: 0 })),
                 total: 0, ends_at: new Date(clock + 60000).toISOString(), ended_at: null };
             return { poll: there };
         }
         if (method === 'POST' && /^\/api\/v1\/polls\/pol_\w+\/votes$/.test(path)) {
             if (refuse) throw refuse;
             there.options[opts.body.choice - 1].votes++; there.total++;
-            return { counted: true, poll: there };
+            return { counted: true, poll: view() };
         }
-        if (method === 'POST' && path === `/api/v1/polls/${there && there.id}/end`) { Object.assign(there, { state: 'ended', ended_at: new Date(clock).toISOString() }); return { poll: there }; }
+        if (method === 'POST' && path === `/api/v1/polls/${there && there.id}/end`) { Object.assign(there, { state: 'ended', ended_at: new Date(clock).toISOString() }); return { poll: view() }; }
         throw Object.assign(new Error('not found'), { status: 404, code: 'openre.not_found' });
     };
 
@@ -94,6 +103,16 @@ let server;
     assert.strictEqual(r.status, 201);
     assert.deepStrictEqual(lines, [{ stream_id: sid, channel_user_id: 821, user_id: null, username: 'Ask everybody', message: '📊 Which map next? Type 1 for Dust, 2 for Inferno',
         message_type: 'system', metadata: { kind: 'poll', poll_id: POLL, state: 'open' }, key: `poll:${POLL}:start` }], 'the start line, in the stream\'s chat');
+
+    // ── Anons are offered the buttons only once OpenRestream counts them ─────────────────────────
+    fresh();
+    assert.strictEqual((await call('GET', `/polls/stream/${sid}`)).body.poll.anon_votes, false, 'an OpenRestream without anon votes: not offered');
+    refuse = Object.assign(new Error('voter'), { status: 400, code: 'openre.voter_missing' });
+    assert.deepStrictEqual((await vote(1, { from: '203.0.113.6' })).body, { error: 'Sign in to vote here for now.' }, 'one that tries anyway is told in plain words');
+    refuse = null;
+    anonsCounted = true;
+    fresh();
+    assert.strictEqual((await call('GET', `/polls/stream/${sid}`)).body.poll.anon_votes, true, 'one that counts anons: offered');
 
     // ── An anon votes: one connection, one opaque voter, never the address ──────────────────────
     fresh();
@@ -181,6 +200,48 @@ let server;
     await call('GET', `/polls/stream/${sid}`);
     assert.deepStrictEqual(lines.map((l) => [l.key, l.message]), [[`poll:${NEXT}:start`, '📊 Which side? Type 1 for Left, 2 for Right, 3 for Middle'],
         [`poll:${NEXT}:result`, '📊 Which side? Middle wins with 1 of 1 vote.']]);
+
+    // ── Chat away: the start line is sent again on a later read, once Chat takes it no more ──────
+    polls._reset();
+    lines.length = 0;
+    chatAway = true;
+    assert.strictEqual((await call('POST', `/polls/slot/${slotId}`, { user: 821, body: { question: 'Which car?', options: ['Red', 'Blue'], seconds: 120 } })).body.poll.id, THIRD);
+    assert.deepStrictEqual(lines.map((l) => l.key), [`poll:${THIRD}:start`], 'tried at the start');
+    fresh();
+    await call('GET', `/polls/stream/${sid}`);
+    assert.strictEqual(lines.length, 1, 'not again on every read while Chat is away');
+    chatAway = false;
+    clock += 31000;
+    await call('GET', `/polls/stream/${sid}`);
+    assert.deepStrictEqual(lines.map((l) => l.key), [`poll:${THIRD}:start`, `poll:${THIRD}:start`], 'sent again on a read half a minute later');
+    assert.deepStrictEqual(lines[1], lines[0], 'the same key and body: Chat keeps it once');
+    clock += 31000;
+    await call('GET', `/polls/stream/${sid}`);
+    assert.strictEqual(lines.length, 2, 'once Chat took it, not again');
+
+    // ── A result read only after the page stopped showing it: told all the same, once ──────────
+    await vote(2, { from: '203.0.113.60' });
+    Object.assign(there, { state: 'ended', ended_at: new Date(clock).toISOString() });
+    clock += 90000;   // nobody read it in its minute under the player
+    lines.length = 0;
+    chatAway = true;
+    r = await call('GET', `/polls/stream/${sid}`);
+    assert.deepStrictEqual([r.status, r.body.poll], [200, null], 'the page no longer shows it');
+    assert.deepStrictEqual(lines.map((l) => [l.key, l.message]), [[`poll:${THIRD}:result`, '📊 Which car? Blue wins with 1 of 1 vote.']], 'its result is told');
+    chatAway = false;
+    clock += 31000;
+    await call('GET', `/polls/stream/${sid}`);
+    clock += 31000;
+    await call('GET', `/polls/stream/${sid}`);
+    assert.deepStrictEqual(lines.map((l) => l.key), [`poll:${THIRD}:result`, `poll:${THIRD}:result`], 'sent again once after Chat was away, then no more');
+
+    // ── An old poll's result is not told on a read long after its end ───────────────────────────
+    await call('POST', `/polls/slot/${slotId}`, { user: 821, body: { question: 'Which song?', options: ['Slow', 'Fast'], seconds: 60 } });
+    Object.assign(there, { state: 'ended', ended_at: new Date(clock).toISOString() });
+    lines.length = 0;
+    clock += 11 * 60 * 1000;
+    await call('GET', `/polls/stream/${sid}`);
+    assert.deepStrictEqual(lines, [], 'ten minutes after its end, a result is old news');
 
     server.close();
     process.stdout.write('everybody-plays-anons: ok\n');
