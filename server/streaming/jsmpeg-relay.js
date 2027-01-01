@@ -4,7 +4,7 @@
  * Receives MPEG1 video/audio from FFmpeg via HTTP POST,
  * relays to browser clients via WebSocket (JSMpeg.js decoder).
  * 
- * Architecture (per RobotStreamer):
+ * Architecture:
  *   FFmpeg → HTTP POST → this relay → WebSocket → browser canvas
  *
  * Recording: OpenVibe.Media's ffmpeg pulls `GET /<streamKey>/` on the video (and, when sound arrives there, the audio)

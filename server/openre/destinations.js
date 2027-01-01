@@ -13,7 +13,8 @@
  *   Live's own       the chat relay switch and channel, keep the title, PowerChat's switches and the linked account
  *                    stay in the ref row: they are features of Live, not of OpenRestream. A change of them is written to
  *                    the Live row of the same number too (when there is one), so the way back (move.js look(), or
- *                    LIVE_RESTREAM_BY set back) finds them as the person last set them. Their readers read them through
+ *                    LIVE_RESTREAM_BY set back) finds them as the person last set them; a key typed here is written
+ *                    there too, and the rest is put there on the way back (way-back.js). Their readers read them through
  *                    forUser() (the chat relay, keep the title, the linked account) or ownOf() (PowerChat), never from
  *                    Live's rows alone, so what the tab saves is what they act on.
  * statusOf(stream) is restream-manager getStreamStatus for the stream's outputs there; start() hands the stream's one
@@ -204,6 +205,8 @@ function storeFor(userId, subject) {
             forgetRows(userId);
             const ref = await refOf(userId, slotId, d, { made: true });
             await saveOwn(ref, own);
+            // Live's row of the same number, with the key OpenRestream will never give back (way-back.js).
+            await require('./way-back').keepKey(userId, { ...ref, ...own }, d, fields.stream_key);
             if (d.enabled) await feed(slotId);   // turned on during a stream: the feed goes to OpenRestream now
             return liveRow(d, { ...ref, ...own });
         },
@@ -219,6 +222,7 @@ function storeFor(userId, subject) {
             if (live) await require('./linked-ingest').place(live, hit.d, subject);
             const d = Object.keys(there).length ? await call(() => client.outputs.update(hit.d.id, there, as)) : hit.d;
             await saveOwn(hit.ref, own);
+            if (there.stream_key) await require('./way-back').keepKey(userId, { ...hit.ref, ...own }, d, there.stream_key, there.server_url);
             forgetRows(userId);
             if (there.enabled === false) { require('./live-feed').forget(startKey(hit.d)); await call(() => client.outputs.stop(hit.d.id, as)); }
             else if (there.enabled === true && !hit.d.enabled) await feed(hit.ref.managed_stream_id);
@@ -237,6 +241,7 @@ function storeFor(userId, subject) {
                 }
             }
             await db.run('DELETE FROM openre_destination_refs WHERE id = ?', [hit.ref.id]);
+            await db.run('DELETE FROM restream_destinations WHERE id = ? AND user_id = ?', [hit.ref.id, userId]);   // gone on the way back too
             forgetRows(userId);
         },
         clearCooldown: async () => {},   // OpenRestream lifts it itself on a Start (outputs.startDestination)
@@ -320,6 +325,7 @@ async function openreSubject(userId) {
 
 /** The destinations of this person: on OpenRestream (restream_by openre and a subject), else Live's rows. */
 async function forUser(userId) {
+    await require('./way-back').settled(userId);   // going back to Live at boot: the tab reads the rows once they are put back
     const subject = await openreSubject(userId);
     return subject ? storeFor(Number(userId), subject) : live;
 }

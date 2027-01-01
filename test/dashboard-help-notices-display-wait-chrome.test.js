@@ -27,18 +27,33 @@ window.locationForFixture=fakePath;
 const emit=detail=>document.dispatchEvent(new CustomEvent('ov:display-capture',{detail}));
 class DummyTrack extends EventTarget {constructor(){super();this.readyState='live';} end(){this.readyState='ended';this.dispatchEvent(new Event('ended'));}}
 const a={},b={},c={},d={}; const t1=new DummyTrack(),t2=new DummyTrack();
+const broadcastState={streams:new Map()};
 window.state=()=>{const box=document.querySelector(fakePath.pathname==='/dashboard'?'#dash-help-notices':'#bc-help-notices');return {row:!!box?.querySelector('.dash-help-notice'),words:box?.textContent.includes('Sample notice words')||false,wait:box?.textContent.includes('Help notices wait')||false,overflow:document.documentElement.scrollWidth>innerWidth}};
 window.run=()=>{const before=state(); emit({asking:true,ask:a}); const pending=state(); emit({asking:true,ask:b}); emit({asking:false,ask:a}); const onePending=state(); emit({asking:false,ask:b}); const cancelled=state();
  emit({asking:true,ask:c}); emit({asking:false,ask:c,stream:{getVideoTracks:()=>[t1]}}); const held=state(); emit({asking:true,ask:d}); emit({asking:false,ask:d,stream:{getVideoTracks:()=>[t2]}}); t1.end(); const oneLive=state(); t2.end(); const ended=state();
  const stoppedTrack=new DummyTrack(); emit({asking:true,ask:a}); emit({asking:false,ask:a,stream:{getVideoTracks:()=>[stoppedTrack]}}); emit({asking:true,ask:b}); stoppedTrack.readyState='ended'; if(typeof _callDisplayChanged==='function')_callDisplayChanged(); else emit({}); const stoppedOtherPending=state(); emit({asking:false,ask:b}); const stopped=state();
  return {before,pending,onePending,cancelled,held,oneLive,ended,stoppedOtherPending,stopped};};
+// Plain, synthetic display metadata: no MediaStream, real track, capture, device or account.
+window.runSettings=()=>{
+    const ordinary={readyState:'live',getSettings:()=>({})};
+    const unreadable={readyState:'live',getSettings:()=>{throw Error('fixture unavailable');}};
+    const screen={readyState:'live',getSettings:()=>({displaySurface:'monitor'})};
+    const ended={readyState:'ended',getSettings:()=>({displaySurface:'monitor'})};
+    const show=(tracks)=>{broadcastState.streams.set('fixture',{localStream:{getVideoTracks:()=>tracks}});seed();return state();};
+    const failureFirst=show([unreadable,screen]);
+    const failureLast=show([screen,unreadable]);
+    const ordinaryOnly=show([ordinary]);
+    const endedOnly=show([ended,ordinary]);
+    broadcastState.streams.clear();seed();
+    return {failureFirst,failureLast,ordinaryOnly,endedOnly};
+};
 `;
 (async()=>{
     const tmpDir=fs.mkdtempSync(path.join(os.tmpdir(),'ov-notice-wait-'));
     const browser=await h.launch({tmpDir,args:['--no-proxy-server','--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
     try{
         for(const width of [390,1280])for(const theme of ['light','dark'])for(const place of ['dashboard','studio']){
-            const p=await h.openPage(browser,await browser.newContext(),{width,height:800});
+            const p=await h.openPage(browser,await browser.newContext(),{width,height:800,block:['http://*','https://*']});
             try{
                 const vars=theme==='light'?'--bg:#fff;--text-primary:#19233a;--bg-card:#fff;--border:#d4dfec':'--bg:#0b0f19;--text-primary:#e6edf7;--bg-card:#111827;--border:#334155';
                 const html=`<!doctype html><html data-ov-motion="off" style="${vars};color-scheme:${theme}"><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline';script-src 'unsafe-inline'"><style>${read('css/features/help-notices.css')}body{margin:0;padding:8px;background:var(--bg);font:16px system-ui}.container,#bc-chat-sidebar{max-width:640px}</style></head><body><section id="page-dashboard"><div class="container"></div></section><section id="bc-chat-sidebar"></section><script>${signal}\n${fixture}if(${JSON.stringify(place)}==='studio')fakePath.pathname='/broadcast';(function(location){${inert}})(fakePath);</script></body></html>`;
@@ -47,7 +62,10 @@ window.run=()=>{const before=state(); emit({asking:true,ask:a}); const pending=s
                 const visible={row:true,words:true,wait:false,overflow:false}, waiting={row:false,words:false,wait:true,overflow:false};
                 for(const k of ['before','cancelled','ended','stopped'])assert.deepEqual(out[k],visible,label+' '+k);
                 for(const k of ['pending','onePending','held','oneLive','stoppedOtherPending'])assert.deepEqual(out[k],waiting,label+' '+k);
-                console.log(label+': pending/overlap/cancel/end/stop neutral display control');
+                const settings=await p.evaluate('runSettings()');
+                for(const k of ['failureFirst','failureLast'])assert.deepEqual(settings[k],waiting,label+' unreadable metadata keeps checking: '+k);
+                for(const k of ['ordinaryOnly','endedOnly'])assert.deepEqual(settings[k],visible,label+' neutral metadata control: '+k);
+                console.log(label+': pending/overlap/cancel/end/stop and per-item metadata controls');
             }finally{await p.close();}
         }
         assert.ok(signal,'local display-stop notification exists');

@@ -133,7 +133,7 @@ const twitchKeys = () => asked.filter((a) => a.endsWith('/helix/streams/key')).l
     assert.deepStrictEqual([yt.inserts, yt.binds, yt.broadcasts[0].snippet.title, yt.broadcasts[0].contentDetails.boundStreamId], [1, 1, 'Friday songs', 'yts_1'],
         'YouTube: one broadcast with the stream\'s title, bound to the ingest');
     assert.strictEqual(Number((await db.get('SELECT connection_id FROM openre_destination_refs WHERE id = ?', [ids.twitch])).connection_id), conn.twitch.id);
-    assert.strictEqual((await db.getRestreamDestinationById(ids.twitch)).stream_key, 'fake-fake-fake-0077', 'Live\'s row keeps its key: nothing reads it now');
+    assert.strictEqual((await db.getRestreamDestinationById(ids.twitch)).stream_key, 'fake-twitch-new-0001', 'Live\'s row gets the key sent there, for the way back (way-back.js)');
     assert.ok(logs.some((l) => l.includes(`Refreshed twitch ingest from linked account for dest ${ids.twitch}`)), 'the same words in the log');
     assert.ok(!logs.some((l) => l.includes('twitch-new-0001')), 'no key in the log');
     console.info('  ✓ a browser stream: the rotated Twitch key is there before the feed; YouTube gets one broadcast');

@@ -71,6 +71,9 @@ assert.ok(src.includes("canvas.transferControlToOffscreen()") && src.includes("w
 assert.ok(src.includes("control = sparkLoop(canvas.getContext('2d'), opts,"), 'without OffscreenCanvas it draws here, as before');
 assert.ok(src.includes("const sync = () => control && control.run(!document.hidden && heroOnScreen && !hero.hasAttribute('data-fx-rest'));"), 'off screen, hidden or at rest: no drawing, either way');
 // The hero's size from a ResizeObserver (12-29): read right after the canvas went in, it forced a restyle and layout of the whole page.
-assert.ok(src.includes('const ro = new ResizeObserver((entries) => {') && src.includes('if (control) control.size(w, h); else { begin(w, h); sync(); }') && !/getBoundingClientRect/.test(src.slice(src.indexOf('function startSparks'), src.indexOf('// ── Cursor spotlight'))), 'the sparks read no layout: the size comes from a ResizeObserver, and again when it changes');
+const sparks = src.slice(src.indexOf('function startSparks'), src.indexOf('// ── Cursor spotlight'));
+const observed = sparks.slice(0, sparks.indexOf('// Older engines also lack OffscreenCanvas.'));
+assert.ok(observed.includes("if (typeof ResizeObserver === 'function')") && observed.includes('const ro = new ResizeObserver((entries) => {') && observed.includes('if (control) control.size(w, h); else { begin(w, h); sync(); }') && !/getBoundingClientRect|offsetWidth|offsetHeight/.test(observed), 'with a ResizeObserver the sparks read no layout: the size comes from its report');
+assert.ok(sparks.includes("window.addEventListener('resize', measure)") && sparks.includes("window.removeEventListener('resize', measure)") && sparks.includes('stopSize();'), 'the older engine measures on resize and removes the listener when sparks stop');
 assert.ok(src.includes("hero.addEventListener('hfx-rest', sync);") && src.includes("hero.removeEventListener('hfx-rest', sync);"), 'the hero resting or waking draws again or stops (attachHeroRest)');
 console.log('home-sparks-worker: the sparks draw in a worker where they can, the same drawing on the page where not');

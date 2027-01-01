@@ -46,7 +46,11 @@ function refresh(stream, d, subject) {
         run.broadcast = ingest.broadcast_id || null;
         const ref = stream.managed_stream_id ? await require('./destinations').refOf(stream.user_id, Number(stream.managed_stream_id), d) : null;
         const same = d.server_url === ingest.server_url && d.has_stream_key && hintOf(d) === String(ingest.stream_key).slice(-4);
-        if (!same) await client.outputs.update(d.id, { server_url: ingest.server_url, stream_key: ingest.stream_key }, { subject });
+        if (!same) {
+            await client.outputs.update(d.id, { server_url: ingest.server_url, stream_key: ingest.stream_key }, { subject });
+            // Live's row keeps the key OpenRestream never gives back, for the way back (way-back.js).
+            await require('./way-back').keepKey(stream.user_id, ref, d, ingest.stream_key, ingest.server_url);
+        }
         if (ref) {   // the linked account, as Live's row records it (and the row it was moved from, as destinations.js saveOwn)
             await db.run('UPDATE openre_destination_refs SET connection_id = ? WHERE id = ?', [conn.id, ref.id]);
             await db.run('UPDATE restream_destinations SET connection_id = ? WHERE id = ? AND user_id = ?', [conn.id, ref.id, stream.user_id]);

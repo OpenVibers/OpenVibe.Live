@@ -608,12 +608,13 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
 .dvr-preview.no-pic .dvr-preview-thumb { display: none; }
 /* A finger drag on a short player (a phone's 16:9 player is ~220 px): the card above the finger is smaller, and where
    even that does not fit the time shows alone (stream-player.js _dvrPreviewPaint). */
-.dvr-preview.is-small { width: 128px; margin-left: -64px; }
+.dvr-preview:is(.is-small, .is-tight) { width: 128px; margin-left: -64px; }
 .dvr-preview.is-small .dvr-preview-thumb { height: 72px; }
-.dvr-preview.is-small .dvr-preview-t { padding: 4px 8px 5px; }
+.dvr-preview:is(.is-small, .is-tight) .dvr-preview-t { padding: 4px 8px 5px; }
 /* Its two lines stay one line each, whatever the font or the words ("−1:01:35 behind live", a marker's label): a
-   wrapped line made the card too tall for the player, and the picture went. */
-.dvr-preview.is-small .dvr-preview-t b, .dvr-preview.is-small .dvr-preview-t span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+   wrapped line made the card too tall for the player, and the picture went. Keep this size when the picture goes,
+   even if there was no picture to begin with. */
+.dvr-preview:is(.is-small, .is-tight) .dvr-preview-t :is(b, span) { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dvr-preview.is-tight .dvr-preview-thumb { display: none; }
 .dvr-preview-thumb.is-empty svg { width: 34px; height: 34px; opacity: .55; }
 .dvr-preview-thumb:not(.is-empty) svg { display: none; }
@@ -1789,6 +1790,9 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
     @media (max-width: 1180px) and (orientation: landscape) {
         body.mobile-chat-visible #page-channel .video-container,
         body.mobile-chat-visible #page-channel .video-container.is-vertical { width: calc(100% - var(--chat-ow, min(420px, 44vw))); }
+        /* Offline uses a guttered picture inside its main column: size the column, so the header and container query
+           for the most-watched cards follow the picture's edge as well. */
+        body.mobile-chat-visible #page-channel .ch-offline-area .stream-main { max-width: calc(100% - var(--chat-ow, min(420px, 44vw))); }
         /* The picture is then 492 px wide (878x321) or 414 (740x300), and Live's row ran 4 px past its edge. Both rows, Live's
            own and the shared one (its slot is .video-controls too), leave out the time live, the least used and the first a
            narrow phone leaves out, and wrap rather than run over. Full screen has the whole width again. */
