@@ -288,6 +288,44 @@ router.post('/where/pairing', requireAuth, (req, res) => whereAnswer(res, (w) =>
 // PUT /where/fallback { managed_stream_id, on }: if the machine goes away, OpenVibe's server takes over (own_fallback).
 router.put('/where/fallback', requireAuth, (req, res) => whereAnswer(res, (w) => w.setFallback(req.user.id, parseInt(req.body && req.body.managed_stream_id, 10), req.body && req.body.on)));
 
+// ── GET /hold?managed_stream_id=N, POST /hold/end { managed_stream_id } — the slot's session held on the card ───
+// (server/openre/live-feed.js release): the places show "Back in a moment" while OBS is away, for the person's minutes
+// there. { held: false } when none; End now ends it at once. Read as the person: only their own slot's is found.
+const HOLD_MINUTES = [0, 2, 5, 15, 60];   // OpenRestream's server/hold.js (5 unless the person chose another)
+router.get('/hold', requireAuth, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const slotId = parseInt(req.query.managed_stream_id, 10);
+    const h = liveFeed.heldOf(req.user.id, slotId);
+    if (!h) return res.json({ held: false });
+    const client = require('../openre/openre-client');
+    let lostAt = h.at, minutes = null;
+    try {
+        const s = await client.getSession(h.sessionId);
+        if (s && s.state === 'ended') { liveFeed.forgetHeld(h); return res.json({ held: false }); }
+        lostAt = Date.parse(s && s.media_info && s.media_info.source_lost_at) || h.at;
+    } catch { /* not read: from when Live let go */ }
+    try {
+        const m = Number((((await client.streamForSlot(slotId)) || {}).hold || {}).minutes);
+        if (HOLD_MINUTES.includes(m)) minutes = m;
+    } catch { /* not read: the line says it without a number (unknown is not "off") */ }
+    // OBS came back (or it was ended) while OpenRestream was read: that hold is over, whatever the reads said.
+    if (liveFeed.heldOf(req.user.id, slotId) !== h) return res.json({ held: false });
+    const since = new Date(lostAt).toISOString();
+    if (minutes === null) return res.json({ held: true, minutes_left: null, since });
+    const msLeft = lostAt + minutes * 60000 - Date.now();
+    if (!minutes || msLeft <= 0) return res.json({ held: false });   // no card (off), or its minutes are over there
+    res.json({ held: true, minutes_left: Math.max(1, Math.ceil(msLeft / 60000)), since });
+});
+router.post('/hold/end', requireAuth, async (req, res) => {
+    try {
+        const ended = await liveFeed.endHeldFor(req.user.id, parseInt(req.body && req.body.managed_stream_id, 10));
+        res.json({ ok: true, ended });
+    } catch (err) {
+        console.error('[Restream] hold end error:', err.message);
+        res.status(502).json({ error: 'Could not end it on your places right now. Try again.' });
+    }
+});
+
 // ── POST /destinations — create a new restream destination ───
 router.post('/destinations', requireAuth, async (req, res) => {
     try {

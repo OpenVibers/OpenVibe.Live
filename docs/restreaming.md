@@ -88,7 +88,7 @@ whatever was created (PlainTransports, the SDP file) is closed.
 |---|---|---|
 | Streamer ends the stream | `DELETE /api/streams/:id` | chat relays, AI bots, restreams (via room close), voice channel |
 | Broadcaster socket gone for 60 s | `broadcast-server.js` grace timer → `_stopForwarders()` | restreams, chat relays, AI bots |
-| OBS stops (RTMP `donePublish`) | `index.js` `rtmpServer.on('unpublish')` | restreams, chat relays, AI bots |
+| OBS stops (RTMP `donePublish`) | `index.js` `rtmpServer.on('unpublish')` | restreams, chat relays, AI bots (with the hold on, a feed to OpenRestream lost without a goodbye is held there: see [The stream that never drops](#the-stream-that-never-drops)) |
 | WHIP session ends | `whip-handler.js` `endActiveWhipStream` | restreams, chat relays, AI bots, room |
 | No heartbeat for 5 min | `index.js` stale sweep | chat relays, AI bots, restreams, room |
 | No video or audio for 30 min, page still open (dead air, `LIVE_DEAD_AIR_MINUTES`) | `index.js` stale sweep + `streaming/dead-air.js` (the SFU room's producer bytes, read each minute); the streamer gets a notification | the same as a stale stream |
@@ -145,6 +145,45 @@ The viewer counts (`getExternalViewerCountsForUser`, `POST /viewer-counts`) and 
 "also live on" links read the person's destinations there and their outputs (`destinations.slotRows`,
 `channelView`), each answer kept 15 s so a busy channel page asks OpenRestream a few times a minute; a
 change through the tab is seen at once.
+
+### The stream that never drops
+
+When OBS's connection goes away, the places of a person on OpenRestream keep the stream, with a "Back in a moment"
+card, for the person's own minutes there (off, 2, 5, 15 or 60; 5 to begin with), and a come-back goes on as the same
+stream everywhere. OpenRestream holds a session whose source was lost (its `OPENRE_HOLD`); Live's part is to not end it.
+`LIVE_OPENRE_HOLD=on` switches that on (off by default: every loss ends the session, as before).
+
+- **An end** ends the session there at once: an encoder that says goodbye (RTMP `FCUnpublish`, `deleteStream` or
+  `closeStream` before its socket closes: `rtmp-server.js` `saidGoodbye`), End pressed on any device or through the
+  API (`DELETE /api/streams/:id`), staff ending it, a Stop pressed on one of the places, End now in the Restream tab,
+  and going live with another slot or kind (the studio after OBS).
+- **A loss** is not an end: OBS's socket gone with none of these (the process killed, the cable pulled, a timeout), a
+  stall Live gives up on (the stale sweep), a Live restart. `restream-manager.js stopAllForStream(id, { lost: true })`
+  lets the feed go without an end (`live-feed.js release`); Live keeps it as held.
+- Live's own stream does exactly what it did: it waits 90 s for the same key (`resume-grace.js`) and then ends, with its
+  page, notices, recording and points as before.
+- **A come-back** announces the same slot and kind again. Within Live's 90 s it is the same Live stream; after them it
+  is a new one, and OpenRestream goes on in the held session (201 `resumed`), so no platform reconnects. OBS lost again
+  before OpenRestream's answer to that announce lands is a loss too: the session stays held, and the late answer
+  (`live-feed.js settleLate`) ends nothing; a goodbye then ends it once.
+- **An end that does not reach OpenRestream** (5xx, timeout) keeps the session held: End now answers 502 and can be
+  pressed again; a held session is forgotten only once OpenRestream confirmed the end (or has it no more: 404, 409).
+- **An end still on its way when OBS comes back** (OpenRestream slow): a second press waits for the first, and a
+  come-back answered with the session being ended waits for that end and is announced again, into a new session, so it
+  is never left fed to the session the end takes down (`live-feed.js endedByLive`).
+- **Nobody comes back:** OpenRestream ends the session by itself after the person's minutes.
+
+While a session is held, the Restream tab has one line above the places (`public/js/restream-hold.js`):
+"Your places show 'Back in a moment' for up to 4 more minutes", with **End now**, which ends it on every place.
+`GET /api/restream/hold?managed_stream_id=N` answers `{ held, minutes_left, since }` (`minutes_left` null when the
+person's minutes could not be read there; `held: false` when OBS came back while OpenRestream was read, or the minutes
+are over); `POST /api/restream/hold/end { managed_stream_id }` ends it (`ended: false` when nothing was held any more:
+the tab then says so, not "Ended"; 502 when OpenRestream was not reached). Only the person's own slot is found. The tab
+asks again every 30 s while the Restreams fold is open and the page in view, held or not, and at once when the fold is
+opened, so a loss after the panel was opened gets its line without a reload.
+
+So far only OBS (RTMP) streams are held; the studio, phones, WHIP and JSMPEG end their session on a loss as before. The
+minutes and the card's two colours are set on OpenRestream's stream page for now.
 
 ### Moving everybody over
 
@@ -321,6 +360,12 @@ never a real site).
 
 ## Tests
 
+- `test/openre-hold-rtmp.test.js`: the real RTMP server and a real RTMP publisher: killed without a goodbye (held, not
+  ended), back within the grace and after it (a new Live stream, the same session), a goodbye, End pressed while OBS
+  is away, End now (and its retry after a 503), Stop on a place, the studio after OBS, not back, a come-back during the
+  tab's read, a second loss before the come-back's answer, End now still on its way when OBS comes back, a Live restart and the switch off.
+- `test/restream-hold-chrome.test.js`: the held line and End now at 390 and 1280, dark and light; a loss after the
+  panel opened (the fold opened, then the poll); End now answered `ended: false`.
 - `test/openre-accounts.test.js`: `/api/restream/accounts` switched off, away, on, Live's own connection,
   connect addresses, and a key from the account or typed.
 - `test/openre-one-title.test.js`: One title everywhere off there, off for the person, on (one call, as written,
