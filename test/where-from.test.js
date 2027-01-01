@@ -1,5 +1,5 @@
 'use strict';
-// Who came from where (server/analytics/where-from.js, migration 0109):
+// Who came from where (server/analytics/where-from.js, migration 0111):
 //   - a slot's switch is off to begin with, and nothing is counted until the streamer turns it on in Go live;
 //   - on, each minute keeps how many watch on each place, a place without a number as null (never a guess);
 //   - the streamer's page: one plain sentence, each place's average and peak, the title changes as moments, and
