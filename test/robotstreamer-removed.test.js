@@ -8,7 +8,7 @@
 //   - /api/robotstreamer/*, /ws/robotstreamer-publish and its pages-elsewhere routes have no handler of their own: they
 //     answer 404 like any unknown address, and the WebSocket path gets that answer, never a dropped socket;
 //   - nothing under server/, public/ or docs/ names it (migrations that ran, the CHANGELOG and tests keep their words);
-//   - migration 0106 emptied the stored keys; the contract migration 0112 drops the table, its index and columns, and
+//   - migration 0106 emptied the stored keys; the contract migration 0114 drops the table, its index and columns, and
 //     the versions of a page there, keeping every other site's.
 //   node --import ./test/helpers/pg-preload.mjs test/robotstreamer-removed.test.js
 const assert = require('assert');
@@ -149,10 +149,10 @@ const json = (r) => { try { return JSON.parse(r.body); } catch { return null; } 
 
     // The contract migration: the table, its index and columns are gone at boot; only that site's page versions go.
     await db.initDb();
-    const sql = fs.readFileSync(path.join(ROOT, 'migrations', '0112_drop_retired_integration.sql'), 'utf8');
+    const sql = fs.readFileSync(path.join(ROOT, 'migrations', '0114_drop_retired_integration.sql'), 'utf8');
     assert.match(sql, /^-- phase: contract$/m);
     assert.match(sql, /^-- after: 0002$/m, 'it names the expand that made the table');
-    assert.ok(await db.get("SELECT id FROM ov_migrations WHERE id = '0112'"), 'migration 0112 ran at boot');
+    assert.ok(await db.get("SELECT id FROM ov_migrations WHERE id = '0114'"), 'migration 0114 ran at boot');
     assert.ok(await db.get("SELECT id FROM ov_migrations WHERE id = '0106'"), 'after 0106 emptied the keys');
     const exists = async (name) => !!(await db.get('SELECT 1 AS x FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname = ?', [name]));
     assert.strictEqual(await exists('robotstreamer_integrations'), false, 'the table is gone');

@@ -1,6 +1,6 @@
 # Retired integration tables: what is left for a contract migration
 
-Migration `0112_drop_retired_integration` dropped the removed integration's table, its index and its columns, and the
+Migration `0114_drop_retired_integration` dropped the removed integration's table, its index and its columns, and the
 versions of a page on that site. One column is left:
 
 - `managed_streams.slot_powerchat_count_rs_views`. The slot settings still read and save it
