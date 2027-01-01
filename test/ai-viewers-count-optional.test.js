@@ -12,12 +12,8 @@ const path = require('path');
 
 (async () => {
     const restream = require('../server/streaming/restream-manager');
-    const rs = require('../server/integrations/robotstreamer-service');
     const bs = require('../server/streaming/broadcast-server');
     restream.getExternalViewerCountsForUser = async () => ({ total: 3, breakdown: [{ platform: 'twitch', count: 3 }] });
-    rs.getRsViewerCount = () => 0;
-    rs.chatBridges = new Map();
-    rs._activePublish = new Set();
     bs.getViewerCount = () => 0;
     const engine = require('../server/ai/viewers/engine');
     engine.activeViewerCount = (id) => (Number(id) === 9700 ? 12 : 0);

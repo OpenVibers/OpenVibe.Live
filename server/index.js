@@ -32,13 +32,7 @@ process.on('uncaughtException', (err) => {
 });
 
 // Node >=15 defaults to --unhandled-rejections=throw, i.e. ONE stray rejected promise
-// anywhere kills the whole server. That is not a theoretical risk here: werift dispatches
-// RTP to its sender through Event.execute(), which invokes an `async` subscriber WITHOUT
-// awaiting or catching it (werift/lib/common/src/event.js). So every rs-passthrough-relay
-// videoTrack.writeRtp() spawns a floating promise, and any DTLS/SRTP hiccup inside
-// RTCRtpSender.sendRtp() surfaces here — taking down streaming, chat and the API with it,
-// and skipping rsPassthroughRelay.stopAll() so RobotStreamer is left holding stale
-// producers (black video, audio still playing) until its own ICE timeout reaps them.
+// anywhere kills the whole server, taking down streaming, chat and the API with it.
 // A rejected promise is a bug to fix, never a reason to drop every live viewer: log it
 // loudly with the stack and keep serving.
 process.on('unhandledRejection', (reason) => {
@@ -114,10 +108,8 @@ const recorder = require('./streaming/recorder');
 const adminRoutes = require('./admin/routes');
 const { requireAuth } = require('./auth/auth');
 const permissions = require('./auth/permissions');
-const robotStreamerRoutes = require('./integrations/routes');
 const themeRoutes = require('./themes/routes');
 const metaRoutes = require('./meta/routes');
-const robotStreamerService = require('./integrations/robotstreamer-service');
 const chatRelayService = require('./integrations/chat-relay-service');
 
 // Restream
@@ -204,11 +196,6 @@ const stopper = gracefulStop({
         () => { const n = require('./ai/transcribe').killActive(); if (n) console.log(`[Server] Killed ${n} transcription child(ren)`); },
         () => { const n = require('./ai/timeline-job').stopAll(); if (n) console.log(`[Server] Stopped ${n} continuous audio capture(s)`); },
         () => { require('./ai/media-analysis').killActive(); },
-        // Cleanly END RobotStreamer passthrough streams FIRST (before the exit races the reconnect).
-        // This closes our protoo peers so RS's SFU closes the producers now and tells its viewers,
-        // instead of leaving stale producers that black out RS video (audio still playing) on the next
-        // go-live until viewers refresh. Done up-front so RS has the whole shutdown window to propagate.
-        () => { const n = require('./integrations/rs-passthrough-relay').stopAll(); if (n) console.log(`[Server] Closed ${n} RobotStreamer passthrough(s)`); },
         // No new background runs from here on (the jobs helper's loops); and end SSE streams so
         // the drain can actually complete instead of always hitting the deadline.
         () => { require('./utils/jobs').stopAll(); },
@@ -234,8 +221,6 @@ const stopper = gracefulStop({
         async () => { try { await analyticsStore.close(); } catch (err) { console.error('[Analytics] Shutdown:', err); } },
         async () => { if (telemetryRetention) await telemetryRetention.stop(); await telemetry.stop(); },   // request telemetry flushes while the database is open
         async () => {
-            // A RobotStreamer passthrough's end, written by its stopAll() above, lands before the database closes.
-            await require('./integrations/rs-signoff').settled();
             await db.close();
             console.log('[Server] Goodbye — keep the vibe alive.');
         },
@@ -1023,7 +1008,7 @@ app.use('/api/admin/rundown', require('./rundown/admin').router);
 app.use('/api/admin', adminRoutes);
 app.use('/api/mod', require('./admin/mod-routes'));
 app.use('/api/mod', require('./admin/archive-requests-routes').createArchiveRequestsRouter());
-app.use('/api/robotstreamer', robotStreamerRoutes);
+app.use('/api/robotstreamer', (req, res) => res.status(410).json({ error: 'No longer served' }));
 app.use('/api/restream', restreamRoutes);
 // Stream thumbnails are public pictures other OpenVibe sites show (the network's front door lists who is live), so
 // they may be embedded cross-site; everything else keeps helmet's same-origin resource policy.
@@ -1503,8 +1488,6 @@ server.on('upgrade', async (req, socket, head) => {
     }
     if (broadcastPath) {
         broadcastServer.handleUpgrade(req, socket, head);
-    } else if (url.startsWith('/ws/robotstreamer-publish')) {
-        robotStreamerService.handleUpgrade(req, socket, head);
     }
 });
 
@@ -1562,17 +1545,11 @@ async function start() {
     // Group calls and voice channels are OpenVibe.Chat's (/ws/call is routed there by nginx).
 
     for (const stream of await db.getLiveStreams()) {
-        robotStreamerService.startForStream(stream).catch((err) => {
-            console.warn(`[RS] Restore failed for stream ${stream.id}:`, err.message);
-        });
         chatRelayService.startForStream(stream).catch((err) => {
             console.warn(`[ChatRelay] Restore failed for stream ${stream.id}:`, err.message);
         });
         try { require('./integrations/ai-chatbot-service').startForStream(stream); } catch (err) { console.warn(`[AI-Bots] Restore failed for stream ${stream.id}:`, err.message); }
     }
-    // RobotStreamer robots whose passthrough ended in the last 24 hours and were not seen offline there are looked at
-    // again: a restart in between lost their timer (rs-signoff.js).
-    require('./integrations/rs-signoff').resume().catch((err) => console.warn('[RS Sign-off] resume failed:', err.message));
 
     // 4e. Refresh heartbeats for streams surviving a server restart
     // After a deploy/restart, is_live=1 streams have stale heartbeats from before
@@ -1629,8 +1606,7 @@ async function start() {
     });
     rtmpServer.on('unpublish', ({ streamId }) => {
         restreamManager.stopAllForStream(streamId);
-        // OBS stopped: the RS chat mirror/passthrough, chat relays and AI bots end with the ingest.
-        try { robotStreamerService.stopForStream(streamId); } catch (err) { console.warn('[RS] stop on unpublish failed:', err.message); }
+        // OBS stopped: the chat relays and AI bots end with the ingest.
         try { chatRelayService.stopForStream(streamId); } catch { /* non-critical */ }
         try { require('./integrations/ai-chatbot-service').stopForStream(streamId); } catch { /* non-critical */ }
     });
@@ -1760,8 +1736,6 @@ async function start() {
         // The Rundown's episode pictures: one editorial illustration per episode, due-based and capped (server/rundown/pictures.js).
         try { require('./rundown/pictures').start(); } catch (e) { console.warn('[Rundown] picture job not started:', e.message); }
         try { require('./bench-stream/service').startJobs(); } catch (e) { console.warn('[BenchStream] poll job not started:', e.message); }
-        // Every RobotStreamer chat message, any robot, logged where it was sent (Chat's relay_log; integrations/rs-chat-log.js).
-        try { require('./integrations/rs-chat-log').start(); } catch (e) { console.warn('[RS log] not started:', e.message); }
         // An agent stream whose publish ticket expired with no renewal ends; expired tickets and sharing deliveries
         // are pruned on the same minute (server/agent-streams/sweep.js).
         try { require('./agent-streams/sweep').start(); } catch (e) { console.warn('[AgentStream] sweep not started:', e.message); }
@@ -1821,8 +1795,6 @@ async function start() {
                 console.warn(`[VOD] Auto-finalize failed for stale stream ${stream.id}:`, err.message);
             });
         }
-        // Stop RS chat bridge for this stream (prevents zombie bridges)
-        robotStreamerService.stopForStream(stream.id);
         // Stop chat relay bridges for this stream
         chatRelayService.stopForStream(stream.id);
         // Stop AI chatbots for this stream
