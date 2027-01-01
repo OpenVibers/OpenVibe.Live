@@ -5940,7 +5940,7 @@ function _glOneAccounts(accounts, withChat) {
     }
     return _glOneEl('div', { class: 'gl-one-accounts' },
         _glOneEl('p', { class: 'gl-one-line', text: 'Connect each account once. Your places and your chat use it from then on.' }), list,
-        _glOne.title ? _glOneTitle(_glOne.title, withChat, live) : null);
+        _glOne.title ? _glOneTitle(_glOne.title, withChat) : null);
 }
 
 /* One title everywhere (/api/restream/one-title, server/openre/one-title.js): the person's switch, and what each
@@ -5950,7 +5950,7 @@ let _glOneTitleTimer = null;
 // A save not answered yet ({ on }): like One chat's switches, it shows as pressed and cannot be pressed again, and a
 // read of the whole part meanwhile neither draws the older state nor drops the save's answer.
 let _glOneTitleSaving = null;
-function _glOneTitle(t, withChat, live) {
+function _glOneTitle(t, withChat) {
     const names = (t.platforms || []).join(' and ');
     const part = _glOneEl('div', { class: 'gl-one-title', role: 'group', 'aria-label': 'One title everywhere' },
         _glOneSwitch('gl-one-title-on', 'One title everywhere', `The title and category you set here also go to ${names}, just as you wrote them. Keep title rests there while this is on.`,
@@ -5962,7 +5962,7 @@ function _glOneTitle(t, withChat, live) {
     for (const p of said) {
         const ok = p.state === 'set' || p.state === 'unchanged';
         const go = p.connect_url ? _glOneEl('a', { class: 'btn btn-small btn-outline gl-one-said-go', href: _glOneConnectUrl(p, withChat),
-            text: 'Connect again', 'aria-label': `Connect ${p.name} again`, ...(live ? { target: '_blank', rel: 'noopener', onclick: () => { _glOneAway = true; } } : {}) }) : null;
+            text: 'Connect again', 'aria-label': `Connect ${p.name} again`, ...(_glOneLive() ? { target: '_blank', rel: 'noopener', onclick: () => { _glOneAway = true; } } : {}) }) : null;
         list.append(_glOneEl('li', { class: `gl-one-said-row ${ok ? 'is-ok' : 'is-not'}`, 'data-platform': p.platform },
             _glOneEl('i', { class: `${_GL_ONE_ICONS[p.platform] || 'fa-solid fa-globe'} gl-one-said-mark`, 'aria-hidden': 'true' }),
             _glOneEl('span', { class: 'gl-one-said-text', text: p.message }), go));
