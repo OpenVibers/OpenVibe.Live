@@ -149,8 +149,11 @@ let _heroCopyPaused = false;
 function _heroFillLine(line, phrase) {
     const act = line.querySelector('.hero-activity');
     line.querySelector('.hero-rotate').textContent = phrase;
-    act.textContent = OVHomeHeroCopy.activity(_heroSloganView?.activities, phrase);
-    act.toggleAttribute('data-compact', OVHomeHeroCopy.compactActivity(act.textContent));
+    const H = window.OVHomeHeroCopy;
+    if (H) {
+        act.textContent = H.activity(_heroSloganView?.activities, phrase);
+        act.toggleAttribute('data-compact', H.compactActivity(act.textContent));
+    }
 }
 
 function _setHeroAudience(copy, phrase) {
@@ -446,11 +449,19 @@ function animateHeightChange(wrap, mutate, opts = {}) {
 /* The stat board's cells, numbers and pills are drawn by home-hero-copy.js `board`, the module the server's first paint
    draws the same board with (server/seo/pages.js): a second copy here drifted from the server's once already. The names
    below are the ones this file's poller (_applyHeroStatsLive) rewrites a pill or a number with, in place. */
-const _heroBoard = () => window.OVHomeHeroCopy.board;
+const _heroBoard = () => window.OVHomeHeroCopy?.board;
+// A failed first-paint helper tag is remembered by the loader. Ask its small ready feature to recover it,
+// at most three times per visit, without blocking the first paint or the stats poll.
+function _tryHeroCopy(view) {
+    if (_heroBoard() || view.heroCopyLoading || (view.heroCopyTries || 0) >= 3 || !window.ov?.load) return;
+    view.heroCopyTries = (view.heroCopyTries || 0) + 1;
+    view.heroCopyLoading = true;
+    window.ov.load('homeHeroCopy').catch(() => {}).finally(() => { view.heroCopyLoading = false; });
+}
 function _baselineDeltaHTML(now, avg, peak, window = '24h', shownNow = now) { return _heroBoard().baseline(now, avg, peak, window, shownNow); }
 function _heroWindowDeltaHTML(w, pw) { return _heroBoard().week(w, pw); }
 function _heroRecentDeltaHTML(rec, u = '') { return _heroBoard().recent(rec, u); }
-function _heroStatFmt(n) { return _heroBoard().fmt(n); }
+function _heroStatFmt(n) { return _heroBoard()?.fmt(n) ?? Math.max(0, Math.round(Number(n) || 0)).toLocaleString('en-US'); }
 function _heroCountUp(el, target) {
     const dur = 1100, start = performance.now();
     const step = (now) => {
@@ -471,6 +482,14 @@ function renderHeroStats(stats) {
 function _renderHeroStats(stats) {
     const wrap = document.getElementById('hero-stats');
     if (!wrap || !stats) return;
+    const view = _heroSloganView;
+    if (!_heroBoard()) {
+        // The printed strip is still useful. Keep a full answer for one enhancement when the helper comes back.
+        if (view) { view.heroBoardWaiting = stats; _applyHeroStatsLive(wrap, view, stats); }
+        _startHeroStatsLive();
+        return;
+    }
+    if (view) view.heroBoardWaiting = null;
     // One stat BOARD: every themed group is a full-width row (kicker on the left, chips
     // on a shared column grid), so rows line up edge to edge instead of floating as
     // differently-sized islands. Chips keep short uniform labels (full meaning in the
@@ -749,38 +768,43 @@ function _applyHeroStatsLive(wrap, view, d, late = false) {
     const counts = { ...d, ...view.chatCounts };
     const outages = view.chatCountOutages;
 
-    // Deltas move too — refresh them in place rather than rebuilding the chip.
-    const DELTA_FOR = {
-        users: counts.recent?.users, anons: counts.recent?.anons,
-        streamers: counts.recent?.streamers,
-        liveSessions: counts.recent?.sessions,
-        hoursWatched: counts.recent?.hoursWatched,
-    };
-    // Keep the same chip and focus in both views. One unknown window hides the comparison
-    // without hiding a verified count; a later complete pair can restore the pill.
-    const comparison = outages.includes('weeklyActive') || outages.includes('prevWeeklyActive')
-        ? '' : _heroWindowDeltaHTML(counts.weeklyActive, counts.prevWeeklyActive);
-    _setHeroStatDelta(wrap, 'weeklyActive', comparison);
-    const messageDelta = outages.includes('chatMessages') || !Number.isFinite(counts.chatMessages)
-        ? '' : _heroRecentDeltaHTML(view.recentMessages);
-    _setHeroStatDelta(wrap, 'chatMessages', messageDelta);
-    // The two instantaneous readings are re-rendered whole: their pill is a percentage
-    // against a moving baseline, not a running total, so patching one number isn't enough.
-    const cc = d.concurrency || {};
-    const reBase = [['liveNow', d.liveNow, cc.liveAvg24h, cc.livePeak24h], ['viewersNow', d.viewersAnalyticsNow ?? d.viewersNow, cc.viewersAvg24h, cc.viewersPeak24h, d.viewersNow]];
-    for (const [key, now, avg, peak, shown] of reBase) {
-        wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => {
-            const html = _baselineDeltaHTML(now, avg, peak, '24h', shown);
-            // Replacing the node every ten seconds whether or not it changed was a steady
-            // stream of mutations for every observer watching the board.
-            if (html && el.outerHTML !== html) el.outerHTML = html;
-        });
-    }
-    for (const [key, rec] of Object.entries(DELTA_FOR)) {
-        if (outages.includes(key)) continue;
-        const html = _heroRecentDeltaHTML(rec, key === 'hoursWatched' ? 'h' : '');
-        if (!html) continue;
-        wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta:not(.hero-stat-stale-note)`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
+    if (_heroBoard()) {
+        // Deltas move too — refresh them in place rather than rebuilding the chip.
+        const DELTA_FOR = {
+            users: counts.recent?.users, anons: counts.recent?.anons,
+            streamers: counts.recent?.streamers,
+            liveSessions: counts.recent?.sessions,
+            hoursWatched: counts.recent?.hoursWatched,
+        };
+        // Keep the same chip and focus in both views. One unknown window hides the comparison
+        // without hiding a verified count; a later complete pair can restore the pill.
+        const comparison = outages.includes('weeklyActive') || outages.includes('prevWeeklyActive')
+            ? '' : _heroWindowDeltaHTML(counts.weeklyActive, counts.prevWeeklyActive);
+        _setHeroStatDelta(wrap, 'weeklyActive', comparison);
+        const messageDelta = outages.includes('chatMessages') || !Number.isFinite(counts.chatMessages)
+            ? '' : _heroRecentDeltaHTML(view.recentMessages);
+        _setHeroStatDelta(wrap, 'chatMessages', messageDelta);
+        // The two instantaneous readings are re-rendered whole: their pill is a percentage
+        // against a moving baseline, not a running total, so patching one number isn't enough.
+        const cc = d.concurrency || {};
+        const reBase = [['liveNow', d.liveNow, cc.liveAvg24h, cc.livePeak24h], ['viewersNow', d.viewersAnalyticsNow ?? d.viewersNow, cc.viewersAvg24h, cc.viewersPeak24h, d.viewersNow]];
+        for (const [key, now, avg, peak, shown] of reBase) {
+            wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => {
+                const html = _baselineDeltaHTML(now, avg, peak, '24h', shown);
+                // Replacing the node every ten seconds whether or not it changed was a steady
+                // stream of mutations for every observer watching the board.
+                if (html && el.outerHTML !== html) el.outerHTML = html;
+            });
+        }
+        for (const [key, rec] of Object.entries(DELTA_FOR)) {
+            if (outages.includes(key)) continue;
+            const html = _heroRecentDeltaHTML(rec, key === 'hoursWatched' ? 'h' : '');
+            if (!html) continue;
+            wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta:not(.hero-stat-stale-note)`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
+        }
+    } else {
+        // Do not leave comparisons from the printed snapshot beside newer numbers.
+        wrap.querySelectorAll('[data-stat] .hero-stat-delta:not(.hero-stat-stale-note)').forEach(el => el.remove());
     }
     for (const [key, value] of Object.entries(counts)) {
         if (key === 'recent' || key === 'chatCountOutages') continue;
@@ -805,7 +829,17 @@ function _applyHeroStatsLive(wrap, view, d, late = false) {
     // Somebody went live, or the last one ended: the panel turns in place, the same height either way. Every answer
     // is applied: the first with facts builds the quiet layer under a board drawn without it, and one without them
     // (null, the read unavailable) shows the live numbers rather than keeping an older "Nobody is live".
-    if (!late && window.OVHomeHeroCopy && OVHomeHeroCopy.now) OVHomeHeroCopy.now.apply(wrap.querySelector('.hsd-now'), d.quiet || null);
+    if (!late) {
+        if (window.OVHomeHeroCopy?.now) window.OVHomeHeroCopy.now.apply(wrap.querySelector('.hsd-now'), d.quiet || null);
+        else {
+            // The helper cannot redraw the quiet layer. Show the confirmed numeric row instead of old quiet words.
+            const now = wrap.querySelector('.hsd-now');
+            now?.removeAttribute('data-quiet');
+            const row = now?.querySelector('.hsd-now-row'), quiet = now?.querySelector('.hsd-quiet');
+            row?.removeAttribute('inert'); row?.removeAttribute('aria-hidden');
+            quiet?.setAttribute('inert', ''); quiet?.setAttribute('aria-hidden', 'true');
+        }
+    }
     // The "Live" chip glows when anyone is on air. The Watching chip's visible AI split and its tooltip/aria
     // disclosure follow the same poll, not just the first render.
     const aiNow = Number(d.aiViewersNow) || 0;
@@ -821,7 +855,7 @@ function _applyHeroStatsLive(wrap, view, d, late = false) {
             tip.title = _homeWatchTitle(aiNow, aiIncludedNow);
             chip.dataset.tip = JSON.stringify(tip);
         }
-        chip.setAttribute('aria-label', `Watching${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time`);
+        if (chip.dataset.metric) chip.setAttribute('aria-label', `Watching${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time`);
     });
     // An open stats panel says the same current numbers as the board (stats-nerds.js, loaded on the first chart click).
     if (typeof window !== 'undefined' && typeof window.refreshStatsNerds === 'function') window.refreshStatsNerds();
@@ -846,6 +880,14 @@ function _startHeroStatsLive() {
             _heroStatsBackoff = 0;
             view.liveStats = d;
             _rememberHeroChatStats(view, d, true);
+            _tryHeroCopy(view);
+            if (view.heroBoardWaiting && _heroBoard()) {
+                const full = view.heroBoardWaiting;
+                const stats = { ...full, ...d, recent: { ...full.recent, ...d.recent }, ...view.chatCounts };
+                if (view.chatCountOutages.includes('weeklyActive') || view.chatCountOutages.includes('prevWeeklyActive')) stats.prevWeeklyActive = null;
+                stats.recent.messages = view.chatCountOutages.includes('chatMessages') ? null : view.recentMessages;
+                renderHeroStats(stats);
+            }
             _applyHeroStatsLive(wrap, view, d);
             next(BASE);
         } catch {
@@ -1143,7 +1185,7 @@ function _applyHeroSlogans(view, input) {
         return true;
     }
 
-    const batch = OVHomeHeroCopy.parse(input);
+    const batch = window.OVHomeHeroCopy?.parse(input);
     if (!batch || batch.updated_at < view.updatedAt || (batch.updated_at === view.updatedAt && view.confirmed)
         || (view.withdrawn && (!Number.isSafeInteger(observed) || observed <= view.observedAt))) return false;
     view.withdrawn = false;
@@ -1191,6 +1233,7 @@ async function loadHeroData() {
         loading: true, clock: null, retry: null, overdue: null,
     };
     _mountHeroCopy(view);
+    _tryHeroCopy(view);
     view.updatedAt = Number(view.copy.authored?.dataset.heroRevision) || 0;
     view.observedAt = Number(view.copy.authored?.dataset.heroObservedAt) || 0;
     view.withdrawn = view.copy.authored?.dataset.heroWithdrawn === 'true';
@@ -1359,7 +1402,7 @@ function startSloganCountdown(view, nextAt) {
     };
     if (nextAt) el.dataset.nextAt = String(nextAt);
     else delete el.dataset.nextAt;
-    if (!nextAt) { _showSloganTimer(el, false); ensureRefreshPoll(); return; }
+    if (!nextAt || !window.OVHomeHeroCopy) { _showSloganTimer(el, false); ensureRefreshPoll(); return; }
     const tick = () => {
         if (!_heroSlogansCurrent(view)) { _stopHeroSlogans(view); return; }
         const now = Date.now();
