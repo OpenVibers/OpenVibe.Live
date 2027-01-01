@@ -105,13 +105,15 @@ const server = http.createServer((req, res) => {
         if (req.method === 'GET' && url.pathname === API) return send(200, { site: 'RobotStreamer', fields: rs.fields(), page, versions, ...(aRef ? { page_ref: aRef } : {}) });
         // A name of 200 letters is answered late: after the answer to what was typed next.
         if (req.method === 'POST' && url.pathname === `${API}/check`) return setTimeout(() => send(200, { problems: rs.check(json.field, json.value) }), json.field === 'name' && String(json.value).length >= 200 ? 900 : 0);
-        if (req.method === 'PUT' && url.pathname === API) {
+        const paired = url.pathname === `${API}/panels-and-presses`;
+        if (req.method === 'PUT' && (url.pathname === API || paired)) {
             puts.push(json);
-            const fields = Object.entries(json).filter(([k]) => k !== 'page_ref');
+            const fields = Object.entries(json).filter(([k]) => k !== 'page_ref' && k !== 'presses');
             const reply = () => {
                 for (const [k, v] of fields) { const p = rs.check(k, v); if (p.length) return send(400, { error: p[0].words, problems: p }); }
+                if (paired) { pressPuts.push(json.presses); presses = json.presses; }
                 for (const [k, v] of fields) { versions[k]++; page[k] = v; }
-                return send(200, { changed: true, page });
+                return send(200, { changed: true, page, presses });
             };
             return holdPut ? holdPut.push(reply) : reply();
         }
@@ -180,6 +182,7 @@ async function switchDuringCheck(browser, base) {
     const aLanded = async () => {
         await h.eventually(async () => assert.ok(puts.length === 1 && pressPuts.length === 1, JSON.stringify([puts.length, pressPuts.length, bWrites.map((w) => `${w.method} ${w.path}`)])), { timeout: 4000, every: 50 });
         assert.strictEqual(puts[0].page_ref, 'a-ref', 'the rows go to A with A\'s page_ref');
+        assert.deepStrictEqual(puts[0].presses, pressPuts[0], 'one PUT carries both rows and actions');
         assert.deepStrictEqual(puts[0].panels.map((r) => r.buttons.map((b) => b.command)), [['forward', 'back', 'left', 'right', 'harvest', 'water']]);
         assert.deepStrictEqual(Object.values(pressPuts[0].commands).map((c) => c.stage), STAGE, 'what each press does goes to A');
     };

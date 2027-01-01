@@ -103,7 +103,7 @@ async function keepChanged(site, connection, ref, before, diff) {
  * pageRef: the page the owner was shown (read's page_ref). Given, the page there must still be that one; a site whose
  * page moves (pageMoves) needs it for the owner's own writes. A title mirror names none: it goes to the page there now.
  */
-async function writeChanges(site, connection, changes, { source = 'owner', throttle = true, remember = true, trusted = false, pageRef } = {}) {
+async function writeChanges(site, connection, changes, { source = 'owner', throttle = true, remember = true, trusted = false, pageRef, presses } = {}) {
     const rules = site.fields();
     const problems = [];
     for (const [field, value] of Object.entries(changes || {})) {
@@ -131,26 +131,44 @@ async function writeChanges(site, connection, changes, { source = 'owner', throt
             }
             const wanted = Object.fromEntries(Object.entries(changes).map(([k, v]) => [k, site.prepare ? site.prepare(k, v, before, { trusted }) : v]));
             diff = Object.fromEntries(Object.entries(wanted).filter(([k, v]) => !same(site, k, v, before[k])));
-            if (!Object.keys(diff).length) return { changed: false, page: shown(site, before) };
+            const moved = Object.keys(diff).length > 0;
+            if (!moved && !presses) return { changed: false, page: shown(site, before) };
             const wait = (lastWrite.get(account) || 0) + GAP_MS - clock();
-            if (throttle && wait > 0) {
+            if (moved && throttle && wait > 0) {
                 const s = Math.ceil(wait / 1000);
                 throw new PageError(`One save a minute on ${site.label}. Try again in ${s} seconds.`, 429, { retryAfter: s });
             }
-            if (throttle) lastWrite.set(account, clock());
-            sent = true;
-            const refused = await site.write(connection, diff, before);
-            if (refused.length) throw new PageError(`${site.label} refused it: ${refused[0].words}`, 422, { refused });
-            const after = await site.read(connection);
-            const lost = Object.keys(diff).filter(k => !same(site, k, after[k], diff[k]));
-            if (lost.length) throw new PageError(`${site.label} did not keep your ${lost.join(' and ')}.`, 502, { lost });
+            let after = before, choice;
+            const publish = async (saved) => {
+                if (saved && (saved.token !== connection.token || site.pageKey(saved) !== ref)) {
+                    throw new PageError('Read your RobotStreamer page again before saving.', 409, { code: 'page-moved' });
+                }
+                if (!moved) return;
+                if (throttle) lastWrite.set(account, clock());
+                sent = true;
+                try {
+                    const refused = await site.write(connection, diff, before);
+                    if (refused.length) throw new PageError(`${site.label} refused it: ${refused[0].words}`, 422, { refused });
+                    after = await site.read(connection);
+                } catch (err) {
+                    // The reply may have been lost after the rows landed. Verify, never send them twice.
+                    if (!presses || err instanceof PageError) throw err;
+                    after = await site.read(connection);
+                    if (!same(site, 'panels', after.panels, diff.panels)) throw err;
+                }
+                const lost = Object.keys(diff).filter(k => !same(site, k, after[k], diff[k]));
+                if (lost.length) throw new PageError(`${site.label} did not keep your ${lost.join(' and ')}.`, 502, { lost });
+            };
+            if (presses) {
+                choice = await require('../integrations/rs-presses').save(connection.user_id, connection.managed_stream_id, presses, publish);
+            } else await publish();
             if (remember) {
                 for (const k of Object.keys(diff)) {
                     // The page has changed already: a version that could not be kept is said in the log, not as a failure.
                     await keep(site, connection, ref, k, before[k]).catch((err) => console.warn('[PagesElsewhere] version not kept:', err.message));
                 }
             }
-            return { changed: true, page: shown(site, after) };
+            return { changed: true, page: shown(site, after), ...(choice ? { presses: choice } : {}) };
         } catch (err) {
             if (sent && remember) await keepChanged(site, connection, ref, before, diff);
             if (err instanceof PageError) throw err;
@@ -177,9 +195,10 @@ async function read({ site: name, userId, slotId }) {
 }
 
 /** The owner's own typing, saved: { changed, page }. */
-async function save({ site: name, userId, slotId, changes, pageRef }) {
+async function save({ site: name, userId, slotId, changes, pageRef, presses }) {
     const site = siteOf(name);
-    return writeChanges(site, await ownConnection(site, userId, slotId), changes, { pageRef: pageRef || undefined });
+    return writeChanges(site, await ownConnection(site, userId, slotId), changes, { pageRef: pageRef || undefined,
+        presses: name === 'robotstreamer' ? presses : undefined });
 }
 
 /** Back to the version before the last change of one field, on the page the owner was shown (pageRef). */

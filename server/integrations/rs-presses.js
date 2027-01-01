@@ -261,11 +261,21 @@ async function read(userId, slotId) {
 }
 
 /** Saved, and the slot's live stream follows at once: listening starts, changes or stops. */
-async function save(userId, slotId, body) {
+async function save(userId, slotId, body, publish) {
     const row = await ownRow(userId, slotId);
     const out = check(body);
     if (out.problems) throw new PressError(out.problems[0], 400, { problems: out.problems });
-    const fresh = await db.upsertRobotStreamerIntegration(row.user_id, { button_presses: JSON.stringify(out.settings) }, row.managed_stream_id);
+    const store = () => db.upsertRobotStreamerIntegration(row.user_id, { button_presses: JSON.stringify(out.settings) }, row.managed_stream_id);
+    // Stage the mapping before sending rows. A refusal rolls it back; never replay an external write
+    // on a database retry, or change the live listener before the mapping has committed.
+    const fresh = publish ? await db.tx(async () => {
+        const saved = await store();
+        if (!saved?.token || saved.token !== row.token || saved.robot_id !== row.robot_id) {
+            throw new PressError('Read your RobotStreamer page again before saving.', 409);
+        }
+        await publish(saved);
+        return saved;
+    }, { retries: 0 }) : await store();
     for (const l of [...listeners.values()]) if (Number(l.slotId) === Number(row.managed_stream_id)) stopListener(l);
     if (out.settings.on) {
         for (const s of await db.getLiveStreamsByUserId(row.user_id)) if (Number(s.managed_stream_id) === Number(row.managed_stream_id)) await start(s, fresh);

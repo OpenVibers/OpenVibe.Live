@@ -356,6 +356,43 @@ await assert.rejects(fresh.save({ site: 'robotstreamer', userId: 1, slotId: s42,
 dropKeys = false;
 accounts.alex.robots.get('42').panels = panels;
 
+// A single save for rows and their actions: never publish rows after a failed mapping write.
+const pairPath = `/${s42}/elsewhere/robotstreamer/panels-and-presses`;
+const pair = { panels: [preset], page_ref: rsSite.pageKey(conn42),
+    presses: { on: false, cooldown: 0, commands: { forward: { label: 'Forward', does: 'stage', stage: 'up' } } } };
+const readChoice = () => require('../server/integrations/rs-presses').read(1, s42);
+const originalChoice = await readChoice();
+later();
+sets = calls.set;
+assert.strictEqual((await call('PUT', pairPath, 2, pair)).status, 403);
+assert.strictEqual((await call('PUT', pairPath, 1, { ...pair, presses: { ...pair.presses, cooldown: -1 } })).status, 400);
+const putChoice = db.upsertRobotStreamerIntegration;
+try {
+    db.upsertRobotStreamerIntegration = async () => { throw new Error('mapping unavailable'); };
+    r = await call('PUT', pairPath, 1, pair);
+    assert.ok(r.status >= 500, 'failed Live save is reported');
+} finally { db.upsertRobotStreamerIntegration = putChoice; }
+assert.strictEqual(calls.set, sets, 'no rows sent on a failed Live write');
+const sendRows = rsSite.write;
+try {
+    rsSite.write = async () => [{ words: 'not saved' }];
+    assert.strictEqual((await call('PUT', pairPath, 1, pair)).status, 422);
+} finally { rsSite.write = sendRows; }
+assert.deepStrictEqual(await readChoice(), originalChoice, 'refused rows roll back the action');
+later();
+r = await call('PUT', pairPath, 1, pair);
+assert.deepStrictEqual([r.status, calls.set, r.json.presses, await readChoice()], [200, sets + 1, pair.presses, pair.presses]);
+assert.strictEqual(accounts.alex.robots.get('42').panels[0].button_panels[0].buttons[0].command, 'forward');
+const sameRows = { ...pair, presses: { ...pair.presses, cooldown: 2 } };
+assert.strictEqual((await call('PUT', pairPath, 1, sameRows)).status, 200);
+assert.deepStrictEqual([calls.set, await readChoice()], [sets + 1, sameRows.presses], 'unchanged rows still save actions');
+later();
+try {
+    rsSite.write = async (...args) => { await sendRows(...args); throw new Error('reply lost'); };
+    r = await call('PUT', pairPath, 1, { ...pair, panels: [keyless] });
+    assert.deepStrictEqual([r.status, calls.set, await readChoice()], [200, sets + 2, pair.presses], 'lost reply: verify, do not resend');
+} finally { rsSite.write = sendRows; }
+
 assert.strictEqual(robotIds(), '42,43,44', 'no robot was ever lost');
 assert.deepStrictEqual([...accounts.sam.robots.keys()], ['90'], 'nobody else\'s account was written');
 for (const b of sentBodies) for (const rb of b.robots) {

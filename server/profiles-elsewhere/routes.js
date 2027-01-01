@@ -14,6 +14,7 @@
  *   POST /managed/:id/elsewhere/:site/check      { field, value } → { problems }: the site's rules as you type (no call there)
  *   GET  /managed/:id/elsewhere/robotstreamer/presses → { on, cooldown, commands: { <command>: { label, does, sound?, say?, stage? } } }
  *   PUT  /managed/:id/elsewhere/robotstreamer/presses   the same → the same, or { error, problems } (400): what a press does
+ *   PUT  /managed/:id/elsewhere/robotstreamer/panels-and-presses { panels, page_ref, presses } → { changed, page, presses }
  *   POST /managed/:id/elsewhere/robotstreamer/presses/check   the same → { problems: [words] }: its rules, nothing saved
  *
  * :site is robotstreamer, twitch, youtube or kick. A refusal answers { error, problems | refused, retry_after } with
@@ -57,6 +58,15 @@ const pageRefOf = (req) => (typeof req.body?.page_ref === 'string' && req.body.p
 const presses = require('../integrations/rs-presses');
 router.get('/managed/:id/elsewhere/robotstreamer/presses', on, requireAuth, (req, res) => answer(req, res, presses.read(req.user.id, req.params.id)));
 router.put('/managed/:id/elsewhere/robotstreamer/presses', on, requireAuth, (req, res) => answer(req, res, presses.save(req.user.id, req.params.id, req.body)));
+router.put('/managed/:id/elsewhere/robotstreamer/panels-and-presses', on, requireAuth, (req, res) => {
+    const { panels, presses: choice } = req.body || {};
+    if (!Array.isArray(panels) || !choice || typeof choice !== 'object' || Array.isArray(choice)
+        || !choice.commands || typeof choice.commands !== 'object' || Array.isArray(choice.commands)) {
+        return res.status(400).json({ error: 'Send the button rows and what each press does.' });
+    }
+    answer(req, res, pages.save({ site: 'robotstreamer', userId: req.user.id, slotId: req.params.id,
+        changes: { panels }, pageRef: pageRefOf(req), presses: choice }));
+});
 // The same rules, nothing saved: the screen asks before it writes the rows on RobotStreamer, so a choice that would be
 // refused never leaves the rows there and the presses here apart.
 router.post('/managed/:id/elsewhere/robotstreamer/presses/check', on, requireAuth, (req, res) => answer(req, res, (async () => ({ problems: presses.check(req.body).problems || [] }))()));

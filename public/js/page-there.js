@@ -353,7 +353,12 @@
                 const { problems = [] } = await api(`${at}/presses/check`, { method: 'POST', body: choice });
                 if (problems.length) throw { status: 400, message: problems[0], data: { problems } };
             }
-            // The rows are RobotStreamer's (one save a minute); what a press does is Live's own, saved right after.
+            // One write: closing the sheet or losing the reply cannot strand a second request.
+            if (rowsDirty && choice) {
+                const saved = await api(`${at}/panels-and-presses`, { method: 'PUT', body: { ...rowsBody, presses: choice } });
+                mine.presses = saved.presses;
+                return saved;
+            }
             const out = rowsDirty ? await api(at, { method: 'PUT', body: rowsBody }) : { changed: false };
             if (choice) {
                 mine.presses = await api(`${at}/presses`, { method: 'PUT', body: choice });
