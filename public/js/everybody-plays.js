@@ -113,7 +113,7 @@
     /** Adds Ask everybody and its panel to the live controls' buttons; tick() is its second. */
     function studioControls(buttons) {
         const ask = el('button', { type: 'button', class: 'bc-ctrl-btn', id: 'bc-btn-poll', 'aria-expanded': 'false', 'aria-controls': 'bc-poll-panel', hidden: true },
-            el('i', { class: 'fa-solid fa-square-poll-horizontal', 'aria-hidden': 'true' }), ' Ask everybody');
+            el('i', { class: 'fa-solid fa-chart-simple', 'aria-hidden': 'true' }), ' Ask everybody');
         const panel = el('section', { class: 'vod-clip-panel ov-poll-studio', id: 'bc-poll-panel', 'aria-label': 'Ask everybody', hidden: true });
         buttons.append(ask);
         buttons.after(panel);
