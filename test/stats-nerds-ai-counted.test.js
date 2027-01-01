@@ -51,6 +51,9 @@ function page(aiHist, held = null) {
     });
     ctx.globalThis = ctx;
     window.api = ctx.api;
+    // The board's cells are home-hero-copy.js's (`board`), loaded before app-home.js as on the page.
+    vm.runInContext(js('home-hero-copy.js'), ctx, { filename: 'home-hero-copy.js' });
+    ctx.OVHomeHeroCopy = window.OVHomeHeroCopy;
     vm.runInContext(js('app-home.js'), ctx, { filename: 'app-home.js' });
     vm.runInContext(js('stats-nerds.js'), ctx, { filename: 'stats-nerds.js' });
     ctx.openStatsNerds = window.openStatsNerds;
