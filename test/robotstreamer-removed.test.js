@@ -5,8 +5,11 @@
 //     every file server/index.js can load is there;
 //   - the media plane no longer offers `rs-relay` in its `can` and takes no `relay` call; the rest of its list stays,
 //     so an older Live still reads it;
-//   - /api/robotstreamer/*, /ws/robotstreamer-publish and its pages-elsewhere routes answer 410;
-//   - migration 0106 empties the stored keys and switches every row off; the rows stay.
+//   - /api/robotstreamer/*, /ws/robotstreamer-publish and its pages-elsewhere routes have no handler of their own: they
+//     answer 404 like any unknown address, and the WebSocket path gets that answer, never a dropped socket;
+//   - nothing under server/, public/ or docs/ names it (migrations that ran, the CHANGELOG and tests keep their words);
+//   - migration 0106 emptied the stored keys; the contract migration 0112 drops the table, its index and columns, and
+//     the versions of a page there, keeping every other site's.
 //   node --import ./test/helpers/pg-preload.mjs test/robotstreamer-removed.test.js
 const assert = require('assert');
 const fs = require('fs');
@@ -82,13 +85,26 @@ const client = require('../server/media-plane/client');
 assert.strictEqual(typeof client.Plane.prototype.relay, 'undefined', 'Live asks the plane for none');
 assert.ok(!('RemoteRelay' in client));
 
-// No fetch, socket or timer of it is started at boot, at go-live or at shutdown.
+// No fetch, socket or timer of it is started at boot, at go-live or at shutdown, and no address of it is kept.
 const index = fs.readFileSync(path.join(ROOT, 'server', 'index.js'), 'utf8');
 assert.ok(!/robotStreamer|rs-signoff|rs-chat-log|rs-passthrough/.test(index), 'server/index.js starts and stops none of it');
-assert.match(index, /app\.use\('\/api\/robotstreamer', \(req, res\) => res\.status\(410\)\.json\(\{ error: 'No longer served' \}\)\);/);
 
+// Nothing under server/, public/ or docs/ names it: no handler, path list, account-data entry or comment.
+const NAME = /robot ?streamer/i;
+const every = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((d) => {
+    const f = path.join(dir, d.name);
+    return d.isDirectory() ? (d.name === 'node_modules' ? [] : every(f)) : [f];
+});
+const tree = ['server', 'public', 'docs'].flatMap((d) => every(path.join(ROOT, d)));
+assert.ok(tree.length > 500, `the scan reached server/, public/ and docs/ (${tree.length} files)`);
+const named = tree.flatMap((f) => fs.readFileSync(f, 'latin1').split('\n')
+    .map((line, i) => (NAME.test(line) ? `${rel(f)}:${i + 1}` : null)).filter(Boolean));
+assert.deepStrictEqual(named, [], 'nothing under server/, public/ or docs/ names it');
+
+// Its WebSocket path answers as any path Live does not serve: a 404, never a dropped socket.
 const { classify } = require('../server/net/ws-paths');
-assert.deepStrictEqual(classify('/ws/robotstreamer-publish?token=x&streamId=1'), { status: '410 Gone', text: 'No longer served' });
+assert.deepStrictEqual(classify('/ws/robotstreamer-publish?token=x&streamId=1'), classify('/ws/nope'));
+assert.deepStrictEqual(classify('/ws/robotstreamer-publish'), { status: '404 Not Found', text: 'No WebSocket here' });
 
 const ask = (port, method, p) => new Promise((resolve, reject) => {
     const req = http.request({ host: '127.0.0.1', port, method, path: p, headers: { 'content-type': 'application/json' } }, (res) => {
@@ -99,41 +115,59 @@ const ask = (port, method, p) => new Promise((resolve, reject) => {
     req.on('error', reject);
     req.end(method === 'GET' ? undefined : '{}');
 });
+const json = (r) => { try { return JSON.parse(r.body); } catch { return null; } };
 
 (async () => {
-    // Its pages-elsewhere routes answer 410, with the feature on or off, signed in or not; the other sites stay.
-    process.env.LIVE_PAGES_ELSEWHERE = '1';
+    // Its old addresses answer as an unknown site or path does, with the feature on or off; the other sites stay.
     const app = express();
     app.use(express.json());
     app.use('/api/streams', require('../server/profiles-elsewhere/routes'));
+    app.get('*', require('../server/web/page-status').spaFallback((res) => res.status(200).send('shell')));
     const server = app.listen(0, '127.0.0.1');
     await new Promise((r) => server.once('listening', r));
     const port = server.address().port;
-    for (const [method, p] of [['GET', '/managed/7/elsewhere/robotstreamer'], ['PUT', '/managed/7/elsewhere/robotstreamer'],
-        ['GET', '/managed/7/elsewhere/robotstreamer/presses'], ['PUT', '/managed/7/elsewhere/robotstreamer/presses'],
-        ['POST', '/managed/7/elsewhere/robotstreamer/presses/check'], ['POST', '/managed/7/elsewhere/robotstreamer/take-back']]) {
-        const r = await ask(port, method, `/api/streams${p}`);
-        assert.deepStrictEqual([r.status, JSON.parse(r.body)], [410, { error: 'No longer served' }], `${method} ${p}`);
+    const OLD = [['GET', '/api/streams/managed/7/elsewhere/robotstreamer'], ['PUT', '/api/streams/managed/7/elsewhere/robotstreamer'],
+        ['GET', '/api/streams/managed/7/elsewhere/robotstreamer/presses'], ['PUT', '/api/streams/managed/7/elsewhere/robotstreamer/presses'],
+        ['POST', '/api/streams/managed/7/elsewhere/robotstreamer/presses/check'], ['POST', '/api/streams/managed/7/elsewhere/robotstreamer/take-back'],
+        ['GET', '/api/robotstreamer/integration'], ['GET', '/api/robotstreamer/status']];
+    for (const flag of ['0', '1']) {
+        process.env.LIVE_PAGES_ELSEWHERE = flag;
+        for (const [method, p] of OLD) {
+            const r = await ask(port, method, p);
+            const other = await ask(port, method, p.replace('robotstreamer', 'nonsense'));
+            assert.notStrictEqual(r.status, 410, `${method} ${p} no longer answers 410 (pages there ${flag})`);
+            assert.deepStrictEqual([r.status, json(r)], [other.status, json(other)], `${method} ${p} answers as an unknown one (pages there ${flag})`);
+            if (flag === '0' || p.startsWith('/api/robotstreamer') || /presses/.test(p)) assert.strictEqual(r.status, 404, `${method} ${p}: 404 (pages there ${flag})`);
+        }
     }
     assert.strictEqual((await ask(port, 'GET', '/api/streams/managed/7/elsewhere/twitch')).status, 401, 'Twitch still asks for a sign-in');
     server.close();
     const pages = require('../server/profiles-elsewhere');
     assert.deepStrictEqual(Object.keys(pages.sites).sort(), ['kick', 'twitch', 'youtube']);
+    // Signed in, the site is one Live does not know: 404 before anything is read.
+    await assert.rejects(pages.read({ site: 'robotstreamer', userId: 1, slotId: 7 }), (e) => e.status === 404);
 
-    // The stored keys are emptied, every row is off, the rows stay.
+    // The contract migration: the table, its index and columns are gone at boot; only that site's page versions go.
     await db.initDb();
-    const sql = fs.readFileSync(path.join(ROOT, 'migrations', '0106_robotstreamer_keys_emptied.sql'), 'utf8');
-    assert.match(sql, /^-- phase: migrate$/m);
-    const ran = await db.get("SELECT id FROM ov_migrations WHERE id = '0106'");
-    assert.ok(ran, 'migration 0106 ran at boot');
+    const sql = fs.readFileSync(path.join(ROOT, 'migrations', '0112_drop_retired_integration.sql'), 'utf8');
+    assert.match(sql, /^-- phase: contract$/m);
+    assert.match(sql, /^-- after: 0002$/m, 'it names the expand that made the table');
+    assert.ok(await db.get("SELECT id FROM ov_migrations WHERE id = '0112'"), 'migration 0112 ran at boot');
+    assert.ok(await db.get("SELECT id FROM ov_migrations WHERE id = '0106'"), 'after 0106 emptied the keys');
+    const exists = async (name) => !!(await db.get('SELECT 1 AS x FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = current_schema() AND c.relname = ?', [name]));
+    assert.strictEqual(await exists('robotstreamer_integrations'), false, 'the table is gone');
+    assert.strictEqual(await exists('idx_rs_integrations_user_slot'), false, 'its index is gone');
+    assert.strictEqual(await exists('page_elsewhere_versions'), true, 'the page versions table stays');
     await db.createUser({ username: 'rsgone', email: 'rsgone@x', password_hash: 'x', display_name: 'rsgone', stream_key: 'rsgone'.padEnd(32, '0') });
     const uid = (await db.getUserByUsername('rsgone')).id;
-    await db.run("INSERT INTO robotstreamer_integrations (user_id, enabled, token, robot_id, stream_name) VALUES (?, 1, 'stored-key-fixture', '77', 'bot')", [uid]);
-    const body = sql.split('\n').filter((l) => !l.startsWith('--')).join('\n').trim();
-    await db.run(body);
-    await db.run(body);   // idempotent
-    const row = await db.get('SELECT token, enabled, robot_id FROM robotstreamer_integrations WHERE user_id = ?', [uid]);
-    assert.deepStrictEqual({ ...row, enabled: Number(row.enabled) }, { token: null, enabled: 0, robot_id: '77' }, 'the key is gone, the row stays');
+    for (const site of ['robotstreamer', 'twitch', 'kick']) {
+        await db.run("INSERT INTO page_elsewhere_versions (user_id, site, page_ref, field, value) VALUES (?, ?, 'p', 'name', '\"x\"')", [uid, site]);
+    }
+    const statements = sql.split('\n').filter((l) => !l.startsWith('--')).join('\n').split(';').map((x) => x.trim()).filter(Boolean);
+    assert.strictEqual(statements.length, 3);
+    for (let run = 0; run < 2; run += 1) for (const st of statements) await db.run(st);   // a second run finds nothing left
+    const sites = (await db.all('SELECT site FROM page_elsewhere_versions WHERE user_id = ? ORDER BY site', [uid])).map((r) => r.site);
+    assert.deepStrictEqual(sites, ['kick', 'twitch'], 'its page versions go, the other sites\' stay');
 
     console.log('robotstreamer-removed: ok');
     process.exit(0);

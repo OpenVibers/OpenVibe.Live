@@ -1007,7 +1007,6 @@ app.use('/api/admin/rundown', require('./rundown/admin').router);
 app.use('/api/admin', adminRoutes);
 app.use('/api/mod', require('./admin/mod-routes'));
 app.use('/api/mod', require('./admin/archive-requests-routes').createArchiveRequestsRouter());
-app.use('/api/robotstreamer', (req, res) => res.status(410).json({ error: 'No longer served' }));
 app.use('/api/restream', restreamRoutes);
 // Stream thumbnails are public pictures other OpenVibe sites show (the network's front door lists who is live), so
 // they may be embedded cross-site; everything else keeps helmet's same-origin resource policy.

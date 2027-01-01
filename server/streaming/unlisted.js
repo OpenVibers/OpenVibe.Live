@@ -1,6 +1,6 @@
 'use strict';
 /**
- * Unlisted streams (migration 0078; the owner, 12-24: a stream that only feeds RobotStreamer has no place on the front
+ * Unlisted streams (migration 0078; the owner, 12-24: a stream that only feeds another site has no place on the front
  * page, "and we also shouldn't have the AI analysis or transcriptions … it's just kind of a waste").
  *
  * An unlisted slot (managed_streams.unlisted) streams, chats, records and restreams like any other. What changes:
