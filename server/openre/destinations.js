@@ -275,6 +275,8 @@ function storeFor(userId, subject) {
             if (!hit) return;
             require('./live-feed').forget(startKey(hit.d));
             await call(() => client.outputs.stop(hit.d.id, as));
+            // Stop while the slot's session is held on the card: the places let go now, not after the minutes.
+            await require('./live-feed').endHeldFor(userId, hit.ref.managed_stream_id);
         },
         /** restream-manager getStreamStatus for a stream fed to OpenRestream: its outputs there, in Live's words. */
         async statusOf(stream) {

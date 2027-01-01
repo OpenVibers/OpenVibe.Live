@@ -3165,6 +3165,8 @@ router.delete('/:id', requireAuth, async (req, res) => {
 
         chatRelayService.stopForStream(stream.id);
         try { require('../integrations/ai-chatbot-service').stopForStream(stream.id); } catch { /* non-critical */ }
+        // End is an end: the feed to OpenRestream ends there too, also one it holds while the encoder is away.
+        await require('../openre/live-feed').ended(stream.id).catch(() => {});
 
         // Close signaling room and notify viewers
         const broadcastServer = require('./broadcast-server');

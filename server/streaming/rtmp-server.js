@@ -48,6 +48,27 @@ async function startRecordingAtFirstVideo({ publisher, streamId, streamKey }) {
     }
 }
 
+/**
+ * An encoder that ends says goodbye before its socket closes (FCUnpublish, deleteStream or closeStream); a socket that
+ * breaks, times out or goes with a Live restart says nothing. node-media-server 2.7.4 ends a broken socket's session
+ * (isStarting false) before it emits donePublish, and acts on deleteStream and closeStream while the session is still
+ * open; FCUnpublish it ignores, so the session is marked here when one comes (the command name is the first AMF0
+ * string of the message). The restreams through OpenRestream keep a lost stream on its card (openre/live-feed.js).
+ */
+const FC_UNPUBLISH = Buffer.from([0x02, 0x00, 0x0b, ...Buffer.from('FCUnpublish')]);
+function noteGoodbye(session) {
+    if (!session || typeof session.rtmpInvokeHandler !== 'function' || session.ovNotesGoodbye) return;
+    const invoke = session.rtmpInvokeHandler;
+    session.ovNotesGoodbye = true;
+    session.rtmpInvokeHandler = function () {
+        const p = this.parserPacket;
+        const at = p && p.header && p.header.type === 17 ? 1 : 0;   // AMF3 command message: one byte before the AMF0
+        if (p && p.payload && p.payload.subarray(at, at + FC_UNPUBLISH.length).equals(FC_UNPUBLISH)) this.ovSaidGoodbye = true;
+        return invoke.apply(this, arguments);
+    };
+}
+const saidGoodbye = (session) => !!session && (session.isStarting === true || session.ovSaidGoodbye === true);
+
 let NodeMediaServer;
 try {
     NodeMediaServer = require('node-media-server');
@@ -153,6 +174,7 @@ class RTMPServer extends EventEmitter {
             // database calls, and a publisher that sends its first packets and disconnects in that time is still a
             // stream that had media (first-media.js keeps what it sent until the stream is known).
             const publisher = require('./first-media').watchRtmpSession(this.nms, id, { trackPicture: true });
+            noteGoodbye(this.nms.getSession(id));
             const refuse = () => {
                 publisher.forget();
                 const session = this.nms.getSession(id);
@@ -341,6 +363,8 @@ class RTMPServer extends EventEmitter {
             // is kept for binding. Use the session id: the stream key may point to a newer publisher.
             require('./first-media').endRtmpSession(id, streamPath);
 
+            // Said goodbye, or lost? Read before anything is awaited: the library ends a broken socket's session first.
+            const bye = saidGoodbye(this.nms.getSession(id));
             const info = this.activeStreams.get(streamKey);
 
             if (info?.sessionId === id) {
@@ -348,7 +372,7 @@ class RTMPServer extends EventEmitter {
                 recorder.stopRecording(info.streamId);
 
                 // Emit event for restream cleanup
-                this.emit('unpublish', { streamId: info.streamId, userId: info.userId, streamKey });
+                this.emit('unpublish', { streamId: info.streamId, userId: info.userId, streamKey, lost: !bye });
 
                 if (info.heartbeatTimer) {
                     clearInterval(info.heartbeatTimer);

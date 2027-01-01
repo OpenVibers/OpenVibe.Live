@@ -32,12 +32,21 @@
  *
  * whenFed(id, key, fn): a Start pressed while the feed waits (the studio's first producer, a retry) runs once the feed
  * is up; forget(key) drops it (the destination was stopped meanwhile), and the end of the stream drops them all.
+ *
+ * The stream that never drops (LIVE_OPENRE_HOLD, off by default; OpenRestream's OPENRE_HOLD): release(id) is a stream
+ * that was lost, not ended (an OBS socket gone without a goodbye, a stall Live gives up on, a Live restart). Its
+ * session there is not ended: OpenRestream shows the places a "Back in a moment" card for the person's own minutes and
+ * ends it by itself when nobody comes back. Live keeps it as held, by stream: a come-back announces the same slot and
+ * kind again, under the same Live stream or a new one, and OpenRestream goes on in that session (201 resumed). Live
+ * ends a held session when the stream is ended after all (End, staff: stop(id)), when the person goes live with
+ * another slot or kind (begin), when they press Stop on one of its places, or End now in the Restream tab (endHeld).
+ * Only an RTMP feed is held so far; any other is ended on a loss, as before.
  */
 const db = require('../db/database');
 const client = require('./openre-client');
 
 const feeds = new Map();   // Live stream id → { streamId, roomId, slotId, subject, state, sessionId, transports, … }
-const settings = { retryMs: 5000, retries: 5, audioWaitMs: 3000, sfu: null };   // tests shorten these
+const settings = { retryMs: 5000, retries: 5, audioWaitMs: 3000, sfu: null, heldMs: 61 * 60000 };   // tests shorten these
 const sfu = () => settings.sfu || require('../streaming/webrtc-sfu');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const current = (feed) => feeds.get(feed.streamId) === feed;
@@ -124,6 +133,11 @@ async function start(streamId) {
 async function begin(id, run) {
     const stream = await db.getStreamById(id);
     if (!stream || !stream.is_live || !stream.managed_stream_id) return null;
+    // Held for the same slot and kind: this announce goes on in it. Another slot or kind is another stream: it ends.
+    for (const h of [...holds.values()]) {
+        if (Number(h.userId) !== Number(stream.user_id)) continue;
+        if (Number(h.slotId) !== Number(stream.managed_stream_id) || h.protocol !== stream.protocol) await endHeld(h, 'source_changed');
+    }
     if (stream.protocol !== 'webrtc' && !SOURCES[stream.protocol]) return null;
     if (refused.has(id)) return null;
     const roomId = `stream-${id}`;
@@ -230,6 +244,11 @@ async function announce(feed) {
 function fed(feed, what) {
     Object.assign(feed, { state: 'fed', lastError: null, attempts: 0 });
     console.log(`[OpenRe.Stream] stream ${feed.streamId} feeds session ${feed.sessionId} (${what}); Live runs no restream for it`);
+    for (const h of [...holds.values()]) {
+        if (Number(h.userId) !== Number(feed.userId) || Number(h.slotId) !== Number(feed.slotId)) continue;
+        if (h.sessionId === feed.sessionId) { forgetHeld(h); console.log(`[OpenRe.Stream] held session ${h.sessionId} goes on with stream ${feed.streamId}`); }
+        else endHeld(h, 'source_changed').catch(() => {});   // a new session there: the old one is over
+    }
     runPending(feed.streamId);
     return 'fed';
 }
@@ -253,8 +272,10 @@ async function stop(streamId, reason = 'stream_ended') {
     for (const run of looking.get(Number(streamId)) || []) run.cancelled = true;
     refused.delete(Number(streamId));
     pending.delete(Number(streamId));
+    const h = holds.get(Number(streamId));
+    if (h) await endHeld(h, reason);
     const feed = feeds.get(Number(streamId));
-    if (!feed) return false;
+    if (!feed) return !!h;
     feeds.delete(feed.streamId);
     if (feed.timer) clearTimeout(feed.timer);
     closeConsumers(feed);
@@ -262,6 +283,50 @@ async function stop(streamId, reason = 'stream_ended') {
     feed.sessionId = null;
     await endThere(feed, sid, reason);
     return true;
+}
+
+const holds = new Map();   // Live stream id → { streamId, userId, slotId, subject, sessionId, protocol, at, timer }
+const holdOn = () => /^(1|true|on|yes)$/i.test(String(process.env.LIVE_OPENRE_HOLD || '').trim());
+function forgetHeld(h) {
+    if (holds.get(h.streamId) !== h) return false;
+    holds.delete(h.streamId);
+    clearTimeout(h.timer);
+    return true;
+}
+async function endHeld(h, reason = 'stream_ended') {
+    if (!forgetHeld(h)) return false;
+    console.log(`[OpenRe.Stream] held session ${h.sessionId} of stream ${h.streamId} ends (${reason})`);
+    await endThere(h, h.sessionId, reason);
+    return true;
+}
+
+/** The source of a fed stream was lost, not ended: an RTMP feed is let go without an end (held there), any other stops. */
+async function release(streamId) {
+    const id = Number(streamId);
+    const feed = feeds.get(id);
+    if (!holdOn() || !feed || feed.state !== 'fed' || !feed.sessionId || !feed.source || feed.source.kind !== 'flv') return await stop(id);
+    for (const run of looking.get(id) || []) run.cancelled = true;
+    pending.delete(id);
+    feeds.delete(id);
+    if (feed.timer) clearTimeout(feed.timer);
+    const h = { streamId: id, userId: feed.userId, slotId: feed.slotId, subject: feed.subject, sessionId: feed.sessionId, protocol: feed.protocol, at: Date.now(), timer: null };
+    // OpenRestream ends it by itself after the person's minutes (60 at most); Live forgets it a minute after that.
+    h.timer = setTimeout(() => forgetHeld(h), settings.heldMs);
+    if (h.timer.unref) h.timer.unref();
+    holds.set(id, h);
+    console.log(`[OpenRe.Stream] stream ${id} lost its source: session ${h.sessionId} is held there, not ended`);
+    return true;
+}
+
+/** End pressed: with the hold on, the feed ends there at once, also one held while the encoder is away. */
+const ended = async (streamId) => (holdOn() || holds.has(Number(streamId)) ? await stop(streamId) : false);
+
+/** This person's held session for a slot ({ streamId, sessionId, at, … }), or null. */
+const heldOf = (userId, slotId) => [...holds.values()].find((h) => Number(h.userId) === Number(userId) && Number(h.slotId) === Number(slotId)) || null;
+/** End now (the Restream tab) or Stop on one of its places: the held session of this person's slot ends at once. */
+async function endHeldFor(userId, slotId, reason = 'stream_ended') {
+    const h = heldOf(userId, slotId);
+    return h ? await endHeld(h, reason) : false;
 }
 
 function move(streamId, { sessionId } = {}) {
@@ -324,4 +389,4 @@ const list = () => [...feeds.values()].map((f) => ({ stream_id: f.streamId, user
 /** 'fed', 'starting', 'waiting' or 'error' for a stream Live feeds or is handing over, else null. */
 const stateOf = (streamId) => { const f = feeds.get(Number(streamId)); return f ? f.state : null; };
 
-module.exports = { start, stop, move, adopt, sessionOf, stateOf, list, whenFed, forget, settings, _feeds: feeds, _pending: pending };
+module.exports = { start, stop, release, ended, move, adopt, sessionOf, stateOf, list, whenFed, forget, holdOn, heldOf, endHeldFor, forgetHeld, settings, _feeds: feeds, _pending: pending, _holds: holds };
