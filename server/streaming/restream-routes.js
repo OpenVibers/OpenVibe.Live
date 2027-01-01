@@ -796,6 +796,20 @@ router.get('/oauth/status', requireAuth, async (req, res) => {
     }
 });
 
+// ── GET /accounts — the person's Twitch, Kick and YouTube on OpenRestream (server/openre/accounts.js), for the Go live
+// panel's "Your accounts". { accounts: null } while there is nothing to show (switched off there, not set up here, or
+// OpenRestream did not answer): the page then draws no part at all.
+router.get('/accounts', requireAuth, async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    if (req.authSource === 'api_token') return res.json({ accounts: null });
+    try {
+        res.json({ accounts: await require('../openre/accounts').accountsOf(req.user.id) });
+    } catch (err) {
+        console.warn(`[OpenRe.Stream] accounts not read for user ${req.user.id}: ${err.message}`);
+        res.json({ accounts: null });
+    }
+});
+
 // ── GET /oauth/:platform/start — begin authorization (opened in a popup)
 router.get('/oauth/:platform/start', requireAuth, async (req, res) => {
     const { platform } = req.params;

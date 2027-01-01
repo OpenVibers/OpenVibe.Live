@@ -100,6 +100,10 @@ function liveRow(d, ref) {
         powerchat_relay: Number(ref.powerchat_relay), powerchat_count_views: Number(ref.powerchat_count_views),
         srt_latency_ms: d.srt_latency_ms ?? null, srt_passphrase: d.has_srt_passphrase ? '__keep__' : null,   // the API's own "keep it" (parseCustomOverrides)
         revision: 1, keep_title: Number(ref.keep_title) || 0, page_error: ref.page_error || null,
+        // A key the connected account gave at go-live (OPENRE_ACCOUNT_KEYS there), and what the account could not do, in
+        // plain words; never the key. Only when there is something to say, so a typed key's answer is Live's row shape.
+        ...(d.stream_key_from === 'account' ? { stream_key_from: 'account' } : {}),
+        ...(typeof d.stream_key_note === 'string' && d.stream_key_note ? { stream_key_note: d.stream_key_note.slice(0, 300) } : {}),
     };
 }
 

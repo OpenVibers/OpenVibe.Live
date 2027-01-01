@@ -8107,6 +8107,7 @@ function toggleChatSettings(btn) {
     }
     syncSettingsPanelUI();
     _voiceRow(panel.querySelector('[data-voice-row]'));
+    _keepMineRow(panel);
     // Close when clicking outside (the voice picker opens in the page's top layer: inside too)
     setTimeout(() => {
         const closer = (e) => {
@@ -8118,6 +8119,34 @@ function toggleChatSettings(btn) {
         };
         document.addEventListener('click', closer);
     }, 0);
+}
+
+/**
+ * "Keep mine on OpenVibe" (Chat's /api/chat/one-chat/keep-mine): this person's lines never go out with One chat
+ * everywhere. Shown only to a signed-in person while Chat has One chat everywhere switched on (`available`).
+ */
+async function _keepMineRow(panel) {
+    const parts = panel ? panel.querySelectorAll('[data-keep-mine]') : [];
+    if (!parts.length || !currentUser) return;
+    let s = null;
+    try { s = await api('/chat/one-chat'); } catch { return; }
+    if (!s || s.available !== true || !panel.isConnected) return;
+    const input = panel.querySelector('label[data-keep-mine] input');
+    input.checked = !!s.keep_mine;
+    parts.forEach((n) => { n.hidden = false; });
+}
+
+async function _keepMineSet(input) {
+    input.disabled = true;
+    try {
+        const s = await api('/chat/one-chat/keep-mine', { method: 'PUT', body: { keep: input.checked } });
+        input.checked = !!(s && s.keep_mine);
+    } catch (e) {
+        input.checked = !input.checked;
+        toast((e && e.message) || 'Could not save that. Try again.', 'error');
+    } finally {
+        input.disabled = false;
+    }
 }
 
 function deleteMyChatMessagesNow() {
@@ -8240,6 +8269,11 @@ function buildSettingsPanelHTML() {
         </div>
         <div class="csp-section">
             <div class="csp-title"><i class="fa-solid fa-user-shield"></i> Privacy</div>
+            <label class="csp-row" data-keep-mine hidden>
+                <span>Keep mine on OpenVibe</span>
+                <input type="checkbox" onchange="_keepMineSet(this)">
+            </label>
+            <p class="csp-hint" data-keep-mine hidden>Your lines stay here: they never go out to Twitch, Kick or YouTube chats.</p>
             <p class="csp-hint csp-self-delete-hint">Control how long your own messages stay in chat history.</p>
             <label class="csp-row">
                 <span>Auto-Delete My Messages</span>
