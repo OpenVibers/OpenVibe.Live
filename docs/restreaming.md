@@ -126,7 +126,20 @@ named in its `OPENRE_LIVE_FEED_SOURCES`). The url holds the stream key and is ne
 OpenRestream takes none, or the JSMPEG stream sends its sound to a second port, Live restreams the stream
 itself as before and only the log says so. After a Live restart the OBS stream's feed waits for OBS to
 reconnect and keeps the same session; a JSMPEG one is announced anew. A Start pressed while a feed still
-waits (OBS not connected yet, the studio's first producer) goes out once the feed is up.
+waits (OBS not connected yet, the studio's first producer) goes out once the feed is up. When
+OpenRestream refuses the address only on a retry after a 5xx, Live restreams the stream too, and does not
+offer it there again until it ends.
+
+A place linked to an account (Twitch, YouTube or Kick connected in the tab) starts fresh there as it
+does on Live (`server/openre/linked-ingest.js`): before the feed is announced, every such place that
+starts with it asks its platform at once, all together, through the same
+`platform-oauth.js resolveIngestForConnection` Live's own restreams use (Twitch's and Kick's current key,
+YouTube's broadcast with the stream's title, auto start and stop, the quota notes). A new address or key
+is written to the place there first; a Start pressed, or a place turned on during the stream, does the
+same for that place. Once per stream and place for half an hour: a retry, a new OpenRestream worker or a
+studio that comes back keep the key and broadcast they have, and a resume after a Live restart reuses
+YouTube's live broadcast. A platform that fails or takes more than 5 s holds nobody back: that place
+starts with the key it has there, and its late answer is still written for the next try.
 
 The viewer counts (`getExternalViewerCountsForUser`, `POST /viewer-counts`) and the channel page's
 "also live on" links read the person's destinations there and their outputs (`destinations.slotRows`,
@@ -145,7 +158,8 @@ person is moved, `/api/restream/*` waits and a move waits for the requests in fl
 starts waits for its owner's move, so a change lands on one side only and is never lost.
 
 The first three streams of each moved person are watched: 90 s after the feed, every destination Live
-would have started (on, auto start, a key, not paused) must be live there. If one is not, the person goes
+would have started (on, auto start, a key, not paused) must be live there, a linked YouTube place with
+its broadcast. If one is not, the person goes
 back by themselves: the feed stops and Live restreams from its kept rows at once. `GET
 /api/admin/openre/status` → `moves` lists who is kept, watched and back, and why. A person who went back
 is moved again only by hand.
