@@ -28,7 +28,6 @@ const PLATFORMS = {
     kick: { name: 'Kick', keys: 'https://kick.com/dashboard/settings/stream', help: 'https://help.kick.com/' },
     facebook: { name: 'Facebook', keys: 'https://www.facebook.com/live/producer', help: 'https://www.facebook.com/help/' },
     x: { name: 'X', keys: 'https://studio.x.com/producer', help: 'https://help.x.com/' },
-    robotstreamer: { name: 'RobotStreamer', keys: null, help: null },
     custom: { name: 'the destination', keys: null, help: null },
 };
 const LINKABLE = new Set(['youtube', 'twitch', 'kick']);

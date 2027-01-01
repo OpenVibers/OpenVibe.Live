@@ -13,6 +13,7 @@
                 <button class="ch-tab" role="tab" aria-selected="false" data-dtab="controls" onclick="switchDashTab('controls', this)"><i class="fa-solid fa-robot"></i> Robot &amp; API</button>
                 <button class="ch-tab" role="tab" aria-selected="false" data-dtab="money" onclick="switchDashTab('money', this)"><i class="fa-solid fa-hand-holding-dollar"></i> Monetize</button>
                 <button class="ch-tab" role="tab" aria-selected="false" data-dtab="points" onclick="switchDashTab('points', this)"><i class="fa-solid fa-star"></i> Points</button>
+                <button class="ch-tab" role="tab" aria-selected="false" data-dtab="wherefrom" onclick="switchDashTab('wherefrom', this)"><i class="fa-solid fa-chart-line"></i> Where from</button>
             </div>
 
             <div class="ch-tab-panel dash-tab-panel active" id="dash-panel-home" role="tabpanel"><div class="dash-grid" id="dash-grid-home">
@@ -23,6 +24,12 @@
             <div class="ch-tab-panel dash-tab-panel" id="dash-panel-controls" role="tabpanel"><div class="dash-grid" id="dash-grid-controls"></div></div>
             <div class="ch-tab-panel dash-tab-panel" id="dash-panel-money" role="tabpanel"><div class="dash-grid" id="dash-grid-money"></div></div>
             <div class="ch-tab-panel dash-tab-panel" id="dash-panel-points" role="tabpanel"><div class="dash-grid" id="dash-grid-points"></div></div>
+            <div class="ch-tab-panel dash-tab-panel" id="dash-panel-wherefrom" role="tabpanel"><div class="dash-grid">
+                <section class="dash-card wf-card" id="dash-card-wherefrom" aria-labelledby="dash-wf-h">
+                    <h3 id="dash-wf-h"><i class="fa-solid fa-chart-line" aria-hidden="true"></i> Who came from where</h3>
+                    <div id="dash-wf-body"><p class="muted">Loading&hellip;</p></div>
+                </section>
+            </div></div>
             <div class="ch-tab-panel dash-tab-panel" id="dash-panel-content" role="tabpanel">
                 <div class="ch-tabs dash-subtabs" id="dash-content-subtabs" role="tablist">
                     <button class="ch-tab active" data-cdtab="videos" onclick="switchDashContentTab('videos', this)"><i class="fa-solid fa-video"></i> Videos</button>

@@ -12,8 +12,21 @@
  *   stop(id)   the consumers close and the session there ends.
  *   move(id)   a new OpenRestream worker took the feed (PUT /internal/openre/feeds/:id): its session was made with
  *              the old consumers' RTP parameters and new consumers get new SSRCs, so the feed is announced again.
- * A Live restart closes the consumers (the plane keeps untagged transports of no one); the boot's resume announces
- * again, and a 200 (a session OpenRestream kept from before, with parameters that are not these) is ended first.
+ * A Live restart: the consumers' transports are tagged `appData.openreFeed` (the stream, the session, the kinds), so the
+ * plane keeps them and the next Live takes them back (adopt(), from webrtc-sfu.js _adoptPlane): the RTP never stops
+ * and no platform reconnects. A feed the plane did not carry whole is announced again by the boot's resume, and a 200
+ * (a session OpenRestream kept from before, with parameters that are not these) is ended first.
+ *
+ * A stream that came in by RTMP (OBS) or JSMPEG has no plain RTP: it is announced as { source: { kind, url } }, the
+ * loopback address restream-manager.js reads it from today (the HTTP-FLV of the RTMP server, the JSMPEG relay's
+ * MPEG-TS), and OpenRestream reads it from there. The url holds the stream key: it is never logged or listed. When
+ * OpenRestream does not take one (404 openre.feed_source_off, 400 openre.feed_source_refused, or an OpenRestream from
+ * before sources), start() answers null and Live restreams the stream itself, as before; only the log says so. A Live
+ * restart keeps the same session: the HTTP-FLV address stays the same and OpenRestream asks it again until it sends,
+ * so its 200 is kept. A JSMPEG relay may open another port after a restart, so that 200 is ended and announced anew.
+ *
+ * whenFed(id, key, fn): a Start pressed while the feed waits (the studio's first producer, a retry) runs once the feed
+ * is up; forget(key) drops it (the destination was stopped meanwhile), and the end of the stream drops them all.
  */
 const db = require('../db/database');
 const client = require('./openre-client');
@@ -23,6 +36,49 @@ const settings = { retryMs: 5000, retries: 5, audioWaitMs: 3000, sfu: null };   
 const sfu = () => settings.sfu || require('../streaming/webrtc-sfu');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const current = (feed) => feeds.get(feed.streamId) === feed;
+const SOURCES = { rtmp: 'flv', jsmpeg: 'mpegts' };   // how the stream came to Live → what OpenRestream reads
+// Answers that say OpenRestream takes no feed from an address: Live restreams the stream itself.
+const refusesSource = (err) => err.code === 'openre.feed_source_off' || err.code === 'openre.feed_source_refused'
+    || (err.status === 400 && err.code === 'openre.invalid_request');
+
+// Starts asked for while the feed was not up yet: Live stream id → Map of key → fn, run once it is fed.
+const pending = new Map();
+function whenFed(streamId, key, fn) {
+    const id = Number(streamId);
+    if (!pending.has(id)) pending.set(id, new Map());
+    pending.get(id).set(key, fn);
+}
+function forget(key) {
+    for (const [id, m] of pending) if (m.delete(key) && !m.size) pending.delete(id);
+}
+function runPending(id) {
+    const m = pending.get(id);
+    pending.delete(id);
+    for (const [key, fn] of m || []) {
+        Promise.resolve().then(fn).catch((err) => console.warn(`[OpenRe.Stream] stream ${id}: a Start pressed while the feed waited (${key}) failed: ${err.message}`));
+    }
+}
+
+/**
+ * Where Live serves an RTMP or JSMPEG stream on loopback ({ kind, url }; the url holds the key), 'later' while OBS is
+ * not connected (a Live restart: its reconnect's publish starts the feed again, with the key it really uses), or null.
+ */
+async function sourceOf(stream) {
+    const kind = SOURCES[stream.protocol];
+    if (kind === 'flv') {
+        let key = null;
+        for (const [k, info] of require('../streaming/rtmp-server').activeStreams || []) if (Number(info.streamId) === Number(stream.id)) key = k;
+        return key ? { kind, url: `http://127.0.0.1:${require('../config').rtmp.port + 8000}/live/${key}.flv` } : 'later';
+    }
+    if (kind === 'mpegts') {
+        const relay = require('../streaming/jsmpeg-relay');
+        const user = stream.managed_stream_key ? null : await db.getUserById(stream.user_id);
+        const src = relay.recordingSources(stream.managed_stream_key || (user && user.stream_key) || '');
+        // Sound sent alone to the second port is one more url; OpenRestream reads one, so Live keeps such a stream.
+        return src && !src.audioUrl ? { kind, url: src.url } : null;
+    }
+    return null;
+}
 const rtp = (p) => ({ mid: p.mid, codecs: p.codecs, headerExtensions: p.headerExtensions || [], encodings: p.encodings, rtcp: p.rtcp });
 
 function closeConsumers(feed) {
@@ -58,27 +114,35 @@ async function start(streamId) {
 
 async function begin(id, run) {
     const stream = await db.getStreamById(id);
-    if (!stream || !stream.is_live || stream.protocol !== 'webrtc' || !stream.managed_stream_id) return null;
+    if (!stream || !stream.is_live || !stream.managed_stream_id) return null;
+    if (stream.protocol !== 'webrtc' && !SOURCES[stream.protocol]) return null;
     const roomId = `stream-${id}`;
-    if (!sfu().planeCan('plain', roomId)) return null;
+    const source = SOURCES[stream.protocol] ? await sourceOf(stream) : null;
+    if (SOURCES[stream.protocol] ? !source : !sfu().planeCan('plain', roomId)) return null;
     const subject = await require('../auth/identity-sync').subjectOf(stream.user_id);
     if (run.cancelled) return 'busy';   // ended meanwhile: nothing is asked of the studio, and Live restreams nothing either
     if (!subject) return null;
-    if (!sfu().findProducerByKind(roomId, 'video')) {
+    if (source === 'later') return 'waiting';
+    if (!source && !sfu().findProducerByKind(roomId, 'video')) {
         // The studio produces into the SFU when asked; its first video producer starts this again (producer-added).
         try { require('../streaming/broadcast-server').requestSfuProduce(id); } catch { /* not connected: it will */ }
         return 'waiting';
     }
     if (run.cancelled || feeds.has(id)) return 'busy';
     const feed = { streamId: id, userId: stream.user_id, slotId: stream.managed_stream_id, roomId, subject, state: 'starting', sessionId: null,
-        transports: [], lastError: null, attempts: 0, since: Date.now(), timer: null };
+        transports: [], source, announcedUrl: null, lastError: null, attempts: 0, since: Date.now(), timer: null };
     feeds.set(id, feed);
     return await announce(feed);
 }
 
+/** A session OpenRestream already had for this stream that this feed can keep: the same address it reads from. */
+const keeps = (feed, there) => !!feed.source && there.source === feed.source.kind
+    && (feed.source.kind === 'flv' || feed.announcedUrl === feed.source.url);
+
 async function announce(feed) {
     const s = sfu();
     try {
+        if (feed.source) return await announceSource(feed);
         const video = s.findProducerByKind(feed.roomId, 'video');
         if (!video) throw new Error('the stream has no video producer');
         let audio = s.findProducerByKind(feed.roomId, 'audio');
@@ -89,7 +153,8 @@ async function announce(feed) {
         }
         for (const p of [video, audio].filter(Boolean)) {
             if (!current(feed)) break;
-            feed.transports.push(await s.createPlainConsumer(feed.roomId, p.id, null, null, null, { paused: true }));
+            feed.transports.push(await s.createPlainConsumer(feed.roomId, p.id, null, null, null,
+                { paused: true, appData: { openreFeed: { streamId: feed.streamId, kind: p === video ? 'video' : 'audio' } } }));
         }
         if (!current(feed)) { closeConsumers(feed); return 'busy'; }
         const body = { live_slot_id: String(feed.slotId), live_stream_id: String(feed.streamId),
@@ -107,16 +172,24 @@ async function announce(feed) {
             await s.connectPlainConsumer(feed.roomId, t.transportId, to.ip, to.port, to.rtcp_port);
             await s.setPlainConsumerPaused(feed.roomId, t.transportId, false);
         }
-        Object.assign(feed, { state: 'fed', lastError: null, attempts: 0 });
-        console.log(`[OpenRe.Stream] stream ${feed.streamId} feeds session ${feed.sessionId} (${feed.transports.map((t) => t.kind).join('+')}); Live runs no restream for it`);
-        return 'fed';
+        const tag = { streamId: feed.streamId, sessionId: feed.sessionId, kinds: feed.transports.map((t) => t.kind) };
+        for (const t of feed.transports) {
+            s.tagPlainTransport(feed.roomId, t.transportId, { openreFeed: { ...tag, kind: t.kind } }).catch(() => { /* the plane went: nothing to carry */ });
+        }
+        return fed(feed, feed.transports.map((t) => t.kind).join('+'));
     } catch (err) {
         closeConsumers(feed);
         const sid = feed.sessionId;
         feed.sessionId = null;
         await endThere(feed, sid, 'feed_failed');
         if (!current(feed)) return 'busy';
-        if (err.status === 409 && err.code === 'openre.feed_no_destination') { feeds.delete(feed.streamId); return 'none'; }
+        if (err.status === 409 && err.code === 'openre.feed_no_destination') { feeds.delete(feed.streamId); pending.delete(feed.streamId); return 'none'; }
+        if (feed.source && refusesSource(err)) {
+            feeds.delete(feed.streamId);
+            pending.delete(feed.streamId);
+            console.log(`[OpenRe.Stream] stream ${feed.streamId} (${feed.source.kind}): OpenRe.Stream takes no feed from Live's address (${err.code || err.status}); Live restreams it`);
+            return null;
+        }
         feed.lastError = err.message;
         console.warn(`[OpenRe.Stream] feed of stream ${feed.streamId} failed: ${err.message}`);
         if ((err.status || 0) === 0 || err.status >= 500 || err.code === 'openre.stream_busy') {
@@ -129,12 +202,36 @@ async function announce(feed) {
             }
         }
         feed.state = 'error';
+        pending.delete(feed.streamId);
         return 'error';
     }
 }
 
+function fed(feed, what) {
+    Object.assign(feed, { state: 'fed', lastError: null, attempts: 0 });
+    console.log(`[OpenRe.Stream] stream ${feed.streamId} feeds session ${feed.sessionId} (${what}); Live runs no restream for it`);
+    runPending(feed.streamId);
+    return 'fed';
+}
+
+/** An RTMP or JSMPEG stream: OpenRestream reads Live's loopback copy; nothing is made on the plane. Throws as announce. */
+async function announceSource(feed) {
+    const body = { live_slot_id: String(feed.slotId), live_stream_id: String(feed.streamId), source: { ...feed.source } };
+    let r = await client.announceFeed(body, { subject: feed.subject });
+    if (r.status === 200 && r.feed && !keeps(feed, r.feed)) {
+        await endThere(feed, r.feed.session_id, 'feed_restarted');
+        r = await client.announceFeed(body, { subject: feed.subject });
+    }
+    feed.sessionId = (r.feed && r.feed.session_id) || null;
+    if (!current(feed)) { await endThere(feed, feed.sessionId, 'stream_ended'); return 'busy'; }
+    if (!feed.sessionId) throw new Error('OpenRe.Stream gave no session');
+    feed.announcedUrl = feed.source.url;
+    return fed(feed, `${feed.source.kind} from Live`);
+}
+
 async function stop(streamId, reason = 'stream_ended') {
     for (const run of looking.get(Number(streamId)) || []) run.cancelled = true;
+    pending.delete(Number(streamId));
     const feed = feeds.get(Number(streamId));
     if (!feed) return false;
     feeds.delete(feed.streamId);
@@ -156,8 +253,54 @@ function move(streamId, { sessionId } = {}) {
     return true;
 }
 
+/**
+ * After Live (re)attaches to a media plane: the feed's tagged transports the plane still holds ({ roomId, transport,
+ * info } each, info as createPlainConsumer's) are this process's feed again, on the same session there. A feed with a
+ * kind missing is closed (the boot's resume announces it anew); one of a stream no longer live, or of a person whose
+ * restreams no longer go through OpenRestream, is closed and its session there ended. A failed read closes it too: the
+ * resume decides then, as after a restart without a plane.
+ */
+async function adopt(carried = []) {
+    const byStream = new Map();
+    for (const c of carried) {
+        const tag = (c.transport.appData && c.transport.appData.openreFeed) || {};
+        const id = Number(tag.streamId);
+        byStream.set(id, [...(byStream.get(id) || []), { c, tag }]);
+    }
+    for (const [id, parts] of byStream) {
+        const close = () => parts.forEach(({ c }) => sfu().closePlainConsumer(c.roomId, c.transport.id));
+        const { sessionId, kinds = [] } = parts[0].tag;
+        const whole = !!sessionId && kinds.includes('video') && parts.every(({ c, tag }) => c.info && tag.sessionId === sessionId)
+            && kinds.every((k) => parts.some(({ tag }) => tag.kind === k));
+        if (!whole || feeds.has(id)) { close(); continue; }
+        let stream, subject;
+        try {
+            stream = await db.getStreamById(id);
+            subject = stream && await require('../auth/identity-sync').subjectOf(stream.user_id);
+        } catch { close(); continue; }
+        const roomId = parts[0].c.roomId;
+        const feed = { streamId: id, userId: stream && stream.user_id, slotId: stream && stream.managed_stream_id, roomId, subject, state: 'fed',
+            sessionId, transports: parts.map(({ c }) => c.info), lastError: null, attempts: 0, since: Date.now(), timer: null };
+        if (!stream || !stream.is_live || !subject) { close(); await endThere(feed, subject ? sessionId : null, 'stream_ended'); continue; }
+        // The person's restreams went back to Live meanwhile (LIVE_RESTREAM_BY set back, or restream_by 'live'): the boot's
+        // resume restreams the stream from Live, so this feed is closed and its session there ended, or both would
+        // publish to the same keys.
+        let by = 'live';
+        try { by = await require('./restream-by').restreamBy(stream.user_id); } catch { /* unread: as Live */ }
+        if (by !== 'openre') { close(); await endThere(feed, sessionId, 'feed_failed'); continue; }
+        feeds.set(id, feed);
+        console.log(`[OpenRe.Stream] stream ${id} feeds session ${sessionId} again after the restart (${kinds.join('+')}): the platforms stay connected`);
+    }
+}
+
+/** The OpenRestream session a stream feeds now, or null. */
+const sessionOf = (streamId) => { const f = feeds.get(Number(streamId)); return f && f.state === 'fed' ? f.sessionId : null; };
+
 /** For the admin page: who is fed, where, and the last error. */
 const list = () => [...feeds.values()].map((f) => ({ stream_id: f.streamId, user_id: f.userId, state: f.state, session_id: f.sessionId,
-    kinds: f.transports.map((t) => t.kind), last_error: f.lastError, since: new Date(f.since).toISOString() }));
+    kinds: f.transports.map((t) => t.kind), source: f.source ? f.source.kind : null, last_error: f.lastError, since: new Date(f.since).toISOString() }));
 
-module.exports = { start, stop, move, list, settings, _feeds: feeds };
+/** 'fed', 'starting', 'waiting' or 'error' for a stream Live feeds or is handing over, else null. */
+const stateOf = (streamId) => { const f = feeds.get(Number(streamId)); return f ? f.state : null; };
+
+module.exports = { start, stop, move, adopt, sessionOf, stateOf, list, whenFed, forget, settings, _feeds: feeds, _pending: pending };
