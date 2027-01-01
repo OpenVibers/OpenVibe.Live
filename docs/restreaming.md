@@ -247,7 +247,10 @@ as each place can). Mastodon asks for the server and Bluesky for the handle, the
 `bunker://` address from the person's signer. Every place is off until the person switches it on. While this browser
 is live a Connect opens a new tab. A connected place has Disconnect, with one question first that says nothing more is
 posted there (for Nostr, the person also removes OpenVibe from their signer). As with the accounts, the page takes
-only that place from the answer, so a slower Disconnect's older list never brings back a place disconnected meanwhile. A refusal is said in plain words (409 connect it first, 404 off, 502 away: nothing
+only that place from the answer, so a slower Disconnect's older list never brings back a place disconnected meanwhile.
+The same goes for a switch, words or an end saved (and for Nostr's Connect): each answer draws only its own place, and
+only while no later change of that place has answered, so a Disconnect of another place neither drops a save nor is
+undone by it, while a save answered after its own place's Disconnect draws nothing. A refusal is said in plain words (409 connect it first, 404 off, 502 away: nothing
 changed); an API token reads nothing and changes nothing.
 
 ## Your page there

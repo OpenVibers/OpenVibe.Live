@@ -6126,7 +6126,11 @@ function _glOneCameBack() {
  * bunker:// address), then switched on by the person. Nothing is posted until a place is switched on. */
 const _GL_POST_ICONS = { mastodon: 'fa-brands fa-mastodon', bluesky: 'fa-brands fa-bluesky', nostr: 'fa-solid fa-bolt' };
 const _GL_POST_END = { edit: 'Change it to say the stream ended', delete: 'Take the post away', keep: 'Leave it as it is' };
-let _glPostSeq = 0;
+// One count per place: a change's answer draws only while no later change of that place (a save, a Disconnect) has
+// answered, and only that place's row. A Disconnect of another place neither drops it nor is undone by it.
+const _glPostSeqs = new Map();
+const _glPostNext = (place) => { const n = (_glPostSeqs.get(place) || 0) + 1; _glPostSeqs.set(place, n); return n; };
+const _glPostNow = (place, seq) => _glPostSeqs.get(place) === seq;
 
 function _glPostRender() {
     let box = document.getElementById('gl-post');
@@ -6194,7 +6198,8 @@ async function _glPostConnect(p, input, go) {
     go.disabled = true;
     try {
         const r = await api('/restream/live-post/nostr', { method: 'POST', body: { bunker: value } });
-        _glPostTake(r && r.saved && !r.live_post ? _glPostKept('nostr', { state: 'connected', message: null, connect: null }) : r);
+        _glPostNext('nostr');
+        _glPostTake(_glPostOwn('nostr', r, { state: 'connected', message: null, connect: null }));
         toast('Nostr is connected. Switch it on to post there.', 'success');
     } catch (e) {
         toast((e && e.message) || 'Could not connect Nostr. Try again.', 'error');
@@ -6203,18 +6208,18 @@ async function _glPostConnect(p, input, go) {
 }
 
 async function _glPostSave(place, body, input) {
-    const seq = ++_glPostSeq;   // an older save whose answer comes later draws nothing
+    const seq = _glPostNext(place);   // an older save of this place whose answer comes later draws nothing
     input.disabled = true;
     try {
         const r = await api(`/restream/live-post/${place}`, { method: 'PUT', body });
-        if (seq === _glPostSeq) _glPostTake(r && r.saved && !r.live_post ? _glPostKept(place, body) : r, input.id);
+        if (_glPostNow(place, seq)) _glPostTake(_glPostOwn(place, r, body), input.id);
     } catch (e) {
         toast((e && e.message) || 'Could not save that. Try again.', 'error');
         if (input.type === 'checkbox') input.checked = !input.checked;
         const code = e && e.data && e.data.code;
         // Switched off there: no row. Connected again or gone meanwhile: what it has now. Away: as it was, nothing changed.
-        if (seq === _glPostSeq && code === 'live_post.off') _glPostTake(null);
-        else if (seq === _glPostSeq && code === 'live_post.not_connected') _glOneDraw();
+        if (_glPostNow(place, seq) && code === 'live_post.off') _glPostTake(null);
+        else if (_glPostNow(place, seq) && code === 'live_post.not_connected') _glOneDraw();
     } finally {
         input.disabled = false;
     }
@@ -6228,14 +6233,9 @@ async function _glPostDisconnect(p, button) {
     _glPostLeaving.add(p.place);
     try {
         const r = await api(`/restream/live-post/${p.place}`, { method: 'DELETE', headers: by });
-        _glPostSeq++;   // a switch, words or end saved before it whose answer comes later draws nothing: the place is gone
+        _glPostNext(p.place);   // a switch, words or end of this place saved before it whose answer comes later draws nothing: it is gone
         _glPostLeaving.delete(p.place);
-        const gone = { state: 'not_connected', on: false, handle: null, last: null };
-        // Only this place from the answer: its list was read before another Disconnect answered later may have been,
-        // so the other places stay as their own answers left them.
-        const now = r && r.live_post && Array.isArray(r.live_post.places) ? r.live_post.places.find((x) => x.place === p.place) : null;
-        _glPostTake(r && r.live_post && _glOne.post ? _glPostKept(p.place, now || gone, !!now)
-            : (r && r.saved && !r.live_post ? _glPostKept(p.place, gone) : r));
+        _glPostTake(_glPostOwn(p.place, r, { state: 'not_connected', on: false, handle: null, last: null }));
         toast(p.place === 'nostr' ? 'Nostr is disconnected. Also remove OpenVibe from your Nostr signer.' : `${p.name} is disconnected.`, 'success');
         const box = document.getElementById('gl-post');
         if (box) box.querySelector('summary').focus();
@@ -6245,6 +6245,17 @@ async function _glPostDisconnect(p, button) {
         const again = document.querySelector(`#gl-post [data-place="${p.place}"] .gl-one-off`);
         if (again) again.disabled = false;
     }
+}
+
+/** The answer to a change of one place, by place: only that place's row from it (whole, as the answer has it), the
+ *  others as shown, for the answer's list may be older than another place's change answered before it (a Disconnect
+ *  there would come back, or a switch there go off again). Saved there but not read again: the change itself. */
+function _glPostOwn(place, r, change) {
+    if (r && r.live_post && _glOne.post) {
+        const now = Array.isArray(r.live_post.places) ? r.live_post.places.find((x) => x.place === place) : null;
+        return _glPostKept(place, now || change, !!now);
+    }
+    return r && r.saved && !r.live_post ? _glPostKept(place, change) : r;
 }
 
 /** The places as shown, with this change in them (whole: that place as its own answer has it). For a change saved

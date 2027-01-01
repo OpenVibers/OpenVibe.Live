@@ -326,6 +326,44 @@ window.drawn = (async () => { await _wsLoadRestreamDests(${slotId}); await windo
             assert.deepEqual(sent.map((x) => `${x.method} ${x.path}`), ['DELETE /api/v1/live-post/nostr', 'DELETE /api/v1/live-post/mastodon']);
         });
 
+        // save-during-other-disconnect: Mastodon switched on while Nostr is disconnected, its answer held until Nostr's
+        // Disconnect has answered; then the other way round, Mastodon's answer first, Nostr's held. Each place takes only
+        // its own answer: Mastodon on, Nostr gone, both times. (The same place's Disconnect still wins: above.)
+        for (const putFirst of [false, true]) {
+            Object.assign(places[0], { state: 'connected', handle: '@moved@mastodon.social', on: false });
+            Object.assign(places[2], { state: 'connected', handle: 'npub1qy…x9z4', on: false });
+            sent.length = 0;
+            await visit('/?part=1', 390, 'paper', async (p) => {
+                await p.evaluate('window.answer = true; document.getElementById("gl-post").open = true');
+                if (!putFirst) {
+                    await p.evaluate('window.holdPut = new Promise((r) => { window.letPut = r; }); window.putIn = new Promise((r) => { window.putAnswered = r; }); document.getElementById("gl-post-mastodon").click()');
+                    await p.evaluate('window.putIn');   // switched on there, its answer held here
+                    await p.evaluate('document.querySelector("[data-place=nostr] .gl-one-off").click()');
+                    await h.eventually(async () => assert.equal(await p.evaluate('!!document.getElementById("gl-post-ask-nostr")'), true, 'Nostr gone'));
+                    await p.evaluate('window.letPut()');
+                } else {
+                    await p.evaluate(`{ const real = window.api; window.nostrIn = new Promise((r) => { window.nostrHeld = r; });
+                        window.api = async (url, opts) => { const r = await real(url, opts);
+                            if (opts && opts.method === 'DELETE' && url.endsWith('/nostr')) { window.nostrHeld(); await new Promise((go) => { window.letNostr = go; }); }
+                            return r; }; }
+                        document.querySelector("[data-place=nostr] .gl-one-off").click()`);
+                    await p.evaluate('window.nostrIn');   // gone there, its answer held here
+                    await p.evaluate('document.getElementById("gl-post-mastodon").click()');
+                    await h.eventually(async () => assert.equal(await p.evaluate('!!document.getElementById("gl-post-words-mastodon")'), true, 'Mastodon on'));
+                    assert.equal(await p.evaluate('document.querySelector("[data-place=nostr] .gl-one-off").disabled'), true, 'Nostr\'s Disconnect still pressed');
+                    await p.evaluate('window.letNostr()');
+                    await h.eventually(async () => assert.equal(await p.evaluate('!!document.getElementById("gl-post-ask-nostr")'), true, 'Nostr gone'));
+                }
+                await h.eventually(async () => assert.deepEqual(await p.evaluate(`[document.getElementById("gl-post-mastodon")?.checked,
+                    !!document.getElementById("gl-post-words-mastodon"), !!document.getElementById("gl-post-ask-nostr"), !!document.getElementById("gl-post-nostr")]`),
+                [true, true, true, false], `${putFirst ? 'Mastodon answered first' : 'Nostr answered first'}: Mastodon on, Nostr gone`));
+                assert.match(await p.evaluate('document.querySelector("#gl-post > summary").innerText'), /On for Mastodon/);
+                assert.deepEqual(sent.map((x) => `${x.method} ${x.path}`), putFirst
+                    ? ['DELETE /api/v1/live-post/nostr', 'PUT /api/v1/live-post/mastodon'] : ['PUT /api/v1/live-post/mastodon', 'DELETE /api/v1/live-post/nostr']);
+                assert.deepEqual([places[0].on, places[2].state], [true, 'not_connected'], 'as stored there');
+            });
+        }
+
         // ── A place without a key ─────────────────────────────────────────────────────────────────
         accounts = [
             { platform: 'twitch', state: 'connected', login: 'moved', can: ['chat', 'video'], connect_url: 'https://openre.stream/accounts/twitch/connect' },
