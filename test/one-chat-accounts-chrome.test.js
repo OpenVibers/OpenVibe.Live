@@ -249,6 +249,11 @@ window.drawn = _keepMineRow(document.querySelector('.chat-settings-panel')).then
         chat.available = false;
         accounts = null;
         await visit('/?part=1', 390, 'paper', async (p) => assert.equal(await p.evaluate('!!document.getElementById("gl-one")'), false, 'on for them, off on the server: absent'));
+        // On at the server, but this person has no accounts part (their restreams still run on Live): nothing it could do, so
+        // it is not offered.
+        chat.available = true;
+        await visit('/?part=1', 390, 'paper', async (p) => assert.equal(await p.evaluate('!!document.getElementById("gl-one")'), false, 'no accounts to write as: absent'));
+        chat.available = false;
 
         // ── Chat's settings: "Keep mine on OpenVibe" ───────────────────────────────────────────────
         const shown = (p) => p.evaluate('[...document.querySelectorAll("[data-keep-mine]")].map((n) => n.getClientRects().length > 0)');
