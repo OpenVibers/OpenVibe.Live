@@ -2511,9 +2511,11 @@ const pipNum = (v, lo, hi, dflt) => { const n = Number(v); return Number.isFinit
  * The PIPs of a slot, in its order, each with what a player needs: the source slot, its owner, and its live stream
  * (null while it is offline). A source marked NSFW never shows over a slot that is not, and another account's unlisted
  * slot never shows (picked before it was unlisted), nor another account's private or unlisted agent stream (hiddenSlotSql):
- * its name and its stream are told to nobody.
+ * its name and its stream are told to nobody. The streamer's own hidden slot shows to `own` readers (the streamer and
+ * staff: the PIP editor, their player) and over a slot that is hidden too; over a listed slot, to anyone else, it does
+ * not: the player needs its name to play it, and that name is the only key to its page.
  */
-async function getPipsForManagedStream(managedStreamId) {
+async function getPipsForManagedStream(managedStreamId, { own = false } = {}) {
     try {
         const host = await get('SELECT id, user_id, is_nsfw FROM managed_streams WHERE id = ?', [managedStreamId]);
         if (!host) return [];
@@ -2523,8 +2525,9 @@ async function getPipsForManagedStream(managedStreamId) {
                    (SELECT s.protocol FROM streams s WHERE s.managed_stream_id = m.id AND s.is_live = 1 ORDER BY s.started_at DESC LIMIT 1) AS protocol
             FROM stream_pips p JOIN managed_streams m ON m.id = p.source_msid JOIN users u ON u.id = m.user_id
             WHERE p.managed_stream_id = ? AND (u.is_banned IS NULL OR u.is_banned = 0)
-              AND (m.user_id = ? OR NOT COALESCE(${hiddenSlotSql('m')}, false))
-            ORDER BY p.position ASC, p.id ASC LIMIT ${MAX_PIPS}`, [managedStreamId, host.user_id]);
+              AND ((m.user_id = ? AND (?::boolean OR COALESCE((SELECT ${hiddenSlotSql('h')} FROM managed_streams h WHERE h.id = p.managed_stream_id), false)))
+                   OR NOT COALESCE(${hiddenSlotSql('m')}, false))
+            ORDER BY p.position ASC, p.id ASC LIMIT ${MAX_PIPS}`, [managedStreamId, host.user_id, !!own]);
         return rows.filter((r) => !Number(r.is_nsfw) || Number(host.is_nsfw)).map((r) => ({
             id: Number(r.id),
             source_msid: Number(r.source_msid),
