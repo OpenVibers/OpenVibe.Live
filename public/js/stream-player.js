@@ -772,13 +772,12 @@ function loadExternalScriptOnce(src, ready) {
         script.onerror = () => reject(new Error(`Failed to load ${src}`));
         document.head.appendChild(script);
     });
-    // A caller that needs an export may reject an empty download. Forget its tag as well as the promise.
+    // A caller that needs an export may reject an empty download. A failed or empty load forgets its tag as well as
+    // the promise: a dead tag left behind would take a retry's listeners and never answer it.
     const promise = (ready ? request.then(() => {
-        if (!ready()) {
-            document.querySelector(`script[data-external-src="${key}"]`)?.remove();
-            throw new Error(`Incomplete script load: ${src}`);
-        }
+        if (!ready()) throw new Error(`Incomplete script load: ${src}`);
     }) : request).catch((err) => {
+        document.querySelector(`script[data-external-src="${key}"]`)?.remove();
         externalScriptPromises.delete(src);
         throw err;
     });

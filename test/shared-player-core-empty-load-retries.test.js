@@ -57,6 +57,21 @@ function fixture() {
     await assert.rejects(b);
     assert.equal(separate.tags.length, 1, 'only the incomplete script is forgotten');
     assert.equal(separate.load('/other-fixture.js'), a);
+    // A download that errors forgets its dead tag too: a retry of the same URL appends a fresh tag and gets an answer,
+    // instead of listening on a script that already failed (a JSMpeg viewer would never reach its CDN fallback).
+    const failed = fixture(), local = '/js/jsmpeg.min.js';
+    const broken = failed.load(local);
+    failed.tags[0].onerror();
+    await assert.rejects(broken, /Failed to load/);
+    assert.equal(failed.tags.length, 0, 'the errored tag is removed');
+    assert.equal(failed.cache.size, 0);
+    const again = failed.load(local);
+    assert.notEqual(again, broken);
+    assert.equal(failed.appended.length, 2, 'the retry fetches the same URL again');
+    const retryAnswer = Promise.race([again.then(() => 'loaded', () => 'failed'), new Promise(ok => setImmediate(() => ok('hung')))]);
+    failed.tags[0].onerror();
+    assert.equal(await retryAnswer, 'failed', 'a retry that fails again answers, so the fallback runs');
+
     assert.match(read('stream-player-shared.js'), /loadExternalScriptOnce\(core, \(\) => !!window\.OVPlayer\)/, 'the shared row uses the validated load');
     console.log('empty core asset can retry at the same URL; valid and ordinary loads stay cached');
 })().catch(e => { console.error(e); process.exitCode = 1; });
