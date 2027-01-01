@@ -5729,7 +5729,8 @@ function _wsPreviewOverlay() {
  * both off there is no part, and the tab is as it was. Connect goes to the platform's sign-in through OpenRestream and
  * comes back to this tab (?restreams=accounts). While this browser is live it opens a new tab, so the stream goes on. */
 const _GL_ONE_ICONS = { twitch: 'fa-brands fa-twitch', kick: 'fa-brands fa-kick', youtube: 'fa-brands fa-youtube' };
-let _glOneSeq = 0;
+let _glOneSeq = 0;      // the newest read
+let _glOneSaveSeq = 0;  // the newest save
 let _glOneAway = false;
 const _glOne = { chat: null, accounts: null };
 
@@ -5802,17 +5803,22 @@ function _glOneChat(chat, accounts) {
 
 async function _glOneSave(body, input) {
     input.disabled = true;
-    _glOneSeq++;   // a read asked before this save would draw the old setting: it is dropped
+    let failed = false;
+    const seq = ++_glOneSaveSeq;   // an older save whose answer comes later draws nothing
     try {
         const s = await api('/chat/one-chat', { method: 'PUT', body });
-        _glOne.chat = s && s.available === true ? s : (body.on === false ? null : _glOne.chat);
+        if (seq === _glOneSaveSeq) _glOne.chat = s && s.available === true ? s : (body.on === false ? null : _glOne.chat);
     } catch (e) {
+        failed = true;
         input.checked = !input.checked;
         toast((e && e.message) || 'Could not save that. Try again.', 'error');
-        if (e && e.data && e.data.code === 'one_chat.off') _glOne.chat = null;
+        if (seq === _glOneSaveSeq && e && e.data && e.data.code === 'one_chat.off') _glOne.chat = null;
     } finally {
         input.disabled = false;
     }
+    if (seq !== _glOneSaveSeq) return;   // the newer one draws
+    _glOneSeq++;                         // a read still under way may have been answered before this save
+    if (failed) _glOneDraw();            // what the server really has (an answer dropped before may have changed it)
     const box = document.getElementById('gl-one');
     const open = box ? box.open : false;
     _glOneRender();
