@@ -132,6 +132,8 @@ class AiViewersEngineV3 {
         this.configGenerations = new Map(); // newest applyConfig per channel owns the worker/roster commit
         this.startFences = new Map();       // bumped by stopForStream: a pending startup for that stream must not register
         this.highlights = createHighlightMomentSource();   // the auto-clip detector's kept scores, per stream (noteHighlight)
+        this.visionDeadlineMs = VISION_DEADLINE_MS;        // how long one look may take (a test on a busy machine gives it longer)
+        this.pendingLooks = new Set();                     // periodic looks still running (never awaited by the tick): a test waits for them
     }
     _withChannelLock(userId, fn) {
         const id = Number(userId);
@@ -1936,7 +1938,7 @@ class AiViewersEngineV3 {
         // running while the frame is grabbed), and work still going when it ends is aborted.
         let timer;
         const deadline = new Promise(resolve => {
-            timer = setTimeout(() => { controller.abort(); resolve(false); }, VISION_DEADLINE_MS);
+            timer = setTimeout(() => { controller.abort(); resolve(false); }, this.visionDeadlineMs);
         });
         const waiting = () => this._refusal(w).remainingMs() > 0;
         const guard = async () => !signal.aborted && !waiting() && await check() && !signal.aborted && !waiting();
@@ -1963,7 +1965,13 @@ class AiViewersEngineV3 {
             }
         };
         if (addressed) await note(await completion);
-        else void completion.then(note).catch(() => {}); // periodic capture never stalls the chat director
+        else {
+            // A periodic capture never stalls the chat director. It is over once its work has settled (an aborted look
+            // goes on until it sees the abort) and its note is written.
+            const background = Promise.all([work, completion.then(note)]).catch(() => {});
+            this.pendingLooks.add(background);
+            void background.finally(() => this.pendingLooks.delete(background));
+        }
     }
 
     /**

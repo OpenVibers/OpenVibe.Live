@@ -79,6 +79,12 @@ const ai = http.createServer((req, res) => {
     });
 });
 
+// The two stubs never close an idle connection themselves: only Live's client does. With Node's default (5 s), the stub
+// closed a socket just as Live's client, its own timer late on a busy machine, sent the next request on it: "fetch
+// failed", no answer, and a page not written (seen 12-31, as { called: true, failed: true }).
+network.keepAliveTimeout = 0;
+ai.keepAliveTimeout = 0;
+
 (async () => {
     await new Promise((r) => network.listen(0, '127.0.0.1', r));
     await new Promise((r) => ai.listen(0, '127.0.0.1', r));

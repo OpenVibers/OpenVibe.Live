@@ -198,6 +198,9 @@ const SHORT_CACHE_MS = 30_000;
 // How long the home page waits for the hero build that draws its stat board, counted from the request's arrival
 // (an object so a test can shorten it).
 const HOME_BOARD_WAIT = { ms: 250 };
+// How long the home page waits for its first hero frame, LIST_WAIT_MS (an object so a test on a slow machine can wait
+// for the frame itself).
+const HOME_FRAME_WAIT = { ms: LIST_WAIT_MS };
 const _TIMED_OUT = Symbol('timed out');
 function _within(promise, ms) {
     let timer;
@@ -1915,7 +1918,7 @@ async function middleware(req, res, next) {
     const homeCounts = homeCopy ? require('../chat/chat-reads').homeCounts() : null;
     // "Right now" with nobody live: read for each page sent (never kept with a stored copy), bounded like the counts.
     const homeQuiet = homeCopy ? _within(require('../home/quiet-now').current(), LIST_WAIT_MS) : null;
-    const homeFrame = homeCopy ? _within(_homeHeroImage(), LIST_WAIT_MS) : null;
+    const homeFrame = homeCopy ? _within(_homeHeroImage(), HOME_FRAME_WAIT.ms) : null;
     // The board's numbers come from the same cached build as the browser's /api/home/hero, so the two boards agree. A cold
     // build (just after a restart) is not waited for: the page's own stats draw the board until it is ready. The wait
     // ends HOME_BOARD_WAIT.ms after the request arrived, but a build that lands later, while the page is still being
@@ -2080,4 +2083,4 @@ function invalidateRundown() {
     _rundownGeneration++;
     for (const key of _cache.keys()) if (key === '/rundown' || key.startsWith('/rundown/') || key.startsWith('/rundown?')) _cache.delete(key);
 }
-module.exports = { _headBlock, _siteGraph, _train, invalidateChannels, invalidateRundown, CHANNEL_EARLY, ChannelAccountTimeout, sendChannelUnavailable, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _terms, _homeBoardWait: HOME_BOARD_WAIT, _markStale, render, _homeHeroImage, _homeHeroFrame, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
+module.exports = { _headBlock, _siteGraph, _train, invalidateChannels, invalidateRundown, CHANNEL_EARLY, ChannelAccountTimeout, sendChannelUnavailable, middleware, glossaryTwin, shellHtml, _pageMeta, _pageParam, _channelAccount, _pub, pasteHref, _clearCache: () => _cache.clear(), _terms, _homeBoardWait: HOME_BOARD_WAIT, _homeFrameWait: HOME_FRAME_WAIT, _markStale, render, _homeHeroImage, _homeHeroFrame, SITE_NAME, baseUrl, isAiClip, isoDate, SEO_ROUTE_RE };
