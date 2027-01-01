@@ -374,8 +374,7 @@ class RTMPServer extends EventEmitter {
 
         // Bind the HTTP-FLV server to loopback. node-media-server 2.7.4 calls httpServer.listen(port)
         // with no host, so it listened on every interface — but every consumer of it (the FLV
-        // proxy route, the restreamer, AI audio/vision, live thumbnails, the RobotStreamer
-        // publisher) connects to 127.0.0.1, and browsers only ever reach it through the proxy.
+        // proxy route, the restreamer, AI audio/vision, live thumbnails) connects to 127.0.0.1, and browsers only ever reach it through the proxy.
         // The library starts that server synchronously inside run(), so the host is supplied for
         // exactly that one listen() call and the original is put back straight after. RTMP ingest
         // (a net.Server on config.rtmp.port) is not an http.Server and is untouched: streamers

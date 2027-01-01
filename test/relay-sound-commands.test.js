@@ -1,19 +1,14 @@
 'use strict';
 /**
- * A channel's !sound commands work for people chatting on Twitch, Kick, YouTube and RobotStreamer, as they do for
- * OpenVibe accounts (12-16, the owner: "users on other platforms like twitch/kick/robotstreamer can't use emotes or
- * sound commands or combined sound/emote commands", one viewer's !sound played and another's showed as text).
+ * A channel's !sound commands work for people chatting on Twitch, Kick and YouTube, as they do for OpenVibe accounts
+ * (12-16: relayed chatters could not use sound commands, one viewer's !sound played and another's showed as text).
  *
- * - Twitch/Kick/YouTube (chat-relay-service `_deliverToChat`) had no !sound handling at all: a registered !sound now
- *   goes to Chat as a channel-sound event, played as the relayed person, and its "!cmd" text is not mirrored too.
- * - RobotStreamer asked Chat with the cached peek, which answers null whenever the cache is cold (nearly always for
- *   a relayed chatter's occasional !sound); it now waits for Chat's answer.
+ * Twitch/Kick/YouTube (chat-relay-service `_deliverToChat`) had no !sound handling at all: a registered !sound now
+ * goes to Chat as a channel-sound event, played as the relayed person, and its "!cmd" text is not mirrored too.
  *
  *   node test/relay-sound-commands.test.js
  */
 const assert = require('assert');
-const fs = require('fs');
-const path = require('path');
 
 let failed = 0;
 async function check(name, fn) {
@@ -66,12 +61,6 @@ async function check(name, fn) {
             assert.ok(!sent.some((s) => s[0] === 'event' && s[2].type === 'channel-sound'), line);
             assert.deepStrictEqual(sent.filter((s) => s[0] === 'message'), [['message', '[Twitch] Fan', line]], line);
         }
-    });
-
-    await check('RobotStreamer waits for Chat\'s answer instead of a cold cached peek', async () => {
-        const src = fs.readFileSync(path.join(__dirname, '..', 'server', 'integrations', 'robotstreamer-service.js'), 'utf8');
-        assert.match(src, /if \(scmd && await chatReads\.soundByCommand\(stream\.user_id, scmd\)\) \{/);
-        assert.ok(!/soundByCommandPeek/.test(src), 'no peek left in the relay path');
     });
 
     console.log(failed ? `\n${failed} failed` : '\nrelay-sound-commands: all checks passed');

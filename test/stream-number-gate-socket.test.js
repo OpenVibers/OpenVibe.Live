@@ -5,11 +5,12 @@
 //   - a named unlisted slot's stream joins with its name (&slot=<name>), and for its streamer and staff, never by the
 //     number alone (signed out or another account);
 //   - a session kept unlisted after its slot was deleted (migration 0079) joins for its streamer and staff only;
-//   - a listed stream, and an unlisted slot with no name yet, join by the number as before;
+//   - a listed stream joins by the number as before; an unlisted slot with no name yet (made so before the save named
+//     it) joins for its streamer and staff only, as its number counts up;
 //   - an agent stream is still decided by its view ticket alone (a ticket holder is neither streamer nor staff);
 //   - the links handed out name the slot: the channel read's stream carries the name the player and the PIP add, and the
-//     page's public playback offer (whose viewer address carries only streamId and role) is not made for a stream that
-//     opens by name only.
+//     page's public playback offer (whose viewer address carries only streamId and role) is not made for an unlisted
+//     slot's stream, named or not: each stream offered joins by that bare address.
 //   node test/stream-number-gate-socket.test.js
 const assert = require('assert');
 const { EventEmitter } = require('events');
@@ -79,12 +80,17 @@ function fakeSocket() {
     assert.strictEqual(await join(sid, { as: ann }), 'joins', 'its streamer joins by the number');
     assert.strictEqual(await join(sid, { as: staff }), 'joins', 'and staff');
 
-    // Listed, and unlisted before it had a name: the number joins, as before.
+    // Listed: the number joins, as before. Unlisted before it had a name: its number counts up, so a stranger does not.
     const openSid = await live(bob, await slot(bob, `open${run}`, 'Open'), 'Open stream');
     assert.strictEqual(await join(openSid), 'joins', 'a listed stream joins by its number');
     const unnamed = await slot(ann, null, 'Old room', { unlisted: true });
     const unnamedSid = await live(ann, unnamed, 'Old room stream');
-    assert.strictEqual(await join(unnamedSid), 'joins', 'an unlisted slot with no name yet joins by its number, its only link');
+    for (const as of [null, bob]) {
+        assert.strictEqual(await join(unnamedSid, { as }), 4004, `${as ? 'another account' : 'signed out'}: an unlisted slot with no name does not join by its number`);
+        assert.strictEqual(await join(unnamedSid, { as, q: `&slot=${unnamed}` }), 4004, 'nor with the slot\'s number');
+    }
+    assert.strictEqual(await join(unnamedSid, { as: ann }), 'joins', 'its streamer joins it');
+    assert.strictEqual(await join(unnamedSid, { as: staff }), 'joins', 'and staff');
 
     // A session kept unlisted when its slot went.
     const keptSid = await live(ann, null, 'Gone room stream');
@@ -125,7 +131,9 @@ function fakeSocket() {
     const card = (await db.getChannelLiveStreams(ann, { slot: name })).find((s) => Number(s.id) === sid);
     assert.ok(card && card.unlisted && card.managed_stream_slug === name, 'the stream the page gets carries its slot\'s name');
     const offered = (await db.getPublicLocalPlaybackStreamIds([sid, keptSid, openSid, unnamedSid])).map(Number).sort((a, b) => a - b);
-    assert.deepStrictEqual(offered, [openSid, unnamedSid].sort((a, b) => a - b), 'no public offer for a stream that opens by name only');
+    assert.deepStrictEqual(offered, [openSid], 'no public offer for a stream that opens by name only, or to its streamer only');
+    // The offer is anonymous (its address carries streamId and role only): each stream offered joins by that address.
+    for (const id of offered) assert.strictEqual(await join(id), 'joins', `stream ${id} is offered and joins by its bare address`);
 
     quiet('stream-number-gate-socket: the WebRTC picture of a stream by its number asks the same question');
     process.exit(0);
