@@ -131,8 +131,14 @@ function storeFor(userId, subject) {
         }
         return rows;
     };
+    const refById = (id) => db.get('SELECT * FROM openre_destination_refs WHERE id = ? AND user_id = ?', [Number(id), userId]);
     const find = async (id) => {
-        const ref = await db.get('SELECT * FROM openre_destination_refs WHERE id = ? AND user_id = ?', [Number(id), userId]);
+        let ref = await refById(id);
+        if (!ref) {
+            // Just moved, and the tab was open from before: its numbers are made from Live's rows on first sight.
+            for (const s of await db.getManagedStreamsByUserId(userId) || []) await bySlot(s.id);
+            ref = await refById(id);
+        }
         if (!ref) return null;
         // Not there (removed on openre.stream): not found. The ref stays: a number is never given to another destination.
         return (await bySlot(ref.managed_stream_id)).find((x) => x.ref.openre_id === ref.openre_id) || null;
@@ -258,4 +264,4 @@ async function forUser(userId) {
     return subject ? storeFor(Number(userId), subject) : live;
 }
 
-module.exports = { forUser, live, settings, _defs: defs };
+module.exports = { forUser, live, settings, sameRow, _defs: defs };

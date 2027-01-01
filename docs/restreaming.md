@@ -117,6 +117,23 @@ stay in that table. Turning a destination on, or pressing Start, during a stream
 one feed over (`server/openre/live-feed.js`); the feed's plain transports are tagged
 `appData.openreFeed`, so a Live restart takes them back and no platform reconnects.
 
+### Moving everybody over
+
+OpenRestream's `scripts/migrate-from-live.js` copies the destinations; Live's half is
+`server/openre/move.js`. The owner runs the check before the switch with
+`POST /api/admin/openre/move-check` (`{}` is a dry run, `{ "apply": true }` moves): for every person with
+destinations it compares Live's rows with OpenRestream's field by field and answers numbers and user ids
+only. The same and not live: `restream_by = 'openre'`. Different: kept on `live` and listed by id, with
+the names of the fields that differed (`restream_moves`). Live now: left for the next run. While a
+person is moved, `/api/restream/*` waits and a move waits for the requests in flight, and a stream that
+starts waits for its owner's move, so a change lands on one side only and is never lost.
+
+The first three streams of each moved person are watched: 90 s after the feed, every destination Live
+would have started (on, auto start, a key, not paused) must be live there. If one is not, the person goes
+back by themselves: the feed stops and Live restreams from its kept rows at once. `GET
+/api/admin/openre/status` → `moves` lists who is kept, watched and back, and why. A person who went back
+is moved again only by hand.
+
 ## Your page there
 
 `server/profiles-elsewhere/` keeps your page on another site in step with what you set on OpenVibe.Live: one small

@@ -24,6 +24,9 @@ const liveFeed = require('../openre/live-feed');
 const failStatus = (err) => (err && err.status >= 400 && err.status < 500 ? err.status : 500);
 
 const router = express.Router();
+// While a person's restreams are moved to OpenRestream no request here runs, and a move waits for the ones in flight
+// (server/openre/move.js): a change lands wholly on one side, before the move or after it, and is never lost.
+router.use(require('../openre/move').enter);
 
 /**
  * A slot ingested by OpenRestream (ingest_authority = 'openre') restreams from OpenRestream: its
