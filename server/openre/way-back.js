@@ -9,7 +9,8 @@
  *                        moved from, or a new one for a place added after the move): on/off, auto start, the name, the
  *                        address, quality, SRT latency, and Live's own fields from the ref (chat relay and channel, keep
  *                        the title, the site's answer, PowerChat, the linked account). A place no longer there (its ref
- *                        says it was) is switched off here and stays in the person's list: nothing is deleted on what
+ *                        says it was, or the slot itself is no longer there) is switched off here and stays in the person's
+ *                        list; a row only Live has (no ref) is left as it is: nothing is deleted on what
  *                        another service did not say. The ref rows of the rows written go: a later move matches
  *                        the rows again (refOf) and takes Live's own fields from them. Answers the names of the
  *                        fields that may be old (never a value): OpenRestream cannot be read (Live's own fields are
@@ -72,8 +73,10 @@ async function pull(userId) {
         try {
             if (!subject || !client.enabled()) throw new Error('not configured');
             const def = await client.streamForSlot(slot.id);
-            if (!def) continue;   // nothing of this slot there: Live's rows are all it has
-            dests = await client.outputs.list(def.id, { subject });
+            // OpenRestream answered that it has no stream for this slot (removed there): none of its places are
+            // there any more, so the rows its refs name are switched off below as for a removed place. A lookup
+            // that fails throws instead, and Live's rows are kept as they are.
+            dests = def ? await client.outputs.list(def.id, { subject }) : [];
             if (!Array.isArray(dests)) throw new Error('no list');
         } catch (err) {
             console.warn(`[OpenRe.Stream] way back of user ${uid}: slot ${slot.id} not read there (${err.message}); Live's rows kept`);

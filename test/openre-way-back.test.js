@@ -144,6 +144,36 @@ let server;
     assert.strictEqual(wayBack._pending.size, 0, 'once per change of LIVE_RESTREAM_BY');
     quiet('  ✓ everybody back (LIVE_RESTREAM_BY=live), OpenRestream down: back all the same, the admin status names what may be old');
 
+    // ── removed-slot: the slot's whole stream removed on openre.stream, or its lookup failing ─────────────
+    client.outputs.list = listOf;
+    const slotRefs = async () => (await db.all('SELECT id FROM openre_destination_refs WHERE user_id = ? AND managed_stream_id = ? ORDER BY id', [userId, slotId])).map((r) => Number(r.id));
+    assert.ok((await slotRefs()).includes(ids.twitch), 'Twitch is still a place there');
+    assert.strictEqual(Number((await row(ids.twitch)).enabled), 1);
+    const ONLY = 'fake-only-fake-7070';
+    const onlyHere = Number((await db.createRestreamDestination(userId, { managed_stream_id: slotId, enabled: 1, auto_start: 1, platform: 'custom',
+        name: 'Only on Live', server_url: 'rtmp://only.example.test/live', stream_key: ONLY })).id);
+    const lookup = client.streamForSlot;
+    client.streamForSlot = async () => { throw new Error('OpenRe.Stream unreachable (stream lookup): connect ECONNREFUSED'); };
+    assert.ok((await wayBack.pull(userId)).includes('places'), 'the lookup failing: not read, and said so');
+    assert.strictEqual(Number((await row(ids.twitch)).enabled), 1, 'the lookup failing: Twitch kept as it was');
+    assert.ok((await slotRefs()).includes(ids.twitch), 'and its ref kept for the next read');
+    byLive.length = 0;
+    await manager.autoStartForStream(streamId, userId, { protocol: 'webrtc' });
+    assert.ok(byLive.includes(ids.twitch) && byLive.includes(onlyHere), 'the slot there still unknown: Live restreams the rows it kept');
+    client.streamForSlot = lookup;
+    ore.defs.delete(slotId);   // the whole slot removed there
+    assert.deepStrictEqual(await wayBack.pull(userId), [], 'a slot OpenRestream says it does not have is read: nothing may be old');
+    const gone = await row(ids.twitch);
+    assert.ok(gone && Number(gone.enabled) === 0 && gone.stream_key === TYPED, 'the slot removed there: Twitch off here, still in the list with its key');
+    assert.deepStrictEqual(await slotRefs(), [], 'its refs go');
+    const only = await row(onlyHere);
+    assert.deepStrictEqual([Number(only.enabled), only.stream_key], [1, ONLY], 'a row only Live has is left as it is');
+    byLive.length = 0;
+    await manager.autoStartForStream(streamId, userId, { protocol: 'webrtc' });
+    assert.deepStrictEqual(byLive, [onlyHere], 'nothing is sent to a place removed with its slot; the row only Live has starts');
+    assert.ok(!logged.some((l) => l.includes(ONLY)), 'no key in a log');
+    quiet('  ✓ the slot removed on openre.stream: its places off here, Live-only rows kept; a failing lookup keeps all and says so');
+
     server.close();
     quiet('openre-way-back: ok');
     process.exit(0);
