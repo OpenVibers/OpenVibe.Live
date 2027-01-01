@@ -93,7 +93,7 @@ self.onmessage = (e) => {
     function startSparks() {
         if (sparksStop || LITE) return;
         const hero = document.querySelector('#page-home .hero');
-        if (!hero || typeof ResizeObserver !== 'function') return;
+        if (!hero) return;
         const canvas = document.createElement('canvas');
         canvas.className = 'hfx-sparks';
         canvas.setAttribute('aria-hidden', 'true');
@@ -130,21 +130,35 @@ self.onmessage = (e) => {
         // The hero's size comes from a ResizeObserver, after the browser's own layout, and again whenever it changes: read
         // right after the canvas went in, it made the browser restyle and lay out the whole page then and there (410 ms at
         // 390 px with the processor slowed 4x, 12-29).
-        const ro = new ResizeObserver((entries) => {
-            const en = entries[entries.length - 1], box = en.borderBoxSize && en.borderBoxSize[0];
-            const w = Math.max(1, Math.round(box ? box.inlineSize : en.contentRect.width)), h = Math.max(1, Math.round(box ? box.blockSize : en.contentRect.height));
+        const size = (width, height) => {
+            const w = Math.max(1, Math.round(width)), h = Math.max(1, Math.round(height));
             if (was === w + 'x' + h) return;
             was = w + 'x' + h;
             if (control) control.size(w, h); else { begin(w, h); sync(); }
-        });
-        ro.observe(hero);
+        };
+        let stopSize;
+        if (typeof ResizeObserver === 'function') {
+            const ro = new ResizeObserver((entries) => {
+                const en = entries[entries.length - 1], box = en.borderBoxSize && en.borderBoxSize[0];
+                size(box ? box.inlineSize : en.contentRect.width, box ? box.blockSize : en.contentRect.height);
+            });
+            ro.observe(hero);
+            stopSize = () => ro.disconnect();
+        } else {
+            // Older engines also lack OffscreenCanvas. Draw on the page as before,
+            // measuring only initially and on window resize when no observer can.
+            const measure = () => size(hero.offsetWidth, hero.offsetHeight);
+            measure();
+            window.addEventListener('resize', measure);
+            stopSize = () => window.removeEventListener('resize', measure);
+        }
         const heroIo = 'IntersectionObserver' in window
             ? new IntersectionObserver((entries) => { heroOnScreen = entries[entries.length - 1].isIntersecting; sync(); })
             : null;
         if (heroIo) heroIo.observe(hero);
         document.addEventListener('visibilitychange', sync);
         hero.addEventListener('hfx-rest', sync);
-        sparksStop = () => { ro.disconnect(); if (control) control.stop(); if (heroIo) heroIo.disconnect(); document.removeEventListener('visibilitychange', sync); hero.removeEventListener('hfx-rest', sync); canvas.remove(); sparksStop = null; };
+        sparksStop = () => { stopSize(); if (control) control.stop(); if (heroIo) heroIo.disconnect(); document.removeEventListener('visibilitychange', sync); hero.removeEventListener('hfx-rest', sync); canvas.remove(); sparksStop = null; };
     }
 
     // ── Cursor spotlight + magnetic buttons ─────────────────────
