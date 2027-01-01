@@ -21,7 +21,7 @@ html:not([data-ov-motion="off"]) .floating-chat-widget.is-chat-app { animation: 
 /* A phone held sideways, or any low screen (the owner, 12-28: "This interface is terrible on mobile."): the window was 200 px high
    and half under the navbar. It stands beside the page now, over everything, its whole height for the chat; what closes it
    hangs on its edge and takes none of it. */
-@media (max-height: 500px) and (min-width: 601px) {
+@media (max-height: 500px) and (min-width: 601px), (max-height: 500px) and (orientation: landscape) {
     .floating-chat-widget.is-chat-app { inset: 0 0 auto auto !important; width: min(440px, 54vw) !important; max-width: none; min-height: 0; height: var(--fcw-vh, 100dvh) !important; max-height: none; z-index: 10030;
         padding-right: env(safe-area-inset-right, 0px); border-width: 0 0 0 1px; border-radius: 16px 0 0 16px; overflow: visible; transform-origin: 100% 50%; }
     .floating-chat-widget.is-chat-app .fcw-body { border-radius: 15px 0 0 15px; overflow: hidden; }
