@@ -40,7 +40,7 @@ function load({ pips = [], max = 3, settings = {}, failSocket = true, onStreamPo
     }
     const window = { location: { protocol: 'https:', host: 'openvibe.live' } };
     const ctx = vm.createContext({
-        window, api, WebSocket: FakeSocket, console: { log() {}, warn() {} }, setTimeout, clearTimeout,
+        window, api, WebSocket: FakeSocket, BC_PAGE_ID: 'fixture-page', console: { log() {}, warn() {} }, setTimeout, clearTimeout,
         localStorage: { getItem: () => 'tok_abc' }, toast: (m, k) => toasts.push([m, k]),
         currentUser: { username: 'Goosely' }, broadcastState: { settings }, encodeURIComponent,
     });
@@ -76,7 +76,7 @@ const tick = () => new Promise((r) => setTimeout(r, 30));
             ['POST', '/streams', 13],
             ['DELETE', '/streams/9001', undefined],
         ], "its own idle PIP slot (not the live one, not someone else's); no new slot; the camera stream it started is ended when it cannot publish");
-        assert.match(calls.find((c) => c[0] === 'WS')[1], /^wss:\/\/openvibe\.live\/ws\/broadcast\?token=tok_abc&streamId=9001&role=broadcaster$/);
+        assert.match(calls.find((c) => c[0] === 'WS')[1], /^wss:\/\/openvibe\.live\/ws\/broadcast\?token=tok_abc&streamId=9001&role=broadcaster&page=fixture-page$/);
         assert.ok(s.t.stopped, 'the camera is let go');
         assert.match(toasts[0][0], /could not go live as its own stream\. The screen share carries on\./);
         assert.strictEqual(cam._sessions.size, 0);
