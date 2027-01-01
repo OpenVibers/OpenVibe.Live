@@ -1862,8 +1862,9 @@ function _chatSignInMark() {
     } catch { /* not a JWT */ }
     return `token:${t}`;
 }
+// Taken again first thing in this page's own sign-in or sign-out (the 'openvibe-auth-changed' handler below, before it
+// rebuilds the socket or draws the pane again).
 let _chatCacheSignIn = _chatSignInMark();
-window.addEventListener('openvibe-auth-changed', () => { _chatCacheSignIn = _chatSignInMark(); });
 function _chatCacheMayKeep() {
     const signedIn = typeof currentUser !== 'undefined' && currentUser && currentUser.id;
     return !signedIn || _chatSignInMark() === _chatCacheSignIn;
@@ -9155,6 +9156,8 @@ document.addEventListener('ov:fragment', () => {
 // message with the new token so the server upgrades the connection.
 // On logout, reconnect so the server assigns a fresh anon identity.
 window.addEventListener('openvibe-auth-changed', (e) => {
+    // The sign-in whose copies of the rooms this page may keep (_chatCacheMayKeep), before anything here writes one.
+    _chatCacheSignIn = _chatSignInMark();
     const readerChanged = _chatReaderChanged();
     let rebuilt = false;
     const token = e.detail?.token || null;
