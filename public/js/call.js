@@ -689,6 +689,7 @@ function _cleanupCall() {
         callState.localStream.getTracks().forEach(t => t.stop());
         callState.localStream = null;
     }
+    _callDisplayChanged();   // stopping a track in script need not emit its ended event
     if (callState.analysisStream) {
         callState.analysisStream.getTracks().forEach(t => t.stop());
         callState.analysisStream = null;
@@ -808,12 +809,18 @@ function _stopVideoToPeers() {
     }
 }
 
+// Repaint local notice surfaces after a script stops a display track, without settling any other share's ask.
+function _callDisplayChanged() {
+    try { document.dispatchEvent(new CustomEvent('ov:display-capture')); } catch { /* no notice surface */ }
+}
+
 /** The shared screen stops being the call's video, here only (the caller decides what the peers get next). */
 function _endScreenTrack() {
     const track = callState.screenTrack;
     if (!track) return false;
     callState.screenTrack = null;
     track.stop();
+    _callDisplayChanged();
     callState.localStream?.removeTrack(track);
     callState.cameraOff = true;
     return true;
@@ -846,7 +853,7 @@ async function toggleCallScreen() {
     const track = display.getVideoTracks()[0];
     if (!track) return;
     try { track.contentHint = 'detail'; } catch { /* older browsers */ }
-    if (!callState.joined || !callState.localStream) { track.stop(); return; }
+    if (!callState.joined || !callState.localStream) { track.stop(); _callDisplayChanged(); return; }
     callState.cameraBeforeScreen = !callState.cameraOff;
     // The camera pauses while the screen is shared.
     callState.localStream.getVideoTracks().forEach(t => { t.stop(); callState.localStream.removeTrack(t); });

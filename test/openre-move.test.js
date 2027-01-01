@@ -40,6 +40,9 @@ let server;
     const d = db.getDb();
     const ore = fake.install();
     const { userId, slotId, ids } = await fake.person();
+    // Its linked YouTube place: the platform's answer at go-live brings the broadcast it goes live on (linked-ingest.js).
+    require('../server/integrations/platform-oauth').resolveIngestForConnection = async (c) => (c.platform === 'youtube'
+        ? { server_url: 'rtmp://a.rtmp.youtube.com/live2', stream_key: 'yt-key-abcd-9911', broadcast_id: 'bc_1' } : null);
     // A stream with two destinations: YouTube (linked, keeps the title) and Twitch (chat relay, high quality).
     await db.run('DELETE FROM restream_destinations WHERE user_id = ? AND id NOT IN (?, ?)', [userId, ids.youtube, ids.twitch]);
     // An old error on a Live row is Live's run state, not a setting: OpenRestream's migration does not copy it (its

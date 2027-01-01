@@ -24,6 +24,11 @@
  * before sources), start() answers null and Live restreams the stream itself, as before; only the log says so. A Live
  * restart keeps the same session: the HTTP-FLV address stays the same and OpenRestream asks it again until it sends,
  * so its 200 is kept. A JSMPEG relay may open another port after a restart, so that 200 is ended and announced anew.
+ * A refusal that comes on a retry (after a 5xx) starts Live's restreams from here, since nobody waits for that answer,
+ * and the stream is not offered there again until it ends.
+ *
+ * Before a feed is announced (begin(), never on a retry or a new worker), the places linked to an account that start
+ * with it get a fresh key from their platform and YouTube its broadcast (linked-ingest.js), as Live's own restreams do.
  *
  * whenFed(id, key, fn): a Start pressed while the feed waits (the studio's first producer, a retry) runs once the feed
  * is up; forget(key) drops it (the destination was stopped meanwhile), and the end of the stream drops them all.
@@ -68,14 +73,15 @@ async function sourceOf(stream) {
     if (kind === 'flv') {
         let key = null;
         for (const [k, info] of require('../streaming/rtmp-server').activeStreams || []) if (Number(info.streamId) === Number(stream.id)) key = k;
-        return key ? { kind, url: `http://127.0.0.1:${require('../config').rtmp.port + 8000}/live/${key}.flv` } : 'later';
+        return key ? { kind, key, url: `http://127.0.0.1:${require('../config').rtmp.port + 8000}/live/${key}.flv` } : 'later';
     }
     if (kind === 'mpegts') {
         const relay = require('../streaming/jsmpeg-relay');
         const user = stream.managed_stream_key ? null : await db.getUserById(stream.user_id);
-        const src = relay.recordingSources(stream.managed_stream_key || (user && user.stream_key) || '');
+        const key = stream.managed_stream_key || (user && user.stream_key) || '';
+        const src = relay.recordingSources(key);
         // Sound sent alone to the second port is one more url; OpenRestream reads one, so Live keeps such a stream.
-        return src && !src.audioUrl ? { kind, url: src.url } : null;
+        return src && !src.audioUrl ? { kind, key, url: src.url } : null;
     }
     return null;
 }
@@ -92,6 +98,9 @@ async function endThere(feed, sessionId, reason) {
         console.warn(`[OpenRe.Stream] feed of stream ${feed.streamId}: ending session ${sessionId} failed: ${err.message}`);
     }
 }
+
+// Streams whose address OpenRestream refused on a retry: Live restreams them until they end.
+const refused = new Set();
 
 // Starts still looking things up (no feed yet): a stream that ends meanwhile cancels them, or its feed would be announced after it.
 const looking = new Map();   // Live stream id → Set of { cancelled }
@@ -116,6 +125,7 @@ async function begin(id, run) {
     const stream = await db.getStreamById(id);
     if (!stream || !stream.is_live || !stream.managed_stream_id) return null;
     if (stream.protocol !== 'webrtc' && !SOURCES[stream.protocol]) return null;
+    if (refused.has(id)) return null;
     const roomId = `stream-${id}`;
     const source = SOURCES[stream.protocol] ? await sourceOf(stream) : null;
     if (SOURCES[stream.protocol] ? !source : !sfu().planeCan('plain', roomId)) return null;
@@ -129,9 +139,12 @@ async function begin(id, run) {
         return 'waiting';
     }
     if (run.cancelled || feeds.has(id)) return 'busy';
-    const feed = { streamId: id, userId: stream.user_id, slotId: stream.managed_stream_id, roomId, subject, state: 'starting', sessionId: null,
+    const feed = { streamId: id, userId: stream.user_id, slotId: stream.managed_stream_id, roomId, subject, state: 'starting', sessionId: null, protocol: stream.protocol,
         transports: [], source, announcedUrl: null, lastError: null, attempts: 0, since: Date.now(), timer: null };
     feeds.set(id, feed);
+    // The places linked to an account get their fresh key (and YouTube its broadcast) before the feed makes them start.
+    await require('./linked-ingest').beforeFeed(stream, subject);
+    if (!current(feed)) return 'busy';
     return await announce(feed);
 }
 
@@ -188,6 +201,13 @@ async function announce(feed) {
             feeds.delete(feed.streamId);
             pending.delete(feed.streamId);
             console.log(`[OpenRe.Stream] stream ${feed.streamId} (${feed.source.kind}): OpenRe.Stream takes no feed from Live's address (${err.code || err.status}); Live restreams it`);
+            // Refused on a retry (after a 5xx): nobody waits for this answer, so Live's restreams are started from here.
+            // The stream is not offered again until it ends: that start, and any Start pressed, is Live's at once.
+            if (feed.attempts > 0) {
+                refused.add(feed.streamId);
+                require('../streaming/restream-manager').autoStartForStream(feed.streamId, feed.userId, { protocol: feed.protocol, streamKey: feed.source.key })
+                    .catch((e) => console.warn(`[Restream] stream ${feed.streamId}: Live's restreams did not start: ${e.message}`));
+            }
             return null;
         }
         feed.lastError = err.message;
@@ -216,7 +236,7 @@ function fed(feed, what) {
 
 /** An RTMP or JSMPEG stream: OpenRestream reads Live's loopback copy; nothing is made on the plane. Throws as announce. */
 async function announceSource(feed) {
-    const body = { live_slot_id: String(feed.slotId), live_stream_id: String(feed.streamId), source: { ...feed.source } };
+    const body = { live_slot_id: String(feed.slotId), live_stream_id: String(feed.streamId), source: { kind: feed.source.kind, url: feed.source.url } };
     let r = await client.announceFeed(body, { subject: feed.subject });
     if (r.status === 200 && r.feed && !keeps(feed, r.feed)) {
         await endThere(feed, r.feed.session_id, 'feed_restarted');
@@ -231,6 +251,7 @@ async function announceSource(feed) {
 
 async function stop(streamId, reason = 'stream_ended') {
     for (const run of looking.get(Number(streamId)) || []) run.cancelled = true;
+    refused.delete(Number(streamId));
     pending.delete(Number(streamId));
     const feed = feeds.get(Number(streamId));
     if (!feed) return false;
