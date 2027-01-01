@@ -2,7 +2,8 @@
 // Everybody plays (server/polls/routes.js): the poll OpenRestream counts from every chat, as Live shows and runs it.
 // Off unless LIVE_POLLS=1, and for each slot until its streamer switches it on; the streamer starts and ends it in their
 // own name while live (2 to 5 answers, 1, 2 or 5 minutes); anybody who may see the stream reads it, a minute after its
-// end too, and never a name; a signed-in person votes as themselves, an anon and an API token do not. OpenRestream is faked.
+// end too, and never a name; a signed-in person votes as themselves, an API token does not (anons: everybody-plays-anons).
+// OpenRestream is faked.
 const assert = require('assert');
 const http = require('http');
 
@@ -23,7 +24,7 @@ auth.requireAuth = async (req, res, next) => {
     if (req.headers['x-test-token']) req.authSource = 'api_token';
     next();
 };
-auth.optionalAuth = async (req, _res, next) => { req.user = await who(req); next(); };
+auth.optionalAuth = async (req, _res, next) => { req.user = await who(req); if (req.user && req.headers['x-test-token']) req.authSource = 'api_token'; next(); };
 const client = require('../server/openre/openre-client');
 const polls = require('../server/polls/routes');
 
@@ -134,14 +135,14 @@ let server;
     assert.strictEqual(asked.length, 1, 'viewers within 1.5 s share one read');
     assert.strictEqual(asked[0].subject, undefined, 'read as Live');
 
-    // ── Voting: a signed-in person as themselves; an anon and a token are refused ─────────────────
+    // ── Voting: a signed-in person as themselves; a token is refused ──────────────────────────────
     asked.length = 0;
-    assert.strictEqual((await call('POST', `/polls/${POLL}/votes`, { body: { choice: 1 } })).status, 401, 'an anon signs in first');
-    assert.strictEqual((await call('POST', `/polls/${POLL}/votes`, { user: 802, body: { choice: 1 }, token: true })).status, 403, 'not by an API token');
-    assert.strictEqual((await call('POST', `/polls/${POLL}/votes`, { user: 802, body: { choice: 0 } })).status, 400);
-    assert.strictEqual((await call('POST', '/polls/pol_../votes', { user: 802, body: { choice: 1 } })).status, 404, 'only a poll id goes into the path');
+    assert.strictEqual((await call('POST', `/polls/${POLL}/votes`, { user: 802, body: { choice: 1, stream: sid }, token: true })).status, 403, 'not by an API token');
+    assert.strictEqual((await call('POST', `/polls/${POLL}/votes`, { user: 802, body: { choice: 0, stream: sid } })).status, 400);
+    assert.strictEqual((await call('POST', '/polls/pol_../votes', { user: 802, body: { choice: 1, stream: sid } })).status, 404, 'only a poll id goes into the path');
+    assert.strictEqual((await call('POST', `/polls/${POLL}/votes`, { user: 802, body: { choice: 1 } })).status, 404, 'the stream it runs on is named');
     assert.strictEqual(asked.length, 0);
-    r = await call('POST', `/polls/${POLL}/votes`, { user: 802, body: { choice: 2 } });
+    r = await call('POST', `/polls/${POLL}/votes`, { user: 802, body: { choice: 2, stream: sid } });
     assert.deepStrictEqual([r.status, r.body.counted, r.body.poll.total, r.body.poll.options[1].votes], [200, true, 1, 1]);
     assert.deepStrictEqual(asked.pop(), { method: 'POST', path: `/api/v1/polls/${POLL}/votes`, subject: undefined, body: { choice: 2, voter: VIEWER } }, 'Live names the voter; no subject header');
 
@@ -151,7 +152,7 @@ let server;
     assert.deepStrictEqual([r.body.poll.state, r.body.poll.ended_at], ['ended', '2027-01-01T12:00:02.000Z']);
     assert.deepStrictEqual(asked.pop(), { method: 'POST', path: `/api/v1/polls/${POLL}/end`, subject: STREAMER, body: {} });
     refuse = Object.assign(new Error('ended'), { status: 409, code: 'openre.poll_ended' });
-    assert.deepStrictEqual((await call('POST', `/polls/${POLL}/votes`, { user: 802, body: { choice: 1 } })).body, { error: 'This poll has ended.' });
+    assert.deepStrictEqual((await call('POST', `/polls/${POLL}/votes`, { user: 802, body: { choice: 1, stream: sid } })).body, { error: 'This poll has ended.' });
     refuse = null;
     clock += 30 * 1000;
     assert.strictEqual((await call('GET', `/polls/stream/${sid}`)).body.poll.state, 'ended', 'the result, 30 s later');

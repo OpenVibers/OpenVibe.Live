@@ -1256,6 +1256,11 @@ app.get(/^\/obs\/viewers\/[A-Za-z0-9_.-]{1,40}(?:\/[A-Za-z0-9_.-]{1,80})?\/?$/, 
     sendDocument(res, 'obs/viewers.html');
 });
 
+// Everybody plays (LIVE_POLLS): the running poll's bars, then its result for 15 s, on a transparent ground.
+app.get(/^\/obs\/poll\/[A-Za-z0-9_.-]{1,40}(?:\/[A-Za-z0-9_.-]{1,80})?\/?$/, (req, res) => {
+    sendDocument(res, 'obs/poll.html');
+});
+
 // New overlay routes — per-slot and global
 app.get('/overlay/chat/:username/:slotIdOrSlug', (req, res) => {
     sendDocument(res, 'obs/chat.html');

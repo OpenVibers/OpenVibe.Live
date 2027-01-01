@@ -1,6 +1,7 @@
 /* Everybody plays (server/polls/routes.js, LIVE_POLLS): one poll a stream, counted by OpenRestream from every chat and
-   from the buttons here. The channel page shows it under the player (#ch-poll); the studio's live controls get "Ask
-   everybody" (a question, 2 to 5 answers, 1, 2 or 5 minutes) once the streamer switched it on for the slot. */
+   from the buttons here (anons too). The channel page shows it under the player (#ch-poll); the studio's live controls get
+   "Ask everybody" (a question, 2 to 5 answers, 1, 2 or 5 minutes, and the OBS overlay's address with Copy) once the
+   streamer switched it on for the slot. */
 (function () {
     function el(tag, props, ...kids) {
         const n = document.createElement(tag);
@@ -62,15 +63,12 @@
         let nextAt = 0, askedFor = '', asking = false, off = false, poll = null;
         const slotAsk = () => { const m = /^\/@[^/]+\/([^/?#]+)/.exec(location.pathname); return m ? `?slot=${m[1]}` : ''; };
         const hide = () => { card.hidden = true; card.dataset.poll = ''; poll = null; };
+        // Signed in or an anon: each counts once (an anon by this connection, server/polls/routes.js).
         async function vote(n) {
             const say = card.querySelector('.ov-poll-say');
-            if (typeof currentUser === 'undefined' || !currentUser) {
-                say.replaceChildren('Sign in to vote here. ', el('button', { type: 'button', class: 'btn btn-small btn-outline', text: 'Sign in', onclick: () => doLogin() }));
-                return;
-            }
             const id = poll.id;
             try {
-                const r = await api(`/polls/${id}/votes`, { method: 'POST', body: { choice: n } });
+                const r = await api(`/polls/${id}/votes${slotAsk()}`, { method: 'POST', body: { choice: n, stream: Number(currentStreamId) } });
                 try { sessionStorage.setItem(keyOf(id), String(n)); } catch { /* private mode: the mark is not kept */ }
                 if (!poll || poll.id !== id) return;   // another stream or poll meanwhile
                 if (r.poll && r.poll.id === id) { poll = r.poll; draw(card, poll, vote); }
@@ -112,7 +110,19 @@
     const panel = el('section', { class: 'vod-clip-panel ov-poll-studio', id: 'bc-poll-panel', 'aria-label': 'Ask everybody', hidden: true });
     buttons.append(ask);
     buttons.after(panel);
-    let streamId = 0, running = null, nextAt = 0, asking = false, formOpen = false;
+    let streamId = 0, running = null, nextAt = 0, asking = false, formOpen = false, overlay = '';
+    // The OBS overlay's address (public/obs/poll.html), with Copy: a browser source, 1920 x 1080.
+    function obsRow() {
+        if (!overlay) return null;
+        const url = `${location.origin}${overlay}`;
+        const say = el('span', { class: 'ov-poll-copied', role: 'status' });
+        const field = el('input', { type: 'text', class: 'form-input', readonly: true, value: url, 'aria-label': 'Overlay link for OBS', onfocus: (e) => e.target.select() });
+        return el('div', { class: 'ov-poll-obs' }, el('span', { class: 'ov-poll-field', text: 'On your stream: add this link in OBS as a browser source, 1920 × 1080.' }),
+            el('div', { class: 'ov-poll-obs-row' }, field, el('button', { type: 'button', class: 'btn btn-outline', text: 'Copy', onclick: async () => {
+                try { await navigator.clipboard.writeText(url); } catch { field.select(); document.execCommand('copy'); }
+                say.textContent = 'Copied';
+            } })), say);
+    }
     const sid = () => Number((typeof getActiveStreamState === 'function' && getActiveStreamState()?.streamData?.id) || 0);
     const slot = () => Number((typeof getActiveStreamState === 'function' && getActiveStreamState()?.streamData?.managed_stream_id) || 0);
     function form() {
@@ -133,7 +143,7 @@
             el('div', { class: 'ov-poll-actions' },
                 el('button', { type: 'submit', class: 'btn btn-primary', text: 'Ask' }),
                 el('button', { type: 'button', class: 'btn btn-outline', text: 'Cancel', onclick: () => toggle(false) })),
-            say);
+            say, obsRow());
         addAnswer(); addAnswer();
         f.addEventListener('submit', async (e) => {
             e.preventDefault();
@@ -156,6 +166,7 @@
                 try { show((await api(`/polls/slot/${slot()}/end`, { method: 'POST' })).poll); } catch (err) { panel.querySelector('.ov-poll-say').textContent = (err && err.message) || 'Try again.'; }
             } }));
         }
+        if (!panel.querySelector('.ov-poll-obs')) { const row = obsRow(); if (row) panel.append(row); }
         panel.hidden = false;
     }
     function toggle(open) {
@@ -172,6 +183,7 @@
             const r = await api(`/polls/stream/${asked}`);
             if (asked !== streamId) return;
             ask.hidden = !r.on;
+            overlay = typeof r.overlay === 'string' && r.overlay.startsWith('/obs/poll/') ? r.overlay : '';
             wait = r.poll && r.poll.state === 'open' ? 2000 : 15000;
             show(r.poll);
         } catch (err) { if (err && err.status === 404) ask.hidden = true; else wait = 5000; } finally { asking = false; nextAt = Date.now() + wait; }

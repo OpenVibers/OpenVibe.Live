@@ -27,6 +27,11 @@ button.ov-poll-opt:focus-visible { outline: 2px solid var(--accent); outline-off
 .ov-poll-time legend { padding: 0; margin-bottom: 4px; font-size: 0.85rem; color: var(--text-secondary); }
 .ov-poll-time label { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; cursor: pointer; }
 .ov-poll-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.ov-poll-actions .btn, .ov-poll-form > .btn, .ov-poll-say .btn { min-height: 44px; }
-html[data-ov-motion="off"] .ov-poll-bar, html[data-ov-motion="calm"] .ov-poll-bar { transition: none; }
+.ov-poll-actions .btn, .ov-poll-form > .btn, .ov-poll-say .btn, .ov-poll-obs .btn { min-height: 44px; }
+.ov-poll-obs { display: grid; gap: 4px; margin-top: 10px; min-width: 0; }
+.ov-poll-obs-row { display: flex; gap: 8px; min-width: 0; }
+.ov-poll-obs-row .form-input { flex: 1; min-width: 0; min-height: 44px; }
+.ov-poll-copied { font-size: 0.85rem; color: var(--text-secondary); }
+.ov-poll-copied:empty { display: none; }
+html[data-ov-motion="off"] .ov-poll-bar, html[data-ov-motion="reduced"] .ov-poll-bar { transition: none; }
 @media (prefers-reduced-motion: reduce) { .ov-poll-bar { transition: none; } }

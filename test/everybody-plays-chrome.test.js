@@ -3,8 +3,8 @@
 //  - the studio: "Ask everybody" appears in the live controls once the slot's switch is on; a question, two answers and
 //    "1 minute" start the poll by keyboard; the running poll shows its bars and "End now".
 //  - the channel page, under the player: the question, one button an answer with its live bar, the count and the time
-//    left; a signed-in viewer votes by keyboard (pressed, "You voted for 2"); an anon is asked to sign in; the result
-//    stays after the end.
+//    left; a signed-in viewer votes by keyboard (pressed, "You voted for 2"); an anon votes too, as an opaque "anon:…"
+//    voter; the result stays after the end.
 // At 390 and 1280 px, light and dark: no sideways scroll, 44 px answers, a named region, buttons a screen reader names
 // with their counts. OV_SHOTS=<dir> keeps the pictures. No request leaves this machine.
 const assert = require('node:assert/strict');
@@ -153,6 +153,8 @@ async function api(url, opts = {}) {
                 const form = await pic('studio-form');
                 assert.equal(form.sideways, false, `${width} px, ${theme}: no sideways scroll`);
                 for (const w of ['Question', 'Answer 1', 'Answer 2', 'Add an answer', 'How long', '1 minute', '2 minutes', '5 minutes', 'Ask', 'Cancel']) assert.ok(form.words.includes(w), w);
+                assert.equal(await p.evaluate('document.querySelector(".ov-poll-obs input").value'), `${origin}/obs/poll/host/studio`, 'the OBS overlay\'s address');
+                assert.match(form.words, /add this link in OBS as a browser source, 1920 × 1080\.\s*Copy/);
                 for (const [hgt, inside] of await tall(p, '.ov-poll-form input[type=text], .ov-poll-time label, .ov-poll-form .btn')) assert.ok(hgt >= 44 && inside, `${width} px: a ${hgt} px target`);
                 await key(p, 'Enter', 'Enter', 13, '\r');
                 await until(p, '!!document.querySelector(".ov-poll-end")', 'the running poll shows, with End now');
@@ -186,19 +188,24 @@ async function api(url, opts = {}) {
                 assert.equal(await p.evaluate('document.querySelector("#ch-poll .ov-poll-say[role=status]").textContent'), 'You voted for 2. You can change it until the end.', 'said in a status');
                 assert.ok(tree.some(([role, name]) => role === 'heading' && name === 'Which map next?'), 'the question is a heading');
             });
-            // ── An anon: asked to sign in, nothing sent ──────────────────────────────────────────
+            // ── An anon votes with the buttons, by keyboard; no sign-in asked ───────────────────
             await visit('/@host?user=0', width, theme, async (p, pic) => {
                 await until(p, '!document.getElementById("ch-poll").hidden', 'anons see the poll');
-                await p.evaluate('document.querySelector(".ov-poll-opt").click()');
+                await p.evaluate('document.querySelector(".ov-poll-opt[data-n=\\"1\\"]").focus()');
+                await key(p, 'Enter', 'Enter', 13, '\r');
+                await until(p, 'document.querySelector(".ov-poll-opt[data-n=\\"1\\"]").getAttribute("aria-pressed") === "true"', 'the anon\'s vote is marked');
                 const anon = await pic('channel-anon');
-                assert.match(anon.words, /Sign in to vote here\./);
-                assert.doesNotMatch(anon.words, /guest/i);
-                await p.evaluate('document.querySelector(".ov-poll-say .btn").click()');
-                assert.equal(await p.evaluate('window.logins'), 1);
-                assert.equal(votes.size, 1, 'an anon\'s press sent nothing');
+                assert.match(anon.words, /You voted for 1\. You can change it until the end\./);
+                assert.match(anon.words, /1\. Left\s*4 votes, 67%/);
+                assert.doesNotMatch(anon.words, /guest|Sign in/i);
+                assert.equal(await p.evaluate('window.logins'), 0, 'nobody is asked to sign in');
+                const anons = [...votes.keys()].filter((v) => /^anon:[A-Za-z0-9_-]{43}$/.test(v));
+                assert.equal(anons.length, 1, `the anon counts once, as an opaque voter: ${[...votes.keys()]}`);
+                for (const [hgt, inside] of await tall(p, '.ov-poll-opt')) assert.ok(hgt >= 44 && inside, `${width} px: a ${hgt} px answer`);
+                assert.equal(anon.sideways, false, `${width} px, ${theme}: no sideways scroll`);
                 // The streamer ends it: the result stays, with no buttons.
                 Object.assign(there, { state: 'ended', ended_at: new Date().toISOString() });
-                await until(p, 'document.body.innerText.includes("Left wins with 3 of 5 votes.")', 'the result');
+                await until(p, 'document.body.innerText.includes("Left wins with 4 of 6 votes.")', 'the result');
                 assert.equal(await p.evaluate('document.querySelectorAll("#ch-poll button.ov-poll-opt").length'), 0, 'no answers to press after the end');
                 await pic('channel-result');
             });
