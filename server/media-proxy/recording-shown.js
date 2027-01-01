@@ -11,7 +11,8 @@
  *                             deleted), for a caller that may not act on "not shown" alone
  *   vodShown(id)            → true when that one VOD is public now
  *   aiClipsShown(clips, { waitMs, track }) → the AI clips (auto-clips) whose source recording (vod_id) is public now,
- *                             in order; none at all when the answers do not come within waitMs (a page that lists them
+ *                             in order; with checkStream the stream it was cut from must be shown too (hidden-streams.js), and a clip
+ *                             for which no stream is known follows its recording alone. None at all when the answers do not come within waitMs (a page that lists them
  *                             must not wait on Media past its own budget). `track.partial` is set when Media did not
  *                             answer for one of them, so the caller keeps that page briefly
  *   clipsShown(clips, { waitMs, track }) → a mixed list with each AI clip held to aiClipsShown and people's clips kept,
@@ -51,7 +52,7 @@ function ask(id) {
     // job never stamping a streamer whose one public note pointed at a deleted recording).
     const unknownNow = () => { entry.ttl = KEEP_ERROR_MS; return null; };
     entry.promise = media.getVod(id, { timeoutMs: LOOKUP_MS }).then(
-        (v) => (v && vodIdOf(v.id) === id ? isPublic(v) : unknownNow()),
+        (v) => (v && vodIdOf(v.id) === id ? (isPublic(v) ? { streamId: vodIdOf(v.stream_id) } : false) : unknownNow()),
         (err) => (err && (err.status === 404 || err.status === 410) ? false : unknownNow()),
     );
     kept.delete(id);
@@ -60,7 +61,7 @@ function ask(id) {
     return entry.promise;
 }
 
-async function vodsShown(ids, { unknown = null } = {}) {
+async function vodsShown(ids, { unknown = null, streamIds = null } = {}) {
     const list = [...new Set((Array.isArray(ids) ? ids : []).map(vodIdOf))];
     const shown = new Set();
     if (list.includes(null)) list.splice(list.indexOf(null), 1);
@@ -69,7 +70,10 @@ async function vodsShown(ids, { unknown = null } = {}) {
         while (next < list.length) {
             const id = list[next++];
             const answer = await ask(id);
-            if (answer) shown.add(id);
+            if (answer) {
+                shown.add(id);
+                if (streamIds) streamIds.set(id, answer.streamId);
+            }
             else if (answer === null && unknown) unknown.add(id);
         }
     }));
@@ -97,16 +101,52 @@ async function streamShown(streamId, extra = []) {
     return ids.every((n) => shown.has(n)) && !(await require('./hidden-streams').isHidden(sid).catch(() => true));
 }
 
-async function aiClipsShown(clips, { waitMs = LOOKUP_MS, track = null } = {}) {
+async function aiClipsShown(clips, { waitMs = LOOKUP_MS, track = null, checkStream = false } = {}) {
     const rows = Array.isArray(clips) ? clips : [];
     if (!rows.length) return [];
     const unknown = new Set();
+    const streamIds = new Map();
+    let streamPartial = false;
+    const read = async () => {
+        const shown = await vodsShown(rows.map((c) => c && c.vod_id), { unknown, streamIds: checkStream ? streamIds : null });
+        const eligible = rows.filter((c) => c && shown.has(vodIdOf(c.vod_id)));
+        if (!checkStream) return eligible;
+        // The stream the clip was cut from also has to be shown: the one Media files the recording under, the one the clip
+        // row names, and for a recording Media has under no stream (an upload, an old row, one another service started
+        // before Live had a stream row for it) the one Live's own history ties it to. A clip none of them names a stream
+        // for has no stream to be hidden, and follows its recording alone as before. A stream that is hidden, or cannot
+        // be read just now, keeps its clip off the list.
+        const history = new Map();   // vod id → the stream ids stream_history files it under
+        const loose = [...new Set(eligible.filter((c) => streamIds.get(vodIdOf(c.vod_id)) == null && vodIdOf(c.stream_id) == null).map((c) => vodIdOf(c.vod_id)))];
+        let historyRead = true;
+        if (loose.length) {
+            try {
+                const parts = await db.all(`SELECT DISTINCT stream_id, vod_id FROM stream_history WHERE kind = 'part' AND vod_id IN (${loose.map(() => '?').join(',')})`, loose);
+                for (const p of parts || []) {
+                    const vid = vodIdOf(p.vod_id), sid = vodIdOf(p.stream_id);
+                    if (vid != null && sid != null) history.set(vid, [...(history.get(vid) || []), sid]);
+                }
+            } catch { historyRead = false; streamPartial = true; }
+        }
+        const streamsOf = (c) => [...new Set([streamIds.get(vodIdOf(c.vod_id)), vodIdOf(c.stream_id), ...(history.get(vodIdOf(c.vod_id)) || [])].filter((id) => id != null))];
+        const ids = [...new Set(eligible.flatMap(streamsOf))];
+        const visible = new Set();
+        const hidden = require('./hidden-streams');
+        await Promise.all(ids.map(async (id) => {
+            if (await hidden.isHidden(id).catch(() => true) === false) visible.add(id);
+            else streamPartial = true;
+        }));
+        return eligible.filter((c) => {
+            const ids = streamsOf(c);
+            if (!ids.length) return historyRead;
+            return ids.every((id) => visible.has(id));
+        });
+    };
     let timer;
     const late = new Promise((resolve) => { timer = setTimeout(resolve, waitMs, null); });
-    const shown = await Promise.race([vodsShown(rows.map((c) => c && c.vod_id), { unknown }).catch(() => null), late]).finally(() => clearTimeout(timer));
-    if (track && (!shown || unknown.size)) track.partial = true;
-    if (!shown) return [];
-    return rows.filter((c) => c && shown.has(vodIdOf(c.vod_id)));
+    const shown = await Promise.race([read().catch(() => null), late]).finally(() => clearTimeout(timer));
+    if (track && (!shown || unknown.size || streamPartial)) track.partial = true;
+    return shown || [];
 }
 
 const isAiClip = (c) => !!(c && (c.auto_generated === true || Number(c.auto_generated) === 1));
