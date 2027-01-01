@@ -1633,6 +1633,7 @@ class RestreamManager extends EventEmitter {
         if (this._openTickets > 0) this._streamEnds.set(Number(streamId), ++this._actionSeq);
         for (const run of this._streamRuns.get(streamId) || []) run.cancelled = true;
         this._streamRuns.delete(streamId);
+        require('../openre/live-feed').stop(streamId).catch((err) => console.warn(`[Restream] feed stop for stream ${streamId} failed:`, err.message));
         let cancelled = 0;
         for (const [key, token] of [...this._startTokens]) {
             if (token.streamId === streamId && this._cancelPendingStart(key)) cancelled++;
@@ -2650,7 +2651,21 @@ class RestreamManager extends EventEmitter {
         return this._streamRun(streamId, (run) => this._autoStartForStream(streamId, userId, streamInfo, run));
     }
 
+    /**
+     * A stream whose owner restreams through OpenRestream (server/openre/restream-by.js) gets its one feed there and
+     * no FFmpeg here (server/openre/live-feed.js). Only a stream that cannot be handed over (RTMP or JSMPEG ingest,
+     * Live's own worker, no slot) is restreamed by Live as before.
+     */
+    async _fedToOpenre(streamId, userId) {
+        if (await require('../openre/restream-by').restreamBy(userId) !== 'openre') return false;
+        const r = await require('../openre/live-feed').start(streamId);
+        if (r !== null) return true;
+        console.log(`[Restream] stream ${streamId} cannot be handed to OpenRe.Stream (not a WebRTC stream on the media plane); Live restreams it`);
+        return false;
+    }
+
     async _autoStartForStream(streamId, userId, streamInfo, run) {
+        if (await this._fedToOpenre(streamId, userId)) return;
         const destinations = await this._getDestinationsForStream(streamId, userId);
         if (!destinations?.length) return;
 
@@ -2673,6 +2688,7 @@ class RestreamManager extends EventEmitter {
     }
 
     async _resumeForStream(streamId, userId, streamInfo, run) {
+        if (await this._fedToOpenre(streamId, userId)) return;
         const destinations = await this._getDestinationsForStream(streamId, userId);
         if (!destinations?.length) return;
 

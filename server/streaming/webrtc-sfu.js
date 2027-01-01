@@ -856,7 +856,9 @@ class WebRTCSFU extends EventEmitter {
 
         let consumer;
         try {
-            await transport.connect({ ip: remoteIp, port: remoteRtpPort, rtcpPort: remoteRtcpPort });
+            // No address yet (OpenRestream's one feed, server/openre/live-feed.js): its ports come back only after it
+            // was told this consumer's RTP parameters, so it connects later (connectPlainConsumer) and starts paused.
+            if (remoteIp) await transport.connect({ ip: remoteIp, port: remoteRtpPort, rtcpPort: remoteRtcpPort });
             consumer = await transport.consume({
                 producerId,
                 rtpCapabilities: room.router.rtpCapabilities,
@@ -961,6 +963,19 @@ class WebRTCSFU extends EventEmitter {
     async tagPlainTransport(roomId, transportId, appData) {
         const transport = this.rooms.get(roomId)?.transports.get(`plain-${transportId}`);
         if (transport && typeof transport.tag === 'function') await transport.tag(appData);
+    }
+
+    /** Point a plain consumer made without an address at where it sends (once; false when it is gone). */
+    async connectPlainConsumer(roomId, transportId, ip, port, rtcpPort) {
+        const transport = this.rooms.get(roomId)?.transports.get(`plain-${transportId}`);
+        if (!transport || transport.closed) return false;
+        await transport.connect({ ip, port, rtcpPort });
+        return true;
+    }
+
+    /** The plain consumer on this transport is still there (its producer or the room did not close it). */
+    hasPlainConsumer(roomId, transportId) {
+        return !!this.rooms.get(roomId)?.plainRecordingTransportConsumers.has(transportId);
     }
 
     /** Pause the old RTP output before any prepared replacement can send to Media. */
