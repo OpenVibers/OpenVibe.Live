@@ -119,7 +119,7 @@ wss.on('connection', async (ws) => {
         const m = JSON.parse(String(d));
         heard.push({ n, type: m.type, at: Date.now(), key: m.key });
         if (m.type === 'watch') ws.send(JSON.stringify({ type: 'watch-queued', reason: 'awaiting_broadcaster' }));
-        if (m.type === 'sfu-viewer-resume') ws.send(JSON.stringify({ type: 'sfu-viewer-resumed', ok: fake.answer }));
+        if (m.type === 'sfu-viewer-resume' && fake.answer !== null) ws.send(JSON.stringify({ type: 'sfu-viewer-resumed', ok: fake.answer }));
         if (m.type === 'sfu-resume') ws.send(JSON.stringify({ type: 'sfu-resumed', ok: fake.answer }));
     });
     if (fake.hold) await fake.hold;
@@ -147,22 +147,27 @@ async function until(what, test, ms = 8000) {
         const watching = (key) => `(() => { player._sfuRecvTransport = { id: 'tv', connectionState: 'connected', close() {} };
             player._sfuResume = { transportId: 'tv', key: ${JSON.stringify(key)}, ws: player.ws }; player.watchSent = true; return true; })()`;
         // Live restarts: the socket closes, the player opens another and asks its transport back on the welcome.
-        const restart = async (n, key) => {
+        const restart = async (n, key, watchSent = true) => {
             await p.evaluate(watching(key));
+            if (!watchSent) await p.evaluate('player.watchSent = false');
             fake.sockets[n - 2].close(1012);
             await until(`socket ${n} asks back`, () => on(n, 'sfu-viewer-resume').length === 1);
         };
 
-        // 1. Kept: nothing is built again.
-        fake.answer = true;
-        await restart(2, 'key-one');
+        // 1. A take-back owns the welcome even when watchSent was cleared. Hold the answer past
+        // the open handler's fallback: neither the immediate nor the delayed watch may race it.
+        fake.answer = null;
+        await restart(2, 'key-one', false);
         assert.equal(on(2, 'sfu-viewer-resume')[0].key, 'key-one', 'the player asks with its key');
-        await sleep(1500);
+        await sleep(1800);
+        assert.deepEqual(on(2, 'watch'), [], 'welcome with watchSent false: only take-back while the answer is pending');
+        fake.sockets[1].send(JSON.stringify({ type: 'sfu-viewer-resumed', ok: true }));
+        await harness.eventually(async () => assert.equal(await p.evaluate('player._sfuLostWith === null'), true));
         assert.deepEqual(on(2, 'watch'), [], 'taken back: the player watches nothing new');
 
         // 2. Not kept (no consumer left, a wrong key): it watches again at once.
         fake.answer = false;
-        await restart(3, 'key-two');
+        await restart(3, 'key-two', false);
         await until('ok: false, the player watches again', () => on(3, 'watch').length === 1, 3000);
         const asked = on(3, 'sfu-viewer-resume')[0].at, watched = on(3, 'watch')[0].at;
         assert.ok(watched - asked < 500, `not kept: it watches again at once (${watched - asked} ms)`);
