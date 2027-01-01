@@ -165,12 +165,13 @@ async function channelRelayEnabled(channelUserId, streamId) {
     } catch { return true; }
 }
 
-// Destination switch: the Twitch/Kick/YouTube relay bridge for one restream destination.
-async function destRelayEnabled(destId) {
+// Destination switch: the Twitch/Kick/YouTube relay bridge for one restream destination of this person (the switch
+// the Restream tab saved: on OpenRestream its ref row, server/openre/destinations.js ownOf).
+async function destRelayEnabled(destId, userId = null) {
     if (!destId) return true;
     try {
-        const d = await db.get('SELECT powerchat_relay FROM restream_destinations WHERE id = ?', [destId]);
-        return !d || d.powerchat_relay !== 0;
+        const d = await require('../openre/destinations').ownOf(userId, destId);
+        return !d || Number(d.powerchat_relay) !== 0;
     } catch { return true; }
 }
 
@@ -463,8 +464,8 @@ async function totalViewersForStream(s) {
         const ext = await restreamManager.getExternalViewerCountsForUser(s.user_id, slotId);
         for (const b of ext.breakdown || []) {
             if (!b.count) continue;
-            const d = b.destId ? await db.get('SELECT powerchat_count_views FROM restream_destinations WHERE id = ?', [b.destId]) : null;
-            if (d && d.powerchat_count_views === 0) continue;
+            const d = b.destId ? await require('../openre/destinations').ownOf(s.user_id, b.destId) : null;
+            if (d && Number(d.powerchat_count_views) === 0) continue;
             total += b.count;
         }
     } catch { /* restream manager unavailable — OpenVibe count only */ }

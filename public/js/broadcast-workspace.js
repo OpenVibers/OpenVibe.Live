@@ -921,6 +921,25 @@ function _wsRenderPanel() {
                     </div>
                 </details>
 
+                <!-- Who came from where (migration 0111): one switch, off to begin with -->
+                <details class="gl-fold">
+                    <summary><i class="fa-solid fa-chart-line" aria-hidden="true"></i><span class="bc-sum-title">Who came from where</span><small class="bc-sum-val" id="gl-where-from-sum">${ms.where_from ? 'On' : 'Off'}</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
+                    <div class="bc-ws-slot-settings-inner">
+                        <div class="bc-ws-row">
+                            <div class="form-group" style="flex:1">
+                                <label class="bc-toggle-label">
+                                    <input type="checkbox" id="bc-ws-where-from" ${ms.where_from ? 'checked' : ''}
+                                        onchange="_wsSlotSettingChanged()">
+                                    Count viewers on each platform
+                                </label>
+                                <p class="muted" style="font-size:0.78rem;margin:4px 0 0">
+                                    Once a minute while you are live: how many watch here and on each platform you restream to, as that platform counts them. Numbers only, nothing about anyone. See them under Dashboard, <a href="/dashboard/wherefrom" onclick="return handleLinkClick(event, '/dashboard/wherefrom')">Where from</a>.
+                                </p>
+                            </div>
+                        </div>
+                    </div>
+                </details>
+
                 <!-- VOD / Clips Settings -->
                 <details class="gl-fold">
                     <summary><i class="fa-solid fa-film" aria-hidden="true"></i><span class="bc-sum-title">Recording</span><small class="bc-sum-val" id="gl-rec-sum">${_glRecSummary(ms)}</small><i class="fa-solid fa-chevron-down bc-sum-chev" aria-hidden="true"></i></summary>
@@ -4081,6 +4100,7 @@ async function _wsSaveAll() {
             slot_clip_recording_enabled: ms.slot_clip_recording_enabled !== undefined ? ms.slot_clip_recording_enabled : 1,
             slot_clip_notify_enabled: ms.slot_clip_notify_enabled !== undefined ? ms.slot_clip_notify_enabled : 1,
             unlisted: !!ms.unlisted,
+            where_from: !!ms.where_from,
             slot_powerchat_relay: ms.slot_powerchat_relay !== undefined ? ms.slot_powerchat_relay : 1,
             weather_zip: ms.weather_zip || null,
             weather_detail: ms.weather_detail || 'basic',
@@ -4241,6 +4261,7 @@ function _wsSlotSettingChanged() {
     { const el = document.getElementById('bc-ws-clip-recording'); if (el) ms.slot_clip_recording_enabled = el.checked ? 1 : 0; }
     ms.slot_clip_notify_enabled = document.getElementById('bc-ws-clip-notify')?.checked ? 1 : 0;
     { const el = document.getElementById('bc-ws-unlisted'); if (el) ms.unlisted = el.checked; }
+    { const el = document.getElementById('bc-ws-where-from'); if (el) { ms.where_from = el.checked; const sum = document.getElementById('gl-where-from-sum'); if (sum) sum.textContent = el.checked ? 'On' : 'Off'; } }
     { const pc = document.getElementById('bc-ws-powerchat-relay'); if (pc) ms.slot_powerchat_relay = pc.checked ? 1 : 0; }
     ms.weather_zip = document.getElementById('bc-ws-weather-zip')?.value.trim() || null;
     ms.weather_detail = document.getElementById('bc-ws-weather-detail')?.value || 'basic';
@@ -4867,6 +4888,7 @@ async function _wsLoadRestreamDests(managedStreamId) {
         _wsRestreamDests = data.destinations || [];
         _wsRenderRestreamList(container);
         _wsShowRestreamPlaces(container, places);
+        if (window.ovRestreamWhere) window.ovRestreamWhere.show(container, managedStreamId, { count: _wsRestreamDests.length, limit: places && places.limit, isCurrent: () => _wsState.selectedId === managedStreamId });
     } catch (err) {
         if (_wsState.selectedId !== managedStreamId || !container.isConnected) return;
         container.innerHTML = '<p class="muted" style="font-size:0.82rem"><i class="fa-solid fa-triangle-exclamation"></i> Failed to load restream destinations</p>';
