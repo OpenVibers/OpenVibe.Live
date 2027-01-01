@@ -13,7 +13,8 @@
  *   Live's own       the chat relay switch and channel, keep the title, PowerChat's switches and the linked account
  *                    stay in the ref row: they are features of Live, not of OpenRestream. A change of them is written to
  *                    the Live row of the same number too (when there is one), so the way back (move.js look(), or
- *                    LIVE_RESTREAM_BY set back) finds them as the person last set them. Their readers read them through
+ *                    LIVE_RESTREAM_BY set back) finds them as the person last set them; a key typed here is written
+ *                    there too, and the rest is put there on the way back (way-back.js). Their readers read them through
  *                    forUser() (the chat relay, keep the title, the linked account) or ownOf() (PowerChat), never from
  *                    Live's rows alone, so what the tab saves is what they act on.
  * statusOf(stream) is restream-manager getStreamStatus for the stream's outputs there; start() hands the stream's one
@@ -100,6 +101,10 @@ function liveRow(d, ref) {
         powerchat_relay: Number(ref.powerchat_relay), powerchat_count_views: Number(ref.powerchat_count_views),
         srt_latency_ms: d.srt_latency_ms ?? null, srt_passphrase: d.has_srt_passphrase ? '__keep__' : null,   // the API's own "keep it" (parseCustomOverrides)
         revision: 1, keep_title: Number(ref.keep_title) || 0, page_error: ref.page_error || null,
+        // A key the connected account gave at go-live (OPENRE_ACCOUNT_KEYS there), and what the account could not do, in
+        // plain words; never the key. Only when there is something to say, so a typed key's answer is Live's row shape.
+        ...(d.stream_key_from === 'account' ? { stream_key_from: 'account' } : {}),
+        ...(typeof d.stream_key_note === 'string' && d.stream_key_note ? { stream_key_note: d.stream_key_note.slice(0, 300) } : {}),
     };
 }
 
@@ -200,6 +205,8 @@ function storeFor(userId, subject) {
             forgetRows(userId);
             const ref = await refOf(userId, slotId, d, { made: true });
             await saveOwn(ref, own);
+            // Live's row of the same number, with the key OpenRestream will never give back (way-back.js).
+            await require('./way-back').keepKey(userId, { ...ref, ...own }, d, fields.stream_key);
             if (d.enabled) await feed(slotId);   // turned on during a stream: the feed goes to OpenRestream now
             return liveRow(d, { ...ref, ...own });
         },
@@ -210,8 +217,12 @@ function storeFor(userId, subject) {
                 throw Object.assign(new Error('A destination stays on its stream slot. Add it to the other slot instead.'), { status: 400 });
             }
             const { there, own } = split(fields);
+            // Turned on during a stream: OpenRestream starts it at once when it starts by itself, so it is made fresh first.
+            const live = there.enabled === true && !hit.d.enabled && (there.auto_start ?? hit.d.auto_start) ? await liveStreamOf(hit.ref.managed_stream_id) : null;
+            if (live) await require('./linked-ingest').place(live, hit.d, subject);
             const d = Object.keys(there).length ? await call(() => client.outputs.update(hit.d.id, there, as)) : hit.d;
             await saveOwn(hit.ref, own);
+            if (there.stream_key) await require('./way-back').keepKey(userId, { ...hit.ref, ...own }, d, there.stream_key, there.server_url);
             forgetRows(userId);
             if (there.enabled === false) { require('./live-feed').forget(startKey(hit.d)); await call(() => client.outputs.stop(hit.d.id, as)); }
             else if (there.enabled === true && !hit.d.enabled) await feed(hit.ref.managed_stream_id);
@@ -230,6 +241,7 @@ function storeFor(userId, subject) {
                 }
             }
             await db.run('DELETE FROM openre_destination_refs WHERE id = ?', [hit.ref.id]);
+            await db.run('DELETE FROM restream_destinations WHERE id = ? AND user_id = ?', [hit.ref.id, userId]);   // gone on the way back too
             forgetRows(userId);
         },
         clearCooldown: async () => {},   // OpenRestream lifts it itself on a Start (outputs.startDestination)
@@ -245,12 +257,15 @@ function storeFor(userId, subject) {
             const liveFeed = require('./live-feed');
             const fed = await liveFeed.start(stream.id);
             if (fed === null) return { live: true };   // OpenRestream takes no feed of this stream: Live restreams it
+            // A place linked to an account gets its fresh key (YouTube its broadcast) before its output starts.
+            const fresh = () => require('./linked-ingest').place(stream, hit.d, subject);
             // Not up yet (the studio's first producer, a retry): this Start goes out once it is.
             if (fed === 'waiting' || (fed === 'busy' && ['starting', 'waiting'].includes(liveFeed.stateOf(stream.id)))) {
-                liveFeed.whenFed(stream.id, startKey(hit.d), () => client.outputs.start(hit.d.id, as));
+                liveFeed.whenFed(stream.id, startKey(hit.d), () => fresh().then(() => client.outputs.start(hit.d.id, as)));
                 return { status: 'starting', attempt: null };
             }
             if (fed === 'error') return { status: 'starting', attempt: null };
+            await fresh();
             const r = await call(() => client.outputs.start(hit.d.id, as));
             const o = r && r.output;
             return { status: o ? STATUS[o.state] || 'starting' : 'starting', attempt: o ? attemptOf(o.id, true) : null };
@@ -310,6 +325,7 @@ async function openreSubject(userId) {
 
 /** The destinations of this person: on OpenRestream (restream_by openre and a subject), else Live's rows. */
 async function forUser(userId) {
+    await require('./way-back').settled(userId);   // going back to Live at boot: the tab reads the rows once they are put back
     const subject = await openreSubject(userId);
     return subject ? storeFor(Number(userId), subject) : live;
 }
@@ -355,4 +371,4 @@ async function channelView(userId, liveStreams = []) {
     return { by: 'openre', rows, statuses };
 }
 
-module.exports = { forUser, ownOf, slotRows, channelView, live, settings, sameRow, _defs: defs, _seen: seen };
+module.exports = { forUser, ownOf, slotRows, channelView, live, settings, sameRow, refOf, _defs: defs, _seen: seen };

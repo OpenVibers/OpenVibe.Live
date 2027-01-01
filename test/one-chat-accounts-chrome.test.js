@@ -1,0 +1,276 @@
+'use strict';
+// One chat everywhere and your accounts, in the Go live panel's Restreams fold, in Chrome, drawn by their own code from
+// the real /api/restream routes (OpenRestream: test/helpers/openre-destinations-fake.js) and a stand-in of Chat's
+// /api/chat/one-chat. With every switch off on its server (Chat's one-chat, OpenRestream's accounts) the tab is the
+// same picture, pixel for pixel, and the same words as without this part at all. With them on: one quiet line until it
+// is opened, then the switch, whether anons count, where it writes, each account connected, "connect again" with why,
+// or a Connect link that comes back to this tab; a place whose key came by itself says so. At 390 and 1280 px, light and
+// dark, no sideways scroll, 44 px rows. And Chat's settings: "Keep mine on OpenVibe" only while Chat has it on.
+// OV_SHOTS=<dir> keeps the pictures. No request leaves this machine.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
+const h = require('openvibe-shared/browser-harness');
+
+if (process.env.OV_SKIP_BROWSER === '1' || !h.findChrome()) { console.log('one-chat-accounts-chrome: skipped (no Chrome)'); process.exit(0); }
+process.env.NODE_ENV = 'test';
+process.env.OPENRE_URL = 'http://127.0.0.1:9';
+process.env.OV_OAUTH_CLIENT_SECRET = 'test-secret';
+process.env.LIVE_RESTREAM_BY = 'person';
+const say = console.log;
+console.log = () => {};
+console.warn = () => {};
+
+const shared = path.dirname(require.resolve('openvibe-shared/package.json'));
+const { BUILTIN_THEMES } = require(path.join(shared, 'builtin-themes.js'));
+const { gotoReady } = require('./helpers/chrome-ready');
+const db = require('../server/db/database');
+const auth = require('../server/auth/auth');
+auth.requireAuth = async (req, res, next) => { req.user = await db.getUserById(901); next(); };
+const fake = require('./helpers/openre-destinations-fake');
+const client = require('../server/openre/openre-client');
+
+const root = path.join(__dirname, '..', 'public');
+const read = (name) => fs.readFileSync(path.join(root, name), 'utf8');
+function section(src, startMarker, endMarker) {
+    const start = src.indexOf(startMarker), end = endMarker ? src.indexOf(endMarker, start + 1) : src.length;
+    assert.ok(start >= 0 && end > start, startMarker);
+    return src.slice(start, end);
+}
+const workspace = read('js/broadcast-workspace.js');
+const sheet = section(workspace, 'const _wsRestreamPlatforms', '// ── Per-platform OAuth');
+const part = section(workspace, '/* ── One chat everywhere, and your accounts connected once', null);
+const chatJs = read('js/chat.js');
+const keepCode = section(chatJs, '/**\n * "Keep mine on OpenVibe"', 'function deleteMyChatMessagesNow');
+const keepRows = section(chatJs, '<label class="csp-row" data-keep-mine', '<p class="csp-hint csp-self-delete-hint">');
+
+(async () => {
+    await db.initDb();
+    const ore = fake.install();
+    const { slotId } = await fake.person();
+    await db.run("DELETE FROM platform_connections WHERE user_id = 901");   // this picture: nothing Live connected
+    await ore.move(slotId);
+    await db.run("UPDATE users SET restream_by = 'openre' WHERE id = 901");
+
+    // OpenRestream's accounts (OPENRE_ACCOUNTS) and Chat's one-chat (CHAT_OPENRE_OUT), each switched by the test.
+    let accounts = null;
+    client.request = async (method, p) => {
+        assert.equal(`${method} ${p}`, 'GET /api/v1/accounts');
+        if (!accounts) throw Object.assign(new Error('off'), { status: 404, code: 'openre.not_found' });
+        return { accounts };
+    };
+    const chat = { available: false, on: false, anons: true, keep_mine: false };
+    const puts = [];
+
+    const express = require('express');
+    const app = express();
+    app.use(express.json());
+    app.use('/api/restream', require('../server/streaming/restream-routes'));
+    app.get('/api/chat/one-chat', (_req, res) => res.json({ ...chat }));
+    app.put('/api/chat/one-chat', (req, res) => {
+        puts.push({ path: '/one-chat', body: req.body });
+        if (req.body.on === true && !chat.available) return res.status(503).json({ error: 'One chat everywhere is not on for OpenVibe yet.', code: 'one_chat.off' });
+        Object.assign(chat, req.body);
+        res.json({ ...chat });
+    });
+    app.put('/api/chat/one-chat/keep-mine', (req, res) => { puts.push({ path: '/keep-mine', body: req.body }); chat.keep_mine = req.body.keep; res.json({ ...chat }); });
+
+    const stubs = `
+const _wsState = { selectedId: ${slotId} };
+const broadcastState = { activeStreamId: null, streams: new Map() };
+const currentUser = { id: 901, username: 'moved' };
+window.toasts = [];
+function toast(m, t) { window.toasts.push([m, t]); }
+function _glSyncRestreams() {}
+function _wsConnectPlatform() {}
+function _glOpenFold(id) { const d = document.getElementById(id); if (d) d.open = true; }
+async function _wsLoadOAuthStatus() { return {}; }
+function esc(s) { return String(s).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+async function api(url, opts = {}) {
+    if (url === '/restream/places') return null;   // Billing's offer: not part of this picture
+    const r = await fetch('/api' + url, { method: opts.method || 'GET', headers: { 'content-type': 'application/json' }, body: opts.body ? JSON.stringify(opts.body) : undefined });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw { status: r.status, message: data.error || 'Request failed', data };
+    return data;
+}`;
+    const tab = (withPart) => `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/kit.css"><link rel="stylesheet" href="/broadcast.css"></head><body>
+<details class="gl-fold" id="bc-ws-restream-details" open><summary>Restreams</summary><div class="bc-ws-slot-settings-inner">
+<div id="bc-ws-restream-list" class="bc-ws-restream-list"></div>
+<button id="ws-add-restream-destination" class="btn btn-small btn-outline" style="margin-top:8px">Add Destination</button>
+</div></details>
+<script>${stubs}</script><script>
+${sheet}
+${withPart ? part : ''}
+${withPart ? 'const _glOneFirst = _glOneDraw; _glOneDraw = function () { return (window.oneDone = _glOneFirst.apply(this, arguments)); };' : ''}
+window.drawn = (async () => { await _wsLoadRestreamDests(${slotId}); await window.oneDone; return true; })();
+</script></body></html>`;
+    const keepPage = `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/chat-shared.css"></head><body>
+<div class="chat-settings-panel"><div class="csp-section">${keepRows}</div></div>
+<script>${stubs}</script><script>${keepCode}
+window.drawn = _keepMineRow(document.querySelector('.chat-settings-panel')).then(() => true);</script></body></html>`;
+
+    const files = { '/style.css': 'css/style.css', '/broadcast.css': 'css/features/broadcast.css', '/chat-shared.css': 'css/chat-shared.css' };
+    const server = http.createServer((req, res) => {
+        if (files[req.url] || req.url === '/kit.css') {
+            res.writeHead(200, { 'content-type': 'text/css' });
+            return res.end(req.url === '/kit.css' ? fs.readFileSync(path.join(shared, 'kit.css')) : read(files[req.url]));
+        }
+        const url = new URL(req.url, 'http://localhost');
+        if (url.pathname.startsWith('/api/')) return app(req, res);
+        const theme = BUILTIN_THEMES.find((t) => t.id === url.searchParams.get('ov-try'));
+        const html = url.pathname === '/' ? tab(url.searchParams.get('part') === '1') : (url.pathname === '/keep' ? keepPage : null);
+        if (!html || !theme) { res.writeHead(404); return res.end(); }
+        const vars = Object.entries(theme.variables).map(([k, v]) => `${k}:${v}`).join(';');
+        res.writeHead(200, { 'content-type': 'text/html; charset=UTF-8' }).end(html.replace('<html>', `<html data-theme="${theme.id}" data-theme-mode="${theme.mode}">`)
+            .replace('</head>', `<style>:root{${vars}}</style></head>`));
+    });
+    const sink = http.createServer((_req, res) => { res.writeHead(404); res.end(); });
+    sink.on('connect', (_req, socket) => socket.destroy());
+    const listen = (s) => new Promise((r) => s.listen(0, '127.0.0.1', r));
+    await Promise.all([listen(server), listen(sink)]);
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const browser = await h.launch({ args: ['--proxy-server=http://127.0.0.1:' + sink.address().port] });
+    const shots = process.env.OV_SHOTS || null;
+
+    const views = [[390, 'paper'], [390, 'vibe'], [1280, 'paper'], [1280, 'vibe']];
+    async function visit(url, width, theme, look) {
+        const ctx = await browser.newContext();
+        const p = await h.openPage(browser, ctx, { width, height: 1800 });
+        try {
+            await p.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+            await gotoReady(p, `${origin}${url}${url.includes('?') ? '&' : '?'}ov-try=${theme}`, { timeout: 45000 });
+            await h.eventually(async () => assert.equal(await p.evaluate('window.drawn'), true), { timeout: 30000 })
+                .catch(async (err) => { throw new Error(`${err.message}; page: ${JSON.stringify(p.state.errors)} ${await p.evaluate('document.body.innerText')}`); });
+            const still = () => p.evaluate(`document.fonts.ready.then(() => { document.getAnimations().forEach((a) => { try { a.finish(); } catch { a.pause(); a.currentTime = 0; } }); document.activeElement && document.activeElement.blur(); })
+                .then(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))`);
+            const picture = async (name) => {
+                await still();
+                const { data } = await p.send('Page.captureScreenshot', { format: 'png' });
+                const png = Buffer.from(data, 'base64');
+                if (shots) fs.writeFileSync(path.join(shots, `${name}-${width}-${theme}.png`), png);
+                return { words: await p.evaluate('document.body.innerText'), sideways: await p.evaluate('document.documentElement.scrollWidth > innerWidth'), png };
+            };
+            return await look(p, picture);
+        } finally { await p.close(); await ctx.dispose(); }
+    }
+
+    try {
+        // ── Every switch off: the same tab as without this part ─────────────────────────────────────
+        for (const [width, theme] of views) {
+            const without = await visit('/', width, theme, (_p, pic) => pic('without'));
+            const off = await visit('/?part=1', width, theme, async (p, pic) => {
+                assert.equal(await p.evaluate('!!document.getElementById("gl-one")'), false, 'absent, not greyed');
+                return pic('off');
+            });
+            assert.equal(off.words, without.words, `${width} px, ${theme}: the same words`);
+            assert.equal(off.sideways, false);
+            assert.ok(off.png.equals(without.png), `${width} px, ${theme}: the same picture`);
+        }
+
+        // ── Switched on, the key of one place came by itself, another's account could not give it ─────
+        Object.assign(chat, { available: true, on: true, anons: true });
+        accounts = [
+            { platform: 'twitch', state: 'connected', login: 'moved', can: ['chat', 'video'], connect_url: 'https://openre.stream/accounts/twitch/connect' },
+            { platform: 'kick', state: 'connect_again', login: 'moved', can: ['chat'], message: 'Kick stopped taking this connection, so your lines and the key cannot go there.',
+                connect_url: 'https://openre.stream/accounts/kick/connect' },
+            { platform: 'youtube', state: 'not_connected', can: [], connect_url: 'https://openre.stream/accounts/youtube/connect' },
+        ];
+        const twitch = [...ore.dests.values()].find((d) => d.platform === 'twitch' && d.name === 'Twitch');
+        const kick = [...ore.dests.values()].find((d) => d.platform === 'kick');
+        twitch.from = 'account';
+        kick.note = 'Your Kick connection may not read the stream key. Connect Kick again in Go live and allow it, or paste the key here.';
+        for (const [width, theme] of views) {
+            await visit('/?part=1', width, theme, async (p, pic) => {
+                const closed = await pic('closed');
+                assert.match(closed.words, /One chat and your accounts\s*One chat on · 1 of 3 connected/, 'closed to one line');
+                assert.doesNotMatch(closed.words, /Anons count too|Connect again/, 'nothing else while closed');
+                assert.match(closed.words, /The key comes from your Twitch account by itself\. A key you type here is used instead\./);
+                assert.match(closed.words, /Your Kick connection may not read the stream key\./);
+                const sum = await p.evaluate('document.querySelector("#gl-one > summary").getBoundingClientRect().height');
+                assert.ok(sum >= 44 && sum < 70, `${width} px: one line, a 44 px target (${sum})`);
+
+                await p.evaluate('document.querySelector("#gl-one > summary").click()');
+                const open = await pic('open');
+                assert.equal(open.sideways, false, `${width} px, ${theme}: no sideways scroll`);
+                for (const words of ['One chat everywhere', 'What people say in your chat here also shows in your Twitch, Kick and YouTube chats, with their name.',
+                    'Anons count too', 'It writes to Twitch now.', 'Connected as moved', accounts[1].message, 'Connect again', 'Not connected']) {
+                    assert.ok(open.words.includes(words), `${width} px, ${theme}: "${words}"`);
+                }
+                assert.doesNotMatch(open.words, /guest/i);
+                const rows = await p.evaluate(`[...document.querySelectorAll('.gl-one-acct, #gl-one .ovk-set-row')].map((n) => {
+                    const r = n.getBoundingClientRect(); return [n.dataset.platform || 'switch', Math.round(r.height), r.right <= innerWidth]; })`);
+                assert.equal(rows.length, 5);
+                for (const [what, tall, inside] of rows) assert.ok(tall >= 44 && inside, `${width} px: ${what} is ${tall} px and on screen`);
+                const links = await p.evaluate('[...document.querySelectorAll(".gl-one-go")].map((a) => [a.textContent, a.getAttribute("href"), a.target])');
+                assert.deepEqual(links.map((l) => l[0]), ['Connect again', 'Connect'], 'nobody connected is asked');
+                const to = new URL(links[1][1]);
+                assert.equal(`${to.origin}${to.pathname}`, 'https://openre.stream/accounts/youtube/connect');
+                assert.equal(to.searchParams.get('for'), 'video,chat');
+                assert.equal(to.searchParams.get('next'), `${origin}/broadcast?restreams=accounts`, 'comes back to this tab');
+                assert.equal(links[1][2], '', 'same tab while nothing is live here');
+            });
+        }
+
+        // ── The switches, live here, and back from a sign-in ───────────────────────────────────────
+        await visit('/?part=1', 390, 'vibe', async (p) => {
+            await p.evaluate('document.getElementById("gl-one").open = true; document.getElementById("gl-one-anons").click()');
+            await h.eventually(async () => assert.deepEqual(puts.pop(), { path: '/one-chat', body: { anons: false } }));
+            await p.evaluate('document.getElementById("gl-one-on").click()');
+            await h.eventually(async () => assert.equal(await p.evaluate('!!document.getElementById("gl-one-anons")'), false, 'off: no anons row'));
+            assert.deepEqual(puts.pop(), { path: '/one-chat', body: { on: false } });
+            assert.equal(await p.evaluate('document.getElementById("gl-one").open'), true, 'stays open');
+            assert.match(await p.evaluate('document.querySelector("#gl-one > summary").innerText'), /One chat off/);
+            // Live from this browser: a Connect opens a new tab, so the stream goes on.
+            await p.evaluate('broadcastState.streams.set(1, {}); _glOneRender()');
+            assert.deepEqual(await p.evaluate('[...document.querySelectorAll(".gl-one-go")].map((a) => a.target)'), ['_blank', '_blank']);
+            await p.evaluate(`history.replaceState(null, '', '/broadcast?restreams=accounts&connected=twitch'); document.getElementById("gl-one").open = false;
+                document.getElementById("bc-ws-restream-details").open = false; _glOneCameBack()`);
+            assert.deepEqual(await p.evaluate('[location.pathname + location.search, document.getElementById("gl-one").open, document.getElementById("bc-ws-restream-details").open, window.toasts.pop()]'),
+                ['/broadcast', true, true, ['Twitch is connected.', 'success']]);
+        });
+        // Two saves, the first one's answer last: it is older, so it draws nothing.
+        Object.assign(chat, { on: true, anons: true });
+        await visit('/?part=1', 390, 'vibe', async (p) => {
+            await p.evaluate(`{ const real = window.api; let saves = 0;
+                window.api = async (url, opts) => { const late = opts && opts.method === 'PUT' && ++saves === 1; const r = await real(url, opts); if (late) await new Promise((go) => { window.letGo = go; }); return r; }; }
+                document.getElementById("gl-one").open = true; document.getElementById("gl-one-anons").click()`);
+            await h.eventually(async () => assert.deepEqual(puts.pop(), { path: '/one-chat', body: { anons: false } }));
+            await p.evaluate('document.getElementById("gl-one-on").click()');
+            await h.eventually(async () => assert.match(await p.evaluate('document.querySelector("#gl-one > summary").innerText'), /One chat off/));
+            await p.evaluate('window.letGo(); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+            assert.match(await p.evaluate('document.querySelector("#gl-one > summary").innerText'), /One chat off/, 'the older answer does not switch it back on');
+            assert.equal(await p.evaluate('!!document.getElementById("gl-one-anons")'), false);
+        });
+        puts.length = 0;
+        chat.on = true;
+        chat.available = false;
+        accounts = null;
+        await visit('/?part=1', 390, 'paper', async (p) => assert.equal(await p.evaluate('!!document.getElementById("gl-one")'), false, 'on for them, off on the server: absent'));
+
+        // ── Chat's settings: "Keep mine on OpenVibe" ───────────────────────────────────────────────
+        const shown = (p) => p.evaluate('[...document.querySelectorAll("[data-keep-mine]")].map((n) => n.getClientRects().length > 0)');
+        await visit('/keep', 390, 'paper', async (p) => assert.deepEqual(await shown(p), [false, false], 'Chat has it off: not there'));
+        chat.available = true;
+        for (const [width, theme] of [[390, 'paper'], [1280, 'vibe']]) {
+            await visit('/keep', width, theme, async (p, pic) => {
+                assert.deepEqual(await shown(p), [true, true]);
+                const kept = await pic('keep');
+                assert.match(kept.words, /Keep mine on OpenVibe/);
+                assert.equal(kept.sideways, false);
+                await p.evaluate('document.querySelector("label[data-keep-mine] input").click()');
+                await h.eventually(async () => assert.deepEqual(puts.pop(), { path: '/keep-mine', body: { keep: true } }));
+                assert.equal(await p.evaluate('document.querySelector("label[data-keep-mine] input").checked'), true);
+            });
+            chat.keep_mine = false;
+        }
+        say(`one-chat-accounts-chrome: ok (${views.length} views off and on, the same tab while off)`);
+    } finally {
+        await browser.close();
+        server.close();
+        sink.close();
+    }
+    process.exit(0);
+})().catch((err) => { console.error(err); process.exit(1); });
