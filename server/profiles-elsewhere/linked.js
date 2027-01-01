@@ -9,7 +9,9 @@ const oauth = () => require('../integrations/platform-oauth');
 /** The slot's linked account on that site, or null. The token is not enumerable: it is in no answer and no log line. */
 async function linkedConnection(platform, userId, slotId) {
     const db = require('../db/database');
-    const dest = (await db.getRestreamDestinationsForSlot(userId, slotId) || [])
+    // The person's own store: Live's rows, or what the Restream tab saved for a person on OpenRestream.
+    const store = await require('../openre/destinations').forUser(userId);
+    const dest = (await store.forSlot(userId, slotId) || [])
         .find(d => d.platform === platform && d.connection_id != null);
     if (!dest) return null;
     const conn = await db.getPlatformConnectionById(dest.connection_id);
