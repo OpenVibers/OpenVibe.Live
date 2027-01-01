@@ -34,7 +34,8 @@ const page = theme => {
     const vars = Object.entries(BUILTIN_THEMES.find(t => t.id === theme).variables).map(([k, v]) => k + ':' + v).join(';');
     const script = [
         "const dvrState = { active: true, seekable: true, earlier: [], seeking: false };",
-        "let samplePicture = true;",
+        "let samplePicture = true, markerLabel = '';",
+        "function _dvrNearMarker() { return markerLabel ? { kind: 'chapter', label: markerLabel } : null; }",
         "function _dvrSpan() { return { start: 0, total: 100 }; }",
         "function _dvrObjectElapsedMs(t) { return t * 1000; }",
         "function _dvrFramesCell() { return samplePicture ? { kind: 'frame', cover: true, url: " + JSON.stringify(picture) + " } : null; }",
@@ -80,6 +81,30 @@ function fits(v, where) {
     assert.ok(v.left >= 7.99 && v.right >= 7.99, where + ': both sides fit');
     assert.equal(v.title, '0:50', where + ': time remains readable');
 }
+// When there is no picture, the last fallback must never grow taller than the small card.
+async function compactTimeOnly(p, paint, where) {
+    await size(p, 400);
+    await p.evaluate("samplePicture=false; markerLabel='A long chapter label that needs several lines on a normal preview card'");
+    const full = await paint(p);
+    await p.evaluate("const q=document.getElementById('dvr-preview'); q.hidden=false; q.classList.add('is-small')");
+    const small = await p.evaluate(state);
+    assert.ok(full.height > small.height + 2, where + ': long label needs the compact treatment');
+    // The touch fit check uses the unrounded lift; the applied CSS rounds the lift up by less than a pixel.
+    const bottomSpace = paint === hold ? full.boxBottom - full.barY + 24 : small.cardBottomSpace;
+    if (paint === hold) assert.ok(small.cardBottomSpace >= bottomSpace && small.cardBottomSpace < bottomSpace + 1.01);
+    const min = Math.ceil(bottomSpace + small.height + 2);
+    for (const delta of [-1, 0, 1]) {
+        await size(p, min + delta);
+        const v = await paint(p);
+        assert.deepEqual([v.small, v.tight, v.picture], [delta >= 0, delta < 0, false], where + ' compact time only ' + delta);
+        assert.ok(v.top >= (delta < 0 ? 0 : paint === hold ? .99 : 1.99), where + ' compact time only must not clip: ' + JSON.stringify(v));
+        assert.ok(v.height <= small.height + .01, where + ' final card must not grow: ' + JSON.stringify(v));
+        assert.equal(v.title, '0:50', where + ': time remains readable');
+        assert.ok(v.left >= 7.99 && v.right >= 7.99, where + ': both sides fit');
+        console.log(where + ' no-picture height ' + (min + delta) + ': top=' + v.top + ' height=' + v.height + ' compact=' + small.height);
+    }
+    await p.evaluate("markerLabel=''; samplePicture=true");
+}
 (async () => {
     const browser = await h.launch({ args: ['--no-proxy-server', '--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND'] });
     try {
@@ -113,6 +138,7 @@ function fits(v, where) {
                 const absent = await hover(p);
                 fits(absent, where + ' absent picture');
                 assert.ok(!absent.picture && !absent.small && !absent.tight, where + ': time-only card has no empty picture');
+                await compactTimeOnly(p, hover, where + ' mouse');
                 await p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1, button: 'none' });
                 assert.equal((await p.evaluate(state)).hidden, true, where + ': leaving hides preview');
                 await p.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
@@ -129,6 +155,7 @@ function fits(v, where) {
                 const shorter = await hold(p);
                 fits(shorter, where + ' short touch');
                 assert.ok(shorter.small && shorter.picture && !shorter.tight, where + ': existing touch fallback retains the smaller picture');
+                await compactTimeOnly(p, hold, where + ' touch');
                 assert.ok(await p.evaluate("document.getElementById('btn-play-pause').getBoundingClientRect().height >= 44"), where + ': touch controls retain 44px height');
                 console.log(where + ': touch full/short geometry and clearance');
             } finally { await p.close(); await context.dispose(); }

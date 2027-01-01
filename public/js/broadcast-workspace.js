@@ -5731,7 +5731,11 @@ function _wsPreviewOverlay() {
  * comes back to this tab (?restreams=accounts). While this browser is live it opens a new tab, so the stream goes on. */
 const _GL_ONE_ICONS = { twitch: 'fa-brands fa-twitch', kick: 'fa-brands fa-kick', youtube: 'fa-brands fa-youtube' };
 let _glOneSeq = 0;      // the newest read
-let _glOneSaveSeq = 0;  // the newest save
+// One lane per switch (on, anons): a switch's saves go one after the other, so its last answer is what the server has;
+// the two never wait on each other (Chat keeps them apart), so a slow answer for one does not hold the other back.
+const _glOneLanes = {};
+let _glOneBusy = 0;     // saves not answered yet, either switch
+let _glOneMissed = false;   // one failed: once every save is answered, read what the server has
 let _glOneAway = false;
 const _glOne = { chat: null, accounts: null, title: null };
 
@@ -5756,10 +5760,12 @@ async function _glOneDraw() {
         api('/restream/one-title').then((r) => (r && r.one_title) || null).catch(() => null),
     ]);
     if (seq !== _glOneSeq) return;
-    _glOneTitleSeq++;   // a title read begun before this one draws nothing
-    _glOne.chat = chat && chat.available === true ? chat : null;
+    if (!_glOneTitleSaving) _glOneTitleSeq++;   // a title read begun before this one draws nothing (a save under way keeps its answer)
+    // It writes as the connected accounts: for a person who has no such part (their restreams still run on Live) there is
+    // nothing it could do, so it is not offered.
+    _glOne.chat = accounts && chat && chat.available === true ? chat : null;
     _glOne.accounts = accounts;
-    _glOne.title = accounts ? title : null;   // beside the accounts only
+    _glOne.title = accounts ? (_glOneTitleSaving ? _glOne.title : title) : null;   // beside the accounts only; a save under way draws its own answer
     _glOneRender();
     _glOneCameBack();
 }
@@ -5767,7 +5773,8 @@ async function _glOneDraw() {
 function _glOneRender() {
     const add = document.getElementById('ws-add-restream-destination');
     let box = document.getElementById('gl-one');
-    const { chat, accounts } = _glOne;
+    const { accounts } = _glOne;
+    const chat = _glOne.chat && _glOneShown(_glOne.chat);
     if (!add || (!chat && !accounts)) { if (box) box.remove(); return; }
     if (!box) {
         box = _glOneEl('details', { id: 'gl-one', class: 'gl-one' });
@@ -5785,18 +5792,25 @@ function _glOneRender() {
     );
 }
 
-function _glOneSwitch(id, title, line, checked, onchange) {
+// What the server answered, with a switch still being saved shown as pressed (and not pressable again until answered).
+function _glOneShown(chat) {
+    const shown = { ...chat };
+    for (const [field, lane] of Object.entries(_glOneLanes)) if (lane.busy) shown[field] = lane.want;
+    return shown;
+}
+
+function _glOneSwitch(id, title, line, checked, onchange, disabled) {
     return _glOneEl('label', { class: 'ovk-set-row ovk-set-switch' },
         _glOneEl('span', { class: 'ovk-set-text' }, _glOneEl('b', { text: title }), _glOneEl('small', { text: line })),
-        _glOneEl('input', { type: 'checkbox', class: 'ovk-switch', id, role: 'switch', checked: !!checked, onchange }));
+        _glOneEl('input', { type: 'checkbox', class: 'ovk-switch', id, role: 'switch', checked: !!checked, onchange, disabled: !!disabled }));
 }
 
 function _glOneChat(chat, accounts) {
     const part = _glOneEl('div', { class: 'gl-one-chat', role: 'group', 'aria-label': 'One chat everywhere' },
         _glOneSwitch('gl-one-on', 'One chat everywhere', 'What people say in your chat here also shows in your Twitch, Kick and YouTube chats, with their name.',
-            chat.on, (e) => _glOneSave({ on: e.target.checked }, e.target)));
+            chat.on, (e) => _glOneSave({ on: e.target.checked }, e.target), _glOneLanes.on && _glOneLanes.on.busy));
     if (chat.on) part.append(_glOneSwitch('gl-one-anons', 'Anons count too', 'Lines from people without an account go out as well.',
-        chat.anons !== false, (e) => _glOneSave({ anons: e.target.checked }, e.target)));
+        chat.anons !== false, (e) => _glOneSave({ anons: e.target.checked }, e.target), _glOneLanes.anons && _glOneLanes.anons.busy));
     if (accounts) {
         const names = accounts.filter((a) => a.state === 'connected' && (a.can || []).includes('chat')).map((a) => a.name);
         const list = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0];
@@ -5807,23 +5821,36 @@ function _glOneChat(chat, accounts) {
 }
 
 async function _glOneSave(body, input) {
+    const field = Object.keys(body)[0];
+    const lane = _glOneLanes[field] || (_glOneLanes[field] = { tail: Promise.resolve(), busy: 0, want: undefined });
     input.disabled = true;
-    let failed = false;
-    const seq = ++_glOneSaveSeq;   // an older save whose answer comes later draws nothing
+    lane.busy++;
+    lane.want = body[field];
+    _glOneBusy++;
+    const before = lane.tail;
+    let over;
+    lane.tail = new Promise((r) => { over = r; });
+    await before;                  // this switch's save before it first
     try {
         const s = await api('/chat/one-chat', { method: 'PUT', body });
-        if (seq === _glOneSaveSeq) _glOne.chat = s && s.available === true ? s : (body.on === false ? null : _glOne.chat);
+        // Only the field this save wrote: the other switch's value in this answer may be older than its own answer.
+        if (s && s.available === true) _glOne.chat = { ...(_glOne.chat || s), available: true, [field]: s[field] };
+        else if (body.on === false) _glOne.chat = null;
     } catch (e) {
-        failed = true;
-        input.checked = !input.checked;
+        _glOneMissed = true;
         toast((e && e.message) || 'Could not save that. Try again.', 'error');
-        if (seq === _glOneSaveSeq && e && e.data && e.data.code === 'one_chat.off') _glOne.chat = null;
+        if (e && e.data && e.data.code === 'one_chat.off') _glOne.chat = null;
     } finally {
+        over();
+        lane.busy--;
+        _glOneBusy--;
         input.disabled = false;
     }
-    if (seq !== _glOneSaveSeq) return;   // the newer one draws
     _glOneSeq++;                         // a read still under way may have been answered before this save
-    if (failed) _glOneDraw();            // what the server really has (an answer dropped before may have changed it)
+    if (!_glOneBusy && _glOneMissed) {   // all answered and one failed: what the server really has
+        _glOneMissed = false;
+        _glOneDraw();
+    }
     const box = document.getElementById('gl-one');
     const open = box ? box.open : false;
     _glOneRender();
@@ -5864,11 +5891,14 @@ function _glOneAccounts(accounts, withChat) {
  * platform said about the last title or category sent there. */
 let _glOneTitleSeq = 0;
 let _glOneTitleTimer = null;
+// A save not answered yet ({ on }): like One chat's switches, it shows as pressed and cannot be pressed again, and a
+// read of the whole part meanwhile neither draws the older state nor drops the save's answer.
+let _glOneTitleSaving = null;
 function _glOneTitle(t, withChat, live) {
     const names = (t.platforms || []).join(' and ');
     const part = _glOneEl('div', { class: 'gl-one-title', role: 'group', 'aria-label': 'One title everywhere' },
         _glOneSwitch('gl-one-title-on', 'One title everywhere', `The title and category you set here also go to ${names}, just as you wrote them. Keep title rests there while this is on.`,
-            t.on, (e) => _glOneTitleSave(e.target)));
+            _glOneTitleSaving ? _glOneTitleSaving.on : t.on, (e) => _glOneTitleSave(e.target), !!_glOneTitleSaving));
     if (t.on && t.away) part.append(_glOneEl('p', { class: 'gl-one-line', text: `${names} cannot be reached just now. The next change tries again.` }));
     const said = t.on && t.last && Array.isArray(t.last.platforms) ? t.last.platforms : [];
     if (!said.length) return part;
@@ -5886,6 +5916,7 @@ function _glOneTitle(t, withChat, live) {
 }
 
 async function _glOneTitleRead() {
+    if (_glOneTitleSaving) return;   // the save's answer says it
     const seq = ++_glOneTitleSeq;
     const r = await api('/restream/one-title').catch(() => null);
     if (seq !== _glOneTitleSeq || !_glOne.accounts) return;
@@ -5907,6 +5938,7 @@ function _glOneTitleAfterSave() {
 async function _glOneTitleSave(input) {
     input.disabled = true;
     const on = input.checked;
+    _glOneTitleSaving = { on };
     const seq = ++_glOneTitleSeq;   // an older answer draws nothing
     _glOneSeq++;                    // nor does a read of the whole part begun before this save
     try {
@@ -5917,6 +5949,7 @@ async function _glOneTitleSave(input) {
         toast((e && e.message) || 'Could not save that. Try again.', 'error');
         if (seq === _glOneTitleSeq && e && e.data && e.data.code === 'one_title.off') _glOne.title = null;
     } finally {
+        _glOneTitleSaving = null;
         input.disabled = false;
     }
     if (seq !== _glOneTitleSeq) return;

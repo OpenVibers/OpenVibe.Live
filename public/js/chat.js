@@ -9106,7 +9106,7 @@ function _fcwAddMessage(msg) {
 
 /** Dragging support for the floating widget header */
 function fcwStartDrag(e) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || e.target.closest('button')) return;
     _fcwDragging = true;
     const widget = document.getElementById('floating-chat-widget');
     if (!widget) return;

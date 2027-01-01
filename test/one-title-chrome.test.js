@@ -192,10 +192,20 @@ window.drawn = (async () => { await _wsLoadRestreamDests(${slotId}); await windo
             });
         }
 
-        // Switched off again from the page: no answers shown, the closed line says nothing of it.
+        // Switched off again from the page: no answers shown, the closed line says nothing of it. held-title-save: the save
+        // is held before it is sent and the whole part is read again meanwhile (as a failed One chat save or coming back to
+        // the tab does): the switch stays shown as pressed and not pressable, and the save's answer still draws.
         await visit(1280, 'paper', async (p) => {
-            await p.evaluate('document.getElementById("gl-one").open = true; document.getElementById("gl-one-title-on").click()');
+            await p.evaluate(`{ const real = window.api;
+                window.api = async (url, opts) => { if (url === '/restream/one-title' && opts && opts.method === 'PUT') await new Promise((go) => { window.letGo = go; }); return real(url, opts); }; }
+                document.getElementById("gl-one").open = true; document.getElementById("gl-one-title-on").click()`);
+            await h.eventually(async () => assert.equal(await p.evaluate('typeof window.letGo'), 'function'));
+            await p.evaluate('_glOneDraw(); window.oneDone');
+            assert.deepEqual(await p.evaluate('[document.getElementById("gl-one-title-on").checked, document.getElementById("gl-one-title-on").disabled]'),
+                [false, true], 'Off still being saved: shown as pressed, the read meanwhile does not draw it back on');
+            await p.evaluate('window.letGo()');
             await h.eventually(async () => assert.doesNotMatch(await p.evaluate('document.querySelector("#gl-one > summary").innerText'), /One title/));
+            assert.deepEqual(await p.evaluate('[document.getElementById("gl-one-title-on").checked, document.getElementById("gl-one-title-on").disabled]'), [false, false]);
             assert.equal(await p.evaluate('document.querySelectorAll(".gl-one-said-row").length'), 0);
         });
         assert.equal((await db.get('SELECT one_title FROM users WHERE id = 901')).one_title, false);
