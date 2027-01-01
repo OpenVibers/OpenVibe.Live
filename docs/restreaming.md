@@ -150,6 +150,28 @@ back by themselves: the feed stops and Live restreams from its kept rows at once
 /api/admin/openre/status` → `moves` lists who is kept, watched and back, and why. A person who went back
 is moved again only by hand.
 
+### One chat and your accounts
+
+Under the places in the Go live panel's Restreams fold there is one more part, closed to one line until
+it is opened. Each half is there only while its own server has it switched on. With both off, the tab is
+the same as before, pixel for pixel.
+
+- **One chat everywhere** reads and saves Chat's `/api/chat/one-chat` (`CHAT_OPENRE_OUT` on Chat). It has
+  the streamer's switch, whether anons count, and where it writes now: the connected accounts that may
+  post in chat. Chat's settings panel has "Keep mine on OpenVibe" (`/api/chat/one-chat/keep-mine`) while
+  Chat has it on.
+- **Your accounts** reads `GET /api/restream/accounts` (`server/openre/accounts.js`). Live's server asks
+  OpenRestream's `GET /api/v1/accounts` in the person's name (`OPENRE_ACCOUNTS` there; a 404 or no answer
+  means no part). Each of Twitch, Kick and YouTube is connected, "connect again" with OpenRestream's reason,
+  or has a Connect link. The link goes to OpenRestream's `/accounts/<platform>/connect?for=video` (`video,chat`
+  while One chat everywhere is on) and comes back to `/broadcast?restreams=accounts`, which opens this part.
+  A platform Live already has a connection for counts as connected, so nobody is asked twice. While this
+  browser is live, the link opens a new tab so the stream goes on.
+- **A key that comes by itself:** a destination on OpenRestream whose key the connected account gave at
+  go-live (`OPENRE_ACCOUNT_KEYS`) says so on its card, and that a typed key wins. OpenRestream's
+  `stream_key_note` says what the account could not do. Both fields are only in the answer when they
+  say something.
+
 ## Your page there
 
 `server/profiles-elsewhere/` keeps your page on another site in step with what you set on OpenVibe.Live: one small
@@ -241,6 +263,11 @@ never a real site).
 
 ## Tests
 
+- `test/openre-accounts.test.js`: `/api/restream/accounts` switched off, away, on, Live's own connection,
+  connect addresses, and a key from the account or typed.
+- `test/one-chat-accounts-chrome.test.js`: the part in Chrome at 390 and 1280 px, light and dark. It is
+  absent and the tab is unchanged while switched off; it shows the switches, the accounts and the way back
+  when on. It also covers Chat's "Keep mine on OpenVibe".
 - `test/restream-manager-lifecycle.test.js` — URL building (RTMP/RTMPS/Kick/SRT), per-transport
   output flags, 1× VBV, friendly errors, and the progress-based live ACK against a real ffmpeg.
 - `test/restream-reconnect.test.js` — the reconnect decisions: which producer a start takes, fast source-change

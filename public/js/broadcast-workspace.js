@@ -4867,6 +4867,7 @@ async function _wsLoadRestreamDests(managedStreamId) {
         _wsRestreamDests = data.destinations || [];
         _wsRenderRestreamList(container);
         _wsShowRestreamPlaces(container, places);
+        if (typeof _glOneDraw === 'function') _glOneDraw();   // one chat and your accounts, under the places
     } catch (err) {
         if (_wsState.selectedId !== managedStreamId || !container.isConnected) return;
         container.innerHTML = '<p class="muted" style="font-size:0.82rem"><i class="fa-solid fa-triangle-exclamation"></i> Failed to load restream destinations</p>';
@@ -4995,10 +4996,21 @@ function _wsRenderRestreamList(container) {
                 <span class="muted" style="font-size:0.78rem">${esc(d.server_url || '')} · ${d.transport === 'srt' ? 'Stream ID' : 'Key'}: ****${esc(d.stream_key ? d.stream_key.slice(-4) : '')}</span>
                 <span class="muted" style="font-size:0.78rem">${d.transport === 'srt' ? `SRT · ${d.srt_latency_ms || 120} ms latency${d.has_srt_passphrase ? ' · encrypted' : ''} · ` : ''}Quality: ${esc(d.quality_preset || 'auto')}${d.custom_encoder_preset ? ` · ${esc(d.custom_encoder_preset)}` : ''}</span>
             </div>
-            ${coolBanner}${liveBanner}${pageNote}
+            ${coolBanner}${liveBanner}${pageNote}${_wsKeyFromNote(d, plat)}
             ${d.page_there && window.ovPageThere && window.ovPageThere.titles[d.platform] ? `<button type="button" class="ovk-btn ovk-btn--quiet bc-ws-page-there" onclick="ovPageThere.openSite(_wsState.selectedId, '${d.platform}')">${esc(window.ovPageThere.titles[d.platform])}</button>` : ''}
         </div>`;
     }).join('');
+}
+
+/**
+ * A place whose key comes by itself (OpenRestream OPENRE_ACCOUNT_KEYS: the connected account gave it at go-live) says
+ * so, and that a typed key wins; what the account could not do is said in its own words. Nothing for a typed key.
+ */
+function _wsKeyFromNote(d, plat) {
+    const lines = [];
+    if (d.stream_key_from === 'account') lines.push(`The key comes from your ${esc(plat.name)} account by itself. A key you type here is used instead.`);
+    if (d.stream_key_note) lines.push(esc(d.stream_key_note));
+    return lines.length ? `<p class="bc-ws-restream-keynote">${lines.join(' ')}</p>` : '';
 }
 
 /** Clear a destination's failure cooldown and immediately retry the restream. */
@@ -5687,3 +5699,150 @@ function _wsPreviewOverlay() {
     if (!input || !input.value) return;
     window.open(input.value, '_blank', 'noopener');
 }
+
+/* ── One chat everywhere, and your accounts connected once (the Restreams fold) ──────────────
+ * One quiet part under the places, closed to one line until it is opened. It holds Chat's "One chat everywhere"
+ * (/api/chat/one-chat; Chat's CHAT_OPENRE_OUT) and the person's Twitch, Kick and YouTube on OpenRestream
+ * (/api/restream/accounts; its OPENRE_ACCOUNTS). A part whose switch is off on its server is not drawn at all. With
+ * both off there is no part, and the tab is as it was. Connect goes to the platform's sign-in through OpenRestream and
+ * comes back to this tab (?restreams=accounts). While this browser is live it opens a new tab, so the stream goes on. */
+const _GL_ONE_ICONS = { twitch: 'fa-brands fa-twitch', kick: 'fa-brands fa-kick', youtube: 'fa-brands fa-youtube' };
+let _glOneSeq = 0;
+let _glOneAway = false;
+const _glOne = { chat: null, accounts: null };
+
+function _glOneEl(tag, props = {}, ...kids) {
+    const n = document.createElement(tag);
+    for (const [k, v] of Object.entries(props)) {
+        if (v == null || v === false) continue;
+        if (k === 'text') n.textContent = v;
+        else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+        else if (k in n && typeof v !== 'string') n[k] = v;
+        else n.setAttribute(k, v === true ? '' : v);
+    }
+    n.append(...kids.filter(Boolean));
+    return n;
+}
+
+async function _glOneDraw() {
+    const seq = ++_glOneSeq;
+    const [chat, accounts] = await Promise.all([
+        api('/chat/one-chat').catch(() => null),
+        api('/restream/accounts').then((r) => (r && Array.isArray(r.accounts) && r.accounts.length ? r.accounts : null)).catch(() => null),
+    ]);
+    if (seq !== _glOneSeq) return;
+    _glOne.chat = chat && chat.available === true ? chat : null;
+    _glOne.accounts = accounts;
+    _glOneRender();
+    _glOneCameBack();
+}
+
+function _glOneRender() {
+    const add = document.getElementById('ws-add-restream-destination');
+    let box = document.getElementById('gl-one');
+    const { chat, accounts } = _glOne;
+    if (!add || (!chat && !accounts)) { if (box) box.remove(); return; }
+    if (!box) {
+        box = _glOneEl('details', { id: 'gl-one', class: 'gl-one' });
+        add.after(box);
+    }
+    const sum = [];
+    if (chat) sum.push(chat.on ? 'One chat on' : 'One chat off');
+    if (accounts) sum.push(`${accounts.filter((a) => a.state === 'connected').length} of ${accounts.length} connected`);
+    const title = chat && accounts ? 'One chat and your accounts' : (chat ? 'One chat everywhere' : 'Your accounts');
+    box.replaceChildren(
+        _glOneEl('summary', {}, _glOneEl('span', { class: 'gl-one-t', text: title }), _glOneEl('small', { class: 'gl-one-v', text: sum.join(' · ') }),
+            _glOneEl('i', { class: 'fa-solid fa-chevron-down gl-one-chev', 'aria-hidden': 'true' })),
+        _glOneEl('div', { class: 'gl-one-body' }, chat ? _glOneChat(chat, accounts) : null, accounts ? _glOneAccounts(accounts, !!chat) : null),
+    );
+}
+
+function _glOneSwitch(id, title, line, checked, onchange) {
+    return _glOneEl('label', { class: 'ovk-set-row ovk-set-switch' },
+        _glOneEl('span', { class: 'ovk-set-text' }, _glOneEl('b', { text: title }), _glOneEl('small', { text: line })),
+        _glOneEl('input', { type: 'checkbox', class: 'ovk-switch', id, role: 'switch', checked: !!checked, onchange }));
+}
+
+function _glOneChat(chat, accounts) {
+    const part = _glOneEl('div', { class: 'gl-one-chat', role: 'group', 'aria-label': 'One chat everywhere' },
+        _glOneSwitch('gl-one-on', 'One chat everywhere', 'What people say in your chat here also shows in your Twitch, Kick and YouTube chats, with their name.',
+            chat.on, (e) => _glOneSave({ on: e.target.checked }, e.target)));
+    if (chat.on) part.append(_glOneSwitch('gl-one-anons', 'Anons count too', 'Lines from people without an account go out as well.',
+        chat.anons !== false, (e) => _glOneSave({ anons: e.target.checked }, e.target)));
+    if (accounts) {
+        const names = accounts.filter((a) => a.state === 'connected' && (a.can || []).includes('chat')).map((a) => a.name);
+        const list = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0];
+        part.append(_glOneEl('p', { class: 'gl-one-where', text: list ? `It writes to ${list} now.`
+            : 'It writes nowhere yet. Connect an account below and allow chat.' }));
+    }
+    return part;
+}
+
+async function _glOneSave(body, input) {
+    input.disabled = true;
+    _glOneSeq++;   // a read asked before this save would draw the old setting: it is dropped
+    try {
+        const s = await api('/chat/one-chat', { method: 'PUT', body });
+        _glOne.chat = s && s.available === true ? s : (body.on === false ? null : _glOne.chat);
+    } catch (e) {
+        input.checked = !input.checked;
+        toast((e && e.message) || 'Could not save that. Try again.', 'error');
+        if (e && e.data && e.data.code === 'one_chat.off') _glOne.chat = null;
+    } finally {
+        input.disabled = false;
+    }
+    const box = document.getElementById('gl-one');
+    const open = box ? box.open : false;
+    _glOneRender();
+    const again = document.getElementById('gl-one');
+    if (again) { again.open = open; const same = document.getElementById(input.id); if (same) same.focus(); }
+}
+
+function _glOneConnectUrl(a, withChat) {
+    const u = new URL(a.connect_url);
+    u.searchParams.set('for', withChat ? 'video,chat' : 'video');
+    u.searchParams.set('next', `${location.origin}/broadcast?restreams=accounts`);
+    return u.toString();
+}
+
+function _glOneAccounts(accounts, withChat) {
+    const live = typeof broadcastState !== 'undefined' && broadcastState.streams && broadcastState.streams.size > 0;
+    const list = _glOneEl('ul', { class: 'gl-one-accts', 'aria-label': 'Your accounts' });
+    for (const a of accounts) {
+        const state = a.state === 'connected' ? `Connected${a.login ? ` as ${a.login}` : ''}`
+            : (a.state === 'connect_again' ? (a.message || 'It needs to be connected again.') : 'Not connected');
+        const act = a.state === 'connected' || !a.connect_url ? null : _glOneEl('a', {
+            class: `btn btn-small ${a.state === 'connect_again' ? 'btn-outline' : 'btn-primary'} gl-one-go`,
+            href: _glOneConnectUrl(a, withChat), text: a.state === 'connect_again' ? 'Connect again' : 'Connect',
+            'aria-label': `${a.state === 'connect_again' ? 'Connect again' : 'Connect'} ${a.name}`,
+            ...(live ? { target: '_blank', rel: 'noopener', onclick: () => { _glOneAway = true; } } : {}),
+        });
+        list.append(_glOneEl('li', { class: `gl-one-acct is-${a.state}`, 'data-platform': a.platform },
+            _glOneEl('span', { class: 'gl-one-acct-name' }, _glOneEl('i', { class: _GL_ONE_ICONS[a.platform] || 'fa-solid fa-globe', 'aria-hidden': 'true' }), ` ${a.name}`),
+            _glOneEl('span', { class: 'gl-one-acct-state', text: state }), act));
+    }
+    return _glOneEl('div', { class: 'gl-one-accounts' },
+        _glOneEl('p', { class: 'gl-one-line', text: 'Connect each account once. Your places and your chat use it from then on.' }), list);
+}
+
+/** Back from a platform's sign-in: this tab opened on the part, and one word about how it went. */
+function _glOneCameBack() {
+    const q = new URLSearchParams(location.search);
+    if (q.get('restreams') !== 'accounts') return;
+    const platform = q.get('connected');
+    const cancelled = q.get('connect') === 'cancelled';
+    ['restreams', 'connected', 'connect'].forEach((k) => q.delete(k));
+    history.replaceState(history.state, '', `${location.pathname}${q.toString() ? `?${q}` : ''}${location.hash}`);
+    const box = document.getElementById('gl-one');
+    if (!box) return;
+    _glOpenFold('bc-ws-restream-details');
+    box.open = true;
+    const a = (_glOne.accounts || []).find((x) => x.platform === platform);
+    if (a) toast(`${a.name} is connected.`, 'success');
+    else if (cancelled) toast('Nothing changed.', 'info');
+}
+
+// Connected in another tab while live here: read the accounts again when this tab is looked at.
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && _glOneAway && document.getElementById('gl-one')) { _glOneAway = false; _glOneDraw(); }
+});
