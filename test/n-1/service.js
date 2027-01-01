@@ -30,7 +30,8 @@ const CHAT_PATHS = /^\/(api\/(chat|dm|tts|emotes|channels)(\/|$)|api\/sounds(\/|
 // Live's robot controls were deleted (plan T15; robots are OpenVibe.Bot's): an N-1 tab's /api/controls and /api/onvif calls
 // now answer 404, and every one of them was already wrapped to fail quietly (the controls panel, the dashboard's
 // controls and ONVIF cards, the broadcast profile pickers), so they are not this release's to answer either.
-const RETIRED_PATHS = /^\/api\/(controls|onvif)(\/|$)/;
+// RobotStreamer support is removed: /api/robotstreamer answers 410 to an N-1 tab too (its panel shows the error).
+const RETIRED_PATHS = /^\/api\/(controls|onvif|robotstreamer)(\/|$)/;
 // Vibes balances and history are OpenVibe.Billing's (the money ledger since 2026-10-17). The harness runs in drill mode,
 // where every other service looks down, so this release answers them 503 "unavailable"; the recorded N-1 answered from
 // Live's old columns. In production both releases read them from Billing.

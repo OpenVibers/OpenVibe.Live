@@ -450,9 +450,8 @@ async function sendViewCount(streamerUserId, count) {
 
 // The count pushed to PowerChat is the TOTAL audience of a live stream: OpenVibe
 // viewers + each restream platform's viewers (Twitch/Kick/YouTube, from the restream
-// manager's cache) + RobotStreamer viewers. Streamers can exclude any restream
-// destination (powerchat_count_views) or the slot's RS viewers
-// (slot_powerchat_count_rs_views) in the Broadcast page — those still show on
+// manager's cache). Streamers can exclude any restream destination
+// (powerchat_count_views) in the Broadcast page — those still show on
 // OpenVibe, they just don't count toward the PowerChat chip.
 async function totalViewersForStream(s) {
     // PowerChat's receiver takes one unlabeled number, so keep it without AI viewers until it can show the AI
@@ -469,14 +468,6 @@ async function totalViewersForStream(s) {
             total += b.count;
         }
     } catch { /* restream manager unavailable — OpenVibe count only */ }
-    try {
-        const ms = slotId ? await db.get('SELECT slot_powerchat_count_rs_views FROM managed_streams WHERE id = ?', [slotId]) : null;
-        if (!ms || ms.slot_powerchat_count_rs_views !== 0) {
-            const rs = require('./robotstreamer-service');
-            const rsActive = rs.chatBridges?.has(s.id) || rs._activePublish?.has(s.id);
-            if (rsActive) total += rs.getRsViewerCount(s.user_id, slotId) || 0;
-        }
-    } catch { /* */ }
     return total;
 }
 
