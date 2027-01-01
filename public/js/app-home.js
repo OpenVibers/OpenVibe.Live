@@ -2598,6 +2598,7 @@ function renderRecentlyOnline(containerId, streamers, append) {
         if (value != null) node.textContent = String(value);
         return node;
     };
+    const summaries = [];
     for (const s of streamers) {
         const facts = s.recent_facts || {};
         const channelHref = '/@' + encodeURIComponent(s.username || '');
@@ -2662,7 +2663,7 @@ function renderRecentlyOnline(containerId, streamers, append) {
             });
             about.append(more);
             // "More" only where the three lines cut something off; the text fades out there (.is-cut) and More is under it.
-            requestAnimationFrame(() => { const cut = summary.scrollHeight > summary.clientHeight + 2; more.hidden = !cut; about.classList.toggle('is-cut', cut); });
+            summaries.push({ summary, about, more });
         }
         card.append(about);
         const history = el('div', 'recent-streamer-history');
@@ -2736,6 +2737,17 @@ function renderRecentlyOnline(containerId, streamers, append) {
         }
         card.append(history);
         container.append(card);
+    }
+    if (summaries.length) {
+        // Read all clamps before revealing any buttons. Share the Frame's read/write beat with the rest of the page.
+        const read = () => {
+            const cuts = summaries.filter(({ summary }) => summary.isConnected).map(({ summary, about, more }) =>
+                ({ about, more, cut: summary.scrollHeight > summary.clientHeight + 2 }));
+            return () => cuts.forEach(({ about, more, cut }) => { more.hidden = !cut; about.classList.toggle('is-cut', cut); });
+        };
+        const F = window.OpenVibeFrame;
+        if (F?.measure) F.measure(summaries, read);
+        else requestAnimationFrame(() => read()());
     }
     homeDecorateNames(container);
 }
