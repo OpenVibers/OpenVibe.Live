@@ -9,11 +9,15 @@ const http = require('http');
 // proxy set in yt-dlp's environment — on the connections yt-dlp and ffmpeg make themselves.
 const egress = require('../net/egress');
 const { publicMediaRequest } = require('../web/serializers');
+// A lookup that may answer later: the resolver timed out or failed (EAI_AGAIN, ETIMEOUT, ESERVFAIL…), not "no such name".
+const DNS_FINAL = new Set(['ENOTFOUND', 'ENODATA', 'EGRESS_DENIED']);
 async function assertFetchableUrl(url) {
     try { await egress.assertPublicUrl(url); }
     catch (e) {
         if (e && e.code === 'EGRESS_DENIED') throw new Error('That address is not reachable from here');
-        throw new Error('Could not resolve that host');
+        const err = new Error('Could not resolve that host');
+        if (e && e.code && !DNS_FINAL.has(e.code)) err.transient = true;
+        throw err;
     }
 }
 
@@ -887,16 +891,20 @@ class MediaQueue {
         // ── Generic yt-dlp support (SoundCloud, Twitch clips, etc.) ──
         // This is the only branch that sends a request to a host the caller chose, so it is the
         // one that has to be checked. YouTube and Vimeo above probe canonical URLs we built.
+        // A probe that failed for a reason that may clear (a timeout, the site answering 5xx) is marked transient, so a
+        // caller that already holds a payment (a tip's media request) can retry instead of refusing for good. The
+        // message is the same either way: a viewer typing !sr sees what they saw before.
+        let probeError = null;
         if (downloader.isAvailable()) {
             try {
                 await assertFetchableUrl(url);
             } catch (err) {
-                throw new Error(err.message || 'That link cannot be looked up');
+                throw Object.assign(new Error(err.message || 'That link cannot be looked up'), err.transient ? { transient: true } : {});
             }
             try {
                 // Make sure the egress proxy is up before yt-dlp's first request goes out.
-                await downloader.ready();
-                const info = await downloader.getInfo(href);
+                let info;
+                try { await downloader.ready(); info = await downloader.getInfo(href); } catch (err) { probeError = err; throw err; }
                 // yt-dlp reports the page's own canonical URL, which is fetched again later
                 // (stream-url extraction, downloads). Hold it to the same rule as the input.
                 if (info.url && info.url !== href) await assertFetchableUrl(new URL(info.url));
@@ -914,7 +922,9 @@ class MediaQueue {
             }
         }
 
-        throw new Error('Unsupported media URL. Supported: YouTube, Vimeo, direct audio/video files');
+        const unsupported = new Error('Unsupported media URL. Supported: YouTube, Vimeo, direct audio/video files');
+        if (probeError && !this._isTerminalExtractionError(probeError.message)) unsupported.transient = true;
+        throw unsupported;
     }
 
     extractYouTubeId(url) {

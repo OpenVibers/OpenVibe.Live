@@ -136,7 +136,8 @@ router.post('/deliveries', guard('live.tips_delivery.write'), express.json({ lim
                 const supporterId = await channelUserId(b.supporter && b.supporter.subject);
                 await require('../monetization/channel-tips').record({ toUserId: userId, fromUserId: supporterId, username: name, streamId, amount, source: 'tips', ref: `tips:${key}` });
             }
-            await require('../monetization/alerts').playAlertSound(userId, streamId, 'donation');
+            // Keyed: a retry after a 503 below sends the sound again, and Chat plays one key once.
+            await require('../monetization/alerts').playAlertSound(userId, streamId, 'donation', { key: `tips:${key}:alert` });
             // The overlay alert feed: "X tipped 500 Vibes: message". A tip whose amount the supporter
             // hid carries no amount, and so does a tip in any currency but Vibes (its minor units are not
             // something the overlay can name; Tips sends "vibes-bits" today).
@@ -151,16 +152,26 @@ router.post('/deliveries', guard('live.tips_delivery.write'), express.json({ lim
                 });
             } catch (e) { console.warn('[Tips delivery] overlay alert:', e.message); }
             // A settled tip in Vibes counts toward the channel's donation goal, like an on-site donation (a test, or a
-            // tip whose amount the supporter hid, does not). The claim above makes this once per Idempotency-Key.
-            let goal = null;
-            if (!b.test && amount > 0 && /^vibes/i.test(String(i.currency || 'vibes'))) {
-                try {
-                    const goalResult = await require('../monetization/vibes').applyDonationToGoal(userId, amount, null);
-                    await announceGoal({ userId, streamId, goalResult, by: name, key: `tips:${key}:goal` });
-                    if (goalResult) goal = { id: goalResult.goal.id, reached: !!goalResult.reached };
-                } catch (e) { console.warn('[Tips delivery] goal:', e.message); }
+            // tip whose amount the supporter hid, does not). The goal and the stored answer commit together: a failure
+            // between them answers 503, Tips retries under the same key, and the retry must not count the tip twice. The
+            // goal has its own savepoint, so a goal that fails leaves the answer to be stored (as before, it is skipped).
+            const toGoal = !b.test && amount > 0 && /^vibes/i.test(String(i.currency || 'vibes'));
+            const { out, goalResult } = await db.tx(async () => {
+                let moved = null;
+                if (toGoal) {
+                    try { moved = await db.tx(() => require('../monetization/vibes').applyDonationToGoal(userId, amount, null)); } catch (e) { console.warn('[Tips delivery] goal:', e.message); }
+                }
+                const goal = moved && moved.goal ? { id: moved.goal.id, reached: !!moved.reached } : null;
+                const done = { ok: true, ref: { chat_message_id: chatMessageId, ...(goal ? { goal } : {}) } };
+                await store(key, done);
+                return { out: done, goalResult: moved };
+            });
+            // Told once it is committed (Chat keys the "Goal reached" line too).
+            if (goalResult) {
+                try { await announceGoal({ userId, streamId, goalResult, by: name, key: `tips:${key}:goal` }); } catch (e) { console.warn('[Tips delivery] goal:', e.message); }
             }
-            return res.json(await remember(key, { ok: true, ref: { chat_message_id: chatMessageId, ...(goal ? { goal } : {}) } }));
+            try { await prune(); } catch (e) { console.warn('[Tips delivery] prune:', e.message); }
+            return res.json(out);
         }
         if (b.effect === 'tts') {
             const text = String((b.tts && b.tts.text) || '').slice(0, 1200);
@@ -177,9 +188,10 @@ router.post('/deliveries', guard('live.tips_delivery.write'), express.json({ lim
             const settings = await mq.getSettings(userId);
             // The channel's own rules hold for a paid tip too, as in addRequest: requests off, live streams off.
             if (!settings.enabled) return res.status(422).json({ error: 'Media requests are disabled for this channel' });
-            // normalizeInput throws only its own refusals (a bad link, a provider the channel turned off): final.
+            // normalizeInput's refusals (a bad link, a provider the channel turned off, a link nothing can play) are final.
             let normalized;
-            try { normalized = await mq.normalizeInput(String((b.media && b.media.url) || ''), settings); } catch (e) { return res.status(422).json({ error: e.message }); }
+            // A lookup that may still work later (a slow or failing site, a DNS timeout) is marked transient: 503, retried.
+            try { normalized = await mq.normalizeInput(String((b.media && b.media.url) || ''), settings); } catch (e) { if (e && e.transient) throw e; return res.status(422).json({ error: e.message }); }
             const max = Number(settings.max_duration_seconds) || 600;
             if (Number.isFinite(normalized.duration_seconds) && normalized.duration_seconds > max) return res.status(422).json({ error: `longer than ${max} seconds` });
             if (normalized.isLive && !settings.allow_live) return res.status(422).json({ error: 'Live stream requests are disabled for this channel' });

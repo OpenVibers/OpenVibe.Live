@@ -47,7 +47,13 @@ const token = (cap, aud = 'openvibe.live') => serviceAuth.signServiceToken({ iss
     const tts = [];
     delivery.synthesizeAndBroadcastTTS = async (...a) => { tts.push(a); };
     const events = [];
-    delivery.event = async (target, ev) => { events.push({ target, ev }); };
+    // Chat applies an event's key once (a repeat answers the first result and plays nothing): so does the stub.
+    const eventKeys = new Set();
+    delivery.event = async (target, ev, opts = {}) => {
+        if (opts.key && eventKeys.has(opts.key)) return;
+        if (opts.key) eventKeys.add(opts.key);
+        events.push({ target, ev, key: opts.key || null });
+    };
     const goalUpdates = () => events.filter((e) => e.ev.type === 'goal-update').map((e) => e.ev.goal.current_amount);
     const goal = await db.createDonationGoal(501, { title: 'New camera', target_amount: 10000 });
     const goalId = goal && goal.id ? goal.id : (await d.prepare('SELECT id FROM donation_goals WHERE user_id = 501').get()).id;
@@ -164,6 +170,49 @@ const token = (cap, aud = 'openvibe.live') => serviceAuth.signServiceToken({ iss
     assert.strictEqual(reached.key, 'tips:tint_r:chat_line:goal');
     assert.ok(events.some((e) => e.ev.type === 'alert' && e.ev.kind === 'goal'), 'the goal sound');
 
+    // The claim goes back once a refusal is sent (res 'finish'): wait for it by asking the database, not a clock.
+    const releasedKey = async (k) => {
+        for (let n = 0; n < 1000 && await d.prepare('SELECT 1 FROM tips_deliveries WHERE idempotency_key = ?').get(k); n++) await new Promise(setImmediate);
+    };
+    // A failure after the goal moved (here: saving the answer) answers 503, and Tips retries under the same key. The
+    // retry counts the tip toward the goal once, and the donation sound it sends again is keyed, so Chat plays it once.
+    await db.createDonationGoal(501, { title: 'New mic', target_amount: 10000 });
+    const micId = (await d.prepare("SELECT id FROM donation_goals WHERE user_id = 501 AND is_active = 1").get()).id;
+    const micNow = async () => Number((await d.prepare('SELECT current_amount FROM donation_goals WHERE id = ?').get(micId)).current_amount);
+    const realGetDb = db.getDb;
+    let failStore = 1;
+    db.getDb = () => {
+        const h = realGetDb();
+        return new Proxy(h, {
+            get(t, prop) {
+                if (prop === 'prepare') {
+                    return (sql) => {
+                        if (failStore > 0 && /^UPDATE tips_deliveries SET state = 'done'/.test(sql)) { failStore--; return { run: async () => { throw new Error('connection reset'); } }; }
+                        return t.prepare(sql);
+                    };
+                }
+                const v = t[prop];
+                return typeof v === 'function' ? v.bind(t) : v;
+            },
+        });
+    };
+    const soundsBefore = events.filter((e) => e.ev.type === 'alert' && e.ev.kind === 'donation').length;
+    const mic = { ...job, interaction: { ...job.interaction, id: 'tint_g', amount: 300 } };
+    const lost = await post(mic, { key: 'tint_g:chat_line' });
+    db.getDb = realGetDb;
+    assert.strictEqual(lost.status, 503, JSON.stringify(lost.json));
+    assert.strictEqual(failStore, 0, 'the stored answer was the write that failed');
+    assert.strictEqual(await micNow(), 0, 'the goal moved with the answer that was not stored, so it is taken back');
+    await releasedKey('tint_g:chat_line');
+    const retried = await post(mic, { key: 'tint_g:chat_line' });
+    assert.strictEqual(retried.status, 200, JSON.stringify(retried.json));
+    assert.deepStrictEqual(retried.json.ref.goal, { id: micId, reached: false });
+    assert.strictEqual(await micNow(), 300, 'the retried tip counts toward the goal once');
+    assert.strictEqual(goalUpdates().pop(), 300);
+    assert.strictEqual(events.filter((e) => e.ev.type === 'alert' && e.ev.kind === 'donation').length - soundsBefore, 1, 'the donation sound plays once');
+    assert.strictEqual((await post(mic, { key: 'tint_g:chat_line' })).json.ref.goal.id, micId, 'and a third call answers the stored result');
+    assert.strictEqual(await micNow(), 300);
+
     // A media request paid with a tip joins the queue at cost 0, requested by the supporter's own Live account.
     await d.prepare("INSERT INTO users (id, username, display_name, password_hash) OVERRIDING SYSTEM VALUE VALUES (502, 'fan', 'Fan', 'x')").run();
     const FAN = 'usr_01J0000000000000000000000F';
@@ -259,6 +308,45 @@ const token = (cap, aud = 'openvibe.live') => serviceAuth.signServiceToken({ iss
     await released('tint_lost:media_request');
     assert.strictEqual((await tipMedia('tint_lost', 'https://media.example/lost.mp4')).status, 200);
     assert.strictEqual(await queuedFor('https://media.example/lost.mp4'), 1);
+
+    // The real normalizeInput: a link only yt-dlp can look up. A probe that failed for a reason that may clear (timed
+    // out, the site answered 5xx) or a resolver that failed is Live's trouble, not the tip's: 503, retried, and the
+    // retry queues it. A link nothing can play, or a name that does not exist, stays final (422).
+    const downloader = require('../server/media/media-downloader');
+    const egress = require('../server/net/egress');
+    const dl = { isAvailable: downloader.isAvailable, ready: downloader.ready, getInfo: downloader.getInfo };
+    const realAssert = egress.assertPublicUrl;
+    delete mq.normalizeInput;   // the prototype's, not the stub above
+    downloader.isAvailable = () => true;
+    downloader.ready = async () => {};
+    egress.assertPublicUrl = async (u) => u;
+    let probe = async () => { throw new Error('Failed to get video info: Command failed: yt-dlp (killed, timed out)'); };
+    downloader.getInfo = async (u) => probe(u);
+    const clipUrl = 'https://clips.example/c/42';
+    off = await tipMedia('tint_slow', clipUrl);
+    assert.strictEqual(off.status, 503, JSON.stringify(off.json));
+    assert.strictEqual(await queuedFor(clipUrl), 0);
+    probe = async () => { throw new Error('Failed to get video info: ERROR: [generic] Unable to download webpage: HTTP Error 503: Service Unavailable'); };
+    await releasedKey('tint_slow:media_request');
+    assert.strictEqual((await tipMedia('tint_slow', clipUrl)).status, 503, 'the site answering 5xx is retried too');
+    probe = async (u) => ({ title: 'clip', duration: 20, thumbnail: '', url: u, isLive: false });
+    await releasedKey('tint_slow:media_request');
+    const slowOk = await tipMedia('tint_slow', clipUrl);
+    assert.strictEqual(slowOk.status, 200, JSON.stringify(slowOk.json));
+    assert.strictEqual(await queuedFor(clipUrl), 1, 'the retry queues it once');
+    probe = async () => { throw new Error('Failed to get video info: ERROR: Unsupported URL: https://clips.example/page'); };
+    off = await tipMedia('tint_page', 'https://clips.example/page');
+    assert.deepStrictEqual([off.status, off.json.error], [422, 'Unsupported media URL. Supported: YouTube, Vimeo, direct audio/video files']);
+    egress.assertPublicUrl = async () => { throw Object.assign(new Error('queryA EAI_AGAIN clips.example'), { code: 'EAI_AGAIN' }); };
+    assert.strictEqual((await tipMedia('tint_dns', 'https://clips.example/c/43')).status, 503, 'a resolver that failed is retried');
+    egress.assertPublicUrl = async () => { throw Object.assign(new Error('getaddrinfo ENOTFOUND nowhere.example'), { code: 'ENOTFOUND' }); };
+    off = await tipMedia('tint_nx', 'https://nowhere.example/c/44');
+    assert.deepStrictEqual([off.status, off.json.error], [422, 'Could not resolve that host']);
+    // The viewer's !sr path reads the same words as before.
+    egress.assertPublicUrl = async () => { throw Object.assign(new Error('queryA EAI_AGAIN clips.example'), { code: 'EAI_AGAIN' }); };
+    await assert.rejects(mq.normalizeInput('https://clips.example/c/45', await mq.getSettings(501)), { message: 'Could not resolve that host' });
+    Object.assign(downloader, dl);
+    egress.assertPublicUrl = realAssert;
 
     // Unknown creator: permanent refusal.
     const u = await post({ ...job, creator: { type: 'user', id: 'usr_01J0000000000000000000000Y' } }, { key: 'tint_2:chat_line' });
