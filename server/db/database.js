@@ -2476,17 +2476,19 @@ async function inferStreamContentLabels(streamId, labels) {
  * play in the overlay and where to put it by default.
  *
  * Self-reference is rejected: a slot pointing at itself would ask the player to render
- * a stream inside itself.
+ * a stream inside itself. A hidden source shows only as pipSourceShownSql lets it (the rule of getPipsForManagedStream):
+ * never another account's, and the streamer's own over a listed slot only for an `own` read.
  */
-async function getPipOverlayForManagedStream(managedStreamId) {
+async function getPipOverlayForManagedStream(managedStreamId, { own = false } = {}) {
     try {
         const ms = await get('SELECT id, pip_source_msid, pip_defaults FROM managed_streams WHERE id = ?', [managedStreamId]);
         if (!ms || !ms.pip_source_msid || ms.pip_source_msid === ms.id) return null;
         const src = await get(`SELECT m.id AS msid, m.title, m.slug, m.user_id,
                                 s.id AS stream_id, s.is_live
                          FROM managed_streams m
+                         JOIN managed_streams h ON h.id = ?
                          LEFT JOIN streams s ON s.managed_stream_id = m.id AND s.is_live = 1
-                         WHERE m.id = ?`, [ms.pip_source_msid]);
+                         WHERE m.id = ? AND ${pipSourceShownSql('m', 'h')}`, [ms.id, ms.pip_source_msid, !!own]);
         if (!src) return null;
         let defaults = {};
         try { defaults = ms.pip_defaults ? JSON.parse(ms.pip_defaults) : {}; } catch { defaults = {}; }
@@ -2505,6 +2507,10 @@ async function getPipOverlayForManagedStream(managedStreamId) {
 // A slot shows up to MAX_PIPS other slots over its stream: the streamer's own or anyone's, each starting where the
 // streamer put it (fractions of the player) and moved by every viewer for themselves (public/js/stream-pip.js).
 const MAX_PIPS = 3;
+// Whether PIP source slot `m` may show over host slot `h`: a listed source, or a hidden one of the host's own account
+// for an `own` read (the one `?` it adds: the streamer or staff) or over a host that is hidden too. Another account's
+// hidden slot never shows; the streamer's own over a listed slot would tell its name, the only key to its page.
+const pipSourceShownSql = (m, h) => `(NOT COALESCE(${hiddenSlotSql(m)}, false) OR (${m}.user_id = ${h}.user_id AND (?::boolean OR COALESCE(${hiddenSlotSql(h)}, false))))`;
 const pipNum = (v, lo, hi, dflt) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt; };
 
 /**
@@ -2524,10 +2530,9 @@ async function getPipsForManagedStream(managedStreamId, { own = false } = {}) {
                    (SELECT s.id FROM streams s WHERE s.managed_stream_id = m.id AND s.is_live = 1 ORDER BY s.started_at DESC LIMIT 1) AS stream_id,
                    (SELECT s.protocol FROM streams s WHERE s.managed_stream_id = m.id AND s.is_live = 1 ORDER BY s.started_at DESC LIMIT 1) AS protocol
             FROM stream_pips p JOIN managed_streams m ON m.id = p.source_msid JOIN users u ON u.id = m.user_id
-            WHERE p.managed_stream_id = ? AND (u.is_banned IS NULL OR u.is_banned = 0)
-              AND ((m.user_id = ? AND (?::boolean OR COALESCE((SELECT ${hiddenSlotSql('h')} FROM managed_streams h WHERE h.id = p.managed_stream_id), false)))
-                   OR NOT COALESCE(${hiddenSlotSql('m')}, false))
-            ORDER BY p.position ASC, p.id ASC LIMIT ${MAX_PIPS}`, [managedStreamId, host.user_id, !!own]);
+                 JOIN managed_streams h ON h.id = p.managed_stream_id
+            WHERE p.managed_stream_id = ? AND (u.is_banned IS NULL OR u.is_banned = 0) AND ${pipSourceShownSql('m', 'h')}
+            ORDER BY p.position ASC, p.id ASC LIMIT ${MAX_PIPS}`, [managedStreamId, !!own]);
         return rows.filter((r) => !Number(r.is_nsfw) || Number(host.is_nsfw)).map((r) => ({
             id: Number(r.id),
             source_msid: Number(r.source_msid),

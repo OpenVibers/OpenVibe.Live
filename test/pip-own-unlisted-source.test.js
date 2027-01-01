@@ -4,7 +4,8 @@
 // account, GET /api/streams/<listed number>/pips, GET /api/streams/<listed number> and the channel read name neither
 // the unlisted slot nor its stream. The streamer (and staff), and the PIP editor, still get it, never from a shared
 // cache; a listed PIP beside it still shows to everyone; over a slot that is unlisted too, a reader who has that slot's
-// name still sees the camera.
+// name still sees the camera. The old single-PIP read (getPipOverlayForManagedStream) keeps the same rule, and the VOD's
+// PIP spans (pip-history.js) keep only what a viewer saw live.
 //   node test/pip-own-unlisted-source.test.js
 const assert = require('assert');
 const http = require('http');
@@ -108,6 +109,28 @@ const db = require('../server/db/database');
         const inRoom = await call('GET', `/streams/${roomSid}/pips?slot=${roomName}`);
         assert.deepStrictEqual(sources(inRoom.body.pips), [hid], 'an unlisted slot\'s own unlisted camera shows to its link');
         assert.ok(camSid > 0);
+
+        // The old single-PIP read (pip_source_msid) keeps the same rule: it named the source's slot and stream with no
+        // hidden check, so wiring it to a viewer's read would have told the name again.
+        await db.updateManagedStream(main, ann, { pip_source_msid: hid });
+        assert.strictEqual(await db.getPipOverlayForManagedStream(main), null, 'old single PIP: a viewer\'s read leaves out her own unlisted slot over a listed one');
+        const ownOld = await db.getPipOverlayForManagedStream(main, { own: true });
+        assert.ok(ownOld && ownOld.source_msid === hid && ownOld.slug === name && ownOld.stream_id === hidSid, 'old single PIP: her own read has it, with its name');
+        await db.updateManagedStream(room, ann, { pip_source_msid: hid });
+        assert.strictEqual((await db.getPipOverlayForManagedStream(room) || {}).source_msid, hid, 'old single PIP: over a slot unlisted too, it shows');
+        const bobSlot = await slot(bob, `bobmain${run}`, 'Bob main');
+        await db.run('UPDATE managed_streams SET pip_source_msid = ? WHERE id = ?', [hid, bobSlot]);
+        assert.strictEqual(await db.getPipOverlayForManagedStream(bobSlot, { own: true }), null, 'old single PIP: another account\'s unlisted slot, never');
+        await db.updateManagedStream(main, ann, { pip_source_msid: cam });
+        assert.strictEqual((await db.getPipOverlayForManagedStream(main) || {}).stream_id, camSid, 'old single PIP: a listed source shows to everyone');
+
+        // The VOD keeps what its live stream showed a viewer: every VOD reader gets the spans (pipsForVod knows no
+        // reader), so the unlisted slot over the listed stream is not kept; over the unlisted room it is.
+        const pipHistory = require('../server/streaming/pip-history');
+        await pipHistory.tick(Date.now());
+        assert.deepStrictEqual((await pipHistory.spansOf(mainSid)).map((sp) => sp.source_stream_id), [camSid], 'the listed stream\'s VOD keeps only the listed PIP');
+        assert.ok(!JSON.stringify(await pipHistory.spansOf(mainSid)).includes('Hidden camera'), 'nor the unlisted slot\'s title');
+        assert.deepStrictEqual((await pipHistory.spansOf(roomSid)).map((sp) => sp.source_stream_id), [hidSid], 'the unlisted room\'s VOD keeps its camera');
         quiet('pip-own-unlisted-source: a streamer\'s own unlisted PIP is named to nobody over a listed stream');
         process.exit(0);
     } finally { server.close(); }
