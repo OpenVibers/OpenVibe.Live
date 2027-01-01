@@ -7,8 +7,6 @@ process.env.LIVE_DRILL = '1';
 const db = require('../server/db/database');
 const manager = require('../server/streaming/restream-manager');
 const relay = require('../server/integrations/chat-relay-service');
-const rs = require('../server/integrations/robotstreamer-service');
-const jobs = require('../server/utils/jobs');
 const openre = require('../server/openre/destination-viewers');
 const client = require('../server/openre/openre-client');
 const totals = require('../server/streaming/viewer-totals');
@@ -19,11 +17,10 @@ const start = now - 240_000;
 const stream = { id: 100, user_id: 7, managed_stream_id: 9, started_at: new Date(start).toISOString(), viewer_count: 3 };
 const common = { enabled: 1, user_id: stream.user_id, managed_stream_id: stream.managed_stream_id };
 const poll = (youtube = false) => ({ kick: { serverFetchEnabled: false }, youtube: { serverFetchEnabled: youtube } });
-let destination, robot, countOpenre, openreRows;
+let destination, countOpenre, openreRows;
 const peaks = [];
 db.getRestreamDestinationsForSlot = async () => destination ? [destination] : [];
 db.getRestreamDestinationById = async () => destination;
-db.getRobotStreamerIntegrationForStream = async () => robot;
 db.getStreamById = async () => ({ ...stream, is_live: 1 });
 db.getPlatformConnection = async () => null;
 // Exercise the real output lifecycle, but never open an outbound encoder/socket.
@@ -41,13 +38,11 @@ require('../server/openre/mirror').sessionForStream = async (id) => id === strea
     ? { session_id: 'fixture-session', managed_stream_id: stream.managed_stream_id, state: 'live' } : null;
 const deferred = () => { let release; const promise = new Promise(resolve => { release = resolve; }); return { promise, release }; };
 function reset() {
-    destination = robot = null;
+    destination = null;
     countOpenre = false;
     openreRows = [];
     peaks.length = 0;
     openre._reset();
-    rs.chatBridges.clear();
-    rs._rsViewerCounts.clear();
     manager.sessions.clear();
     manager._viewerCountCache.clear();
     manager._stoppedViewerOutputs?.clear();
@@ -69,20 +64,6 @@ const attempt = async (name, run) => {
 };
 const broadcast = (id, time) => ({ id, start_time: time });
 const provider = (id, count, time = start + 100) => ({ count, platformLive: true, providerId: id, providerStart: time });
-const saved = (which, enabled = 1) => ({ enabled, token: 'inert-' + which, robot_id: String(which) });
-const robots = (id, count) => ({ robots: [{ robots: [{ robot_id: id, viewers: count }] }] });
-function bridge(which) {
-    const config = saved(which);
-    const item = { streamId: stream.id, userId: stream.user_id, managedStreamId: stream.managed_stream_id,
-        robotId: config.robot_id, token: config.token, stopped: false };
-    rs.chatBridges.set(stream.id, item);
-    return item;
-}
-function robotCount(count) {
-    rs.setRsViewerCount(stream.user_id, count, stream.managed_stream_id, {
-        streamId: stream.id, sampledAt: now, count, token: robot.token, robotId: robot.robot_id,
-    });
-}
 
 (async () => {
     Date.now = () => now;
@@ -254,43 +235,6 @@ function robotCount(count) {
             await check(0, true, 'a genuine empty Helix array can clear a previously identified replacement');
         });
     }
-    let tick;
-    jobs.every = (_name, _ms, update) => { tick = update; return () => {}; };
-    rs._startRsViewerPolling();
-    await attempt('RobotStreamer saved rotation and stale bridge', async () => {
-        robot = saved(15);
-        bridge(14);
-        robotCount(0);
-        let calls = 0;
-        rs.robotPageLoad = async (_token, robotId) => { calls++; return robots(robotId, 19); };
-        await tick();
-        await check(0, true, 'stale bridge cannot replace the directly validated zero');
-        assert.equal(calls, 0, 'do not poll a superseded robot');
-        bridge(15);
-        rs.robotPageLoad = async (_token, robotId) => robots(robotId, 8);
-        now++;
-        await tick();
-        await check(8, true, 'the current bridge still measures a positive count');
-    });
-    for (const [change, newFirst] of [['replace', false], ['replace', true], ['disable', true], ['unlink', true], ['relink-same', true]]) {
-        await attempt('RobotStreamer in-flight ' + change + (newFirst ? ' new-first' : ' old-first'), async () => {
-            robot = saved(14);
-            bridge(14);
-            const entered = deferred(), pending = deferred();
-            rs.robotPageLoad = () => { entered.release(); return pending.promise; };
-            const previous = tick();
-            await entered.promise;
-            robot = change === 'unlink' ? null : change === 'disable' ? saved(14, 0) : saved(change === 'relink-same' ? 14 : 15);
-            rs.clearRsViewerCount(stream.user_id, stream.managed_stream_id);
-            const active = !!robot?.enabled;
-            if (active && newFirst) { now++; robotCount(0); }
-            pending.release(robots('14', 19));
-            await previous;
-            await check(0, active && newFirst, 'old async response cannot resurrect an obsolete count');
-            if (active && !newFirst) { now++; robotCount(0); await check(0, true); }
-        });
-    }
-
     for (const arrivals of ['simultaneous', 'discover-later']) await attempt('YouTube real Stop/Start ' + arrivals, async () => {
         destination = { ...common, ...localOutput, id: 26, platform: 'youtube', channel_url: 'https://youtube.com/@fixture' };
         manager.getViewerPollingConfig = async () => poll(true);

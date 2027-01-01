@@ -893,62 +893,6 @@
     flex: 1;
     min-width: 0;
 }
-.bc-rs-control {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 12px;
-    border-radius: var(--radius);
-    border: 1px solid var(--border);
-    background: var(--bg-secondary);
-    margin-bottom: 16px;
-}
-
-.bc-rs-stream-picker {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 0.82rem;
-    color: var(--text-secondary);
-}
-.bc-rs-stream-picker label {
-    white-space: nowrap;
-    display: flex;
-    align-items: center;
-    gap: 4px;
-}
-.bc-rs-stream-picker select {
-    padding: 4px 8px;
-    border-radius: var(--radius);
-    border: 1px solid var(--border);
-    background: var(--bg-tertiary);
-    color: var(--text-primary);
-    font-size: 0.82rem;
-    cursor: pointer;
-}
-
-.bc-rs-status-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-left: auto;
-}
-
-.bc-rs-status {
-    font-size: 0.82rem;
-    font-weight: 600;
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    white-space: nowrap;
-}
-.bc-rs-live    { color: var(--success-text, var(--success, #2ecc71)); }
-.bc-rs-connecting { color: var(--warning-text, var(--warning, #f39c12)); }
-.bc-rs-error   { color: var(--danger-text, var(--danger, #e74c3c)); }
-.bc-rs-ready   { color: var(--text-secondary, #888); }
-.bc-rs-off     { color: var(--text-muted, #555); }
-
 .bc-ctrl-btn-sm {
     padding: 4px 10px;
     border-radius: var(--radius);
@@ -1090,14 +1034,6 @@
         justify-content: center;
     }
 
-    .bc-rs-control {
-        flex-direction: column;
-        align-items: stretch;
-    }
-    .bc-rs-status-row {
-        margin-left: 0;
-        justify-content: space-between;
-    }
     .bc-restream-row {
         flex-wrap: wrap;
     }
@@ -1648,7 +1584,6 @@
     .bc-video-container.bc-vertical-preview video { max-height: 58dvh; }
     .bc-info-bar { padding: 6px 8px; gap: 6px; font-size: 0.78rem; }
     .bc-ctrl-btn { padding: 6px 8px; font-size: 0.75rem; gap: 4px; }
-    .bc-rs-control { padding: 4px 8px; gap: 6px; font-size: 0.75rem; }
     .bc-restream-control { padding: 4px 8px; gap: 4px; font-size: 0.75rem; }
     .bc-ctrl-btn-sm { padding: 3px 6px; font-size: .75rem; }
     .bc-setting-label { font-size: 0.78rem; }
@@ -1992,22 +1927,14 @@ body .bc-restream-overlay {
 .bc-restream-sheet-footer { border-top: 1px solid var(--border); }
 .bc-restream-sheet-footer .btn,
 .bc-restream-sheet-body .btn { min-height: 44px; }
-.bc-restream-sheet-footer #ws-rs-rs-status {
+.bc-restream-sheet-footer #ws-rs-status {
     margin: 0 0 8px;
     color: var(--text-secondary);
     font-size: .875rem;
     overflow-wrap: anywhere;
 }
-.bc-restream-sheet-footer #ws-rs-rs-status:empty { margin: 0; }
-.bc-restream-sheet-footer #ws-rs-rs-status[data-tone="error"] { color: var(--danger-text, var(--danger)); }
-.bc-restream-roster-status {
-    margin: 0 0 12px;
-    color: var(--text-secondary);
-    font-size: .875rem;
-    overflow-wrap: anywhere;
-}
-.bc-restream-roster-status:empty { display: none; }
-.bc-restream-roster-status[data-tone="error"] { color: var(--danger-text, var(--danger)); }
+.bc-restream-sheet-footer #ws-rs-status:empty { margin: 0; }
+.bc-restream-sheet-footer #ws-rs-status[data-tone="error"] { color: var(--danger-text, var(--danger)); }
 .bc-restream-choices {
     min-inline-size: 0;
     margin: 0 0 12px;
@@ -2024,8 +1951,7 @@ body .bc-restream-overlay {
     grid-template-columns: repeat(auto-fit, minmax(min(115px, 100%), 1fr));
     gap: 6px;
 }
-.bc-restream-platform-tile,
-.bc-restream-robot-card {
+.bc-restream-platform-tile {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -2039,28 +1965,9 @@ body .bc-restream-overlay {
 }
 .bc-restream-platform-tile { justify-content: center; font: inherit; font-size: .875rem; }
 .bc-restream-platform-tile i { color: var(--bc-platform-color); }
-.bc-restream-platform-tile[aria-pressed="true"],
-.bc-restream-robot-card:has(:checked) {
+.bc-restream-platform-tile[aria-pressed="true"] {
     border-color: var(--accent);
 }
-.bc-restream-robot-list { display: grid; gap: 6px; }
-.bc-restream-robot-card span { flex: 1; overflow-wrap: anywhere; }
-.bc-restream-robot-online { color: var(--success-text, var(--success)); }
-.bc-restream-account { width: 100%; font: inherit; text-align: start; }
-.bc-restream-account:disabled { cursor: progress; opacity: .6; }
-.bc-restream-account small { min-width: 0; overflow-wrap: anywhere; text-align: end; }
-.bc-restream-disclosure {
-    margin-bottom: 12px;
-    padding: 0 12px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-}
-.bc-restream-disclosure summary {
-    padding: 12px 0;
-    min-height: 44px;
-    cursor: pointer;
-}
-.bc-restream-disclosure[open] { padding-bottom: 12px; }
 
 @media (max-width: 560px) {
     body .bc-restream-overlay { align-items: flex-end; padding: 0; }
@@ -2663,11 +2570,10 @@ body .bc-restream-overlay {
 
 /* ── Live controls, plainer everywhere ──
    The connection badge says nothing while all is well (it used to print "WEBRTC"); the LIVE badge's dot pulses,
-   not the whole badge; the RobotStreamer detail line wraps instead of running off the screen. */
+   not the whole badge. */
 .bc-connection-status.is-quiet { display: none; }
 .bc-live-badge { animation: none; }
 .bc-live-badge i { animation: pulse-live 1.5s infinite; }
-.bc-rs-control .bc-restream-detail { flex-basis: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 /* On a phone's full page the live controls are a grid of tiles (icon over a short label), not a column of thirteen
    full-width bars. Ending the stream is one of the tiles, red, first: no full-width red bar (Maticus, 12-03: "big ass
    red End stream button on mobile is back"; the owner's rule since 11-30: "there is a small red End button and that's
@@ -3048,7 +2954,7 @@ body.bcs-clean .bcs-focus { background: rgba(0,0,0,0.5); }
 .bcs-row-acts { display: flex; gap: 6px; flex: none; }
 .bcs-sec { margin-top: 14px; }
 .bcs-sec h3 { margin: 0 0 8px; font-size: 0.9rem; }
-.bcs-sec .bc-rs-control, .bcs-sec .bc-restream-control { display: flex !important; flex-direction: column; gap: 8px; margin: 0 0 8px; }
+.bcs-sec .bc-restream-control { display: flex !important; flex-direction: column; gap: 8px; margin: 0 0 8px; }
 /* Battery saver in the slot's Video quality section (public/js/broadcast-workspace.js): this device only. */
 .bc-ws-saver { display: flex; align-items: flex-start; gap: 10px; margin-top: 10px; cursor: pointer; }
 .bc-ws-saver input { flex: none; width: 18px; height: 18px; margin-top: 2px; }
@@ -3493,18 +3399,8 @@ html[data-ov-motion="off"] .bc-live-card { animation: none; }
 .bcs-golive-t { margin-left: 8px; }
 @keyframes bcs-dock-in { from { opacity: 0; transform: translateY(8px); } }
 
-/* RobotStreamer, at every width: its state and Stop on one line, the details under them in full (on a phone the Stop
-   button stood between them as a tall tile and the details ran off the right; on a computer the state sat at the far
-   right with its details under the left). */
-#bc-rs-control.bc-rs-control { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 6px; padding: 10px 12px; }
-#bc-rs-control .bc-rs-status-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: nowrap; margin-left: 0; }
-#bc-rs-control .bc-rs-status { min-width: 0; }
-#bc-rs-control .bc-ctrl-btn-sm { flex: none; flex-direction: row; width: auto; min-height: 36px; padding: 0 14px; gap: 6px; font-size: 0.82rem; }
-#bc-rs-control .bc-ctrl-btn-sm i { font-size: 0.8rem; }
-#bc-rs-control .bc-restream-detail { white-space: normal; overflow-wrap: anywhere; font-size: 0.76rem; line-height: 1.35; text-align: left; flex-basis: auto; }
-
 /* ── The live view's full page on a phone (owner, 2026-10-27: "huge wasted space", cut-off cards, a Stop button floating
-   in the RobotStreamer box). One scroll: the settings under the buttons were their own 414 px scroll box inside the
+   in a restream box). One scroll: the settings under the buttons were their own 414 px scroll box inside the
    page's, with 4,000 px in it, so the Text To Speech card was cut off and the rest of the screen looked empty. */
 @media (max-width: 768px) {
     #bc-browser-broadcast { flex: none; }
@@ -3524,7 +3420,7 @@ html[data-ov-motion="off"] .bc-live-card { animation: none; }
 .bc-info-viewers:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .bc-info-more { font-size: .75rem; opacity: 0.6; margin-left: 2px; }
 @media (max-width: 768px) {
-    #bc-info-bar #bc-rs-viewer-count, #bc-info-bar #bc-platform-viewer-badges { display: none !important; }
+    #bc-info-bar #bc-platform-viewer-badges { display: none !important; }
 }
 
 /* The go-live card (broadcast-studio.js celebrate; the owner, 2026-10-28: streamers copied the studio's address to

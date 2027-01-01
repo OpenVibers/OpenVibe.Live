@@ -65,7 +65,6 @@ async function webrtcEndpoint(streamId) {
     return signalingUrl ? { roomId: `stream-${streamId}`, signalingUrl } : { roomId: `stream-${streamId}` };
 }
 const i18n = require('../i18n/translate');
-const robotStreamerService = require('../integrations/robotstreamer-service');
 const chatRelayService = require('../integrations/chat-relay-service');
 const { TAG_FILTER_RE, streamTagSources } = require('./tags');
 // The six chat tables are OpenVibe.Chat's (roadmap T3); the few reads here go through its client.
@@ -301,9 +300,9 @@ function resolveWhipUrlBase(config, req) {
 
 // ── Get Channel by Username ──────────────────────────────────
 /**
- * A live stream's counts by place (viewer-places.js): RobotStreamer when its restream is on, the slot's restream platforms
- * (Twitch, Kick, YouTube, custom RTMP) and the player sockets for OpenVibe's own. The channel page and the viewer count
- * overlay (/obs/viewers, 12-16) read the same numbers.
+ * A live stream's counts by place (viewer-places.js): the slot's restream platforms (Twitch, Kick, YouTube, custom
+ * RTMP) and the player sockets for OpenVibe's own. The channel page and the viewer count overlay (/obs/viewers, 12-16)
+ * read the same numbers.
  */
 async function liveCounts(ls) { return await require('./viewer-totals').liveCounts(ls); }
 
@@ -513,37 +512,22 @@ async function channelPage(req, res) {
         const lastSession = history.find((s) => !s.is_live && s.ended_at);
         const lastVod = lastSession && vods.find((v) => Number(v.stream_id) === Number(lastSession.id));
 
-        // Include RS restream status + per-slot external viewer counts for each live stream.
-        // Everything is keyed by the stream's own managed_stream_id (slot) so a channel
-        // running two slots doesn't mix one slot's robot/platform counts onto the other.
+        // Per-slot external viewer counts for each live stream. Everything is keyed by the stream's own
+        // managed_stream_id (slot) so a channel running two slots doesn't mix one slot's platform counts onto the other.
         const restreamManager = require('./restream-manager');
-        const rsInfo = {};
         for (const ls of liveStreams) {
-            const { slotId, rsVc, hasBridge, hasPublish, rsActive, ext, externalComplete, sockets, ai, aiCounted } = await liveCounts(ls);
-            if (rsActive) {
-                const integration = await db.getRobotStreamerIntegrationForStream(ls.user_id, slotId);
-                rsInfo[ls.id] = {
-                    active: true,
-                    robot_id: integration?.robot_id || null,
-                    robot_name: integration?.stream_name || integration?.robot_id || 'RS Robot',
-                    chat_mirrored: hasBridge,
-                    video_restreamed: !!hasPublish,
-                    viewer_count: rsVc,
-                    managed_stream_id: slotId,
-                };
-            }
+            const { ext, externalComplete, sockets, ai, aiCounted } = await liveCounts(ls);
             // Per-slot external (Twitch/Kick/YouTube, legacy restream and OpenRestream destinations alike -
-            // merged inside viewer-totals liveCounts) + RS totals attached to this stream.
-            ls.rs_viewers = rsActive ? rsVc : 0;
+            // merged inside viewer-totals liveCounts) attached to this stream.
             ls.platform_viewers = ext.breakdown;
-            ls.external_viewer_count = ext.total + (ls.rs_viewers ?? 0);
+            ls.external_viewer_count = ext.total;
             ls.viewer_count_complete = externalComplete;
             ls.ai_viewer_count = Math.max(0, Number(ai) || 0);
             ls.ai_counted = aiCounted !== false;
             // Where it is watched, OpenVibe first (viewer-places.js): the player's count and the broadcaster's add these
             // up and list them on a tap. OpenVibe's own is the larger of Chat's count and the player sockets'; AI
             // viewers are their own place beside it (Task CO), counted only if the streamer's channel setting says so.
-            ls.viewer_places = viewerPlaces({ native: Math.max(ls.viewer_count || 0, sockets), rs: rsInfo[ls.id] || null, platforms: ext.breakdown, ai: ls.ai_viewer_count, countAi: ls.ai_counted });
+            ls.viewer_places = viewerPlaces({ native: Math.max(ls.viewer_count || 0, sockets), platforms: ext.breakdown, ai: ls.ai_viewer_count, countAi: ls.ai_counted });
             ls.total_viewer_count = ls.viewer_places.total;
             ls.viewer_counts = { native: Math.max(ls.viewer_count || 0, sockets), external: ls.external_viewer_count, ai: ls.ai_viewer_count, total: ls.total_viewer_count };
         }
@@ -615,18 +599,16 @@ async function channelPage(req, res) {
             // Channel-wide external summary = sum of each live slot's per-slot totals
             // (used only for the cumulative "across N streams" line; per-slot values live
             // on each stream object for the watched-slot badge).
-            let channelExternalTotal = 0, channelRsTotal = 0;
+            let channelExternalTotal = 0;
             const channelBreakdown = [];
             for (const ls of liveStreams) {
                 channelExternalTotal += ls.external_viewer_count || 0;
-                channelRsTotal += ls.rs_viewers || 0;
                 if (Array.isArray(ls.platform_viewers)) channelBreakdown.push(...ls.platform_viewers);
             }
-            if (channelExternalTotal > 0 || channelBreakdown.length > 0 || Object.keys(rsInfo).length > 0) {
+            if (channelExternalTotal > 0 || channelBreakdown.length > 0) {
                 externalViewers = {
                     total: channelExternalTotal,
                     platform_viewers: channelBreakdown,
-                    rs_viewers: channelRsTotal,
                 };
             }
         }
@@ -740,7 +722,8 @@ async function channelPage(req, res) {
             // This endpoint is public, so everyone gets the public projection; the owner reads keys
             // from /api/streams/managed/:id/profile.
             managed_streams: managedStreams.map(publicManagedStream),
-            rs_restream: Object.keys(rsInfo).length ? rsInfo : null,
+            // Always null now; the previous release's page still reads it (test/n-1.test.js), so it stays one release.
+            rs_restream: null,
             restream_links: restreamLinks,
             external_viewers: externalViewers,
             vods,
@@ -885,7 +868,7 @@ router.get('/channel/:username/viewers', async (req, res) => {
         const byKey = new Map();
         for (const ls of liveStreams) {
             const c = await liveCounts(ls);
-            const { places } = viewerPlaces({ native: Math.max(ls.viewer_count || 0, c.sockets), rs: c.rsActive ? { viewer_count: c.rsVc } : null, platforms: c.ext.breakdown, ai: c.ai, countAi: c.aiCounted !== false });
+            const { places } = viewerPlaces({ native: Math.max(ls.viewer_count || 0, c.sockets), platforms: c.ext.breakdown, ai: c.ai, countAi: c.aiCounted !== false });
             for (const p of places) {
                 const k = p.key === 'custom' ? `custom:${p.name}` : p.key;
                 const had = byKey.get(k);
@@ -907,16 +890,22 @@ router.get('/channel/:username/viewers', async (req, res) => {
     }
 });
 
-router.get('/channel/:username/live', async (req, res) => {
+router.get('/channel/:username/live', optionalAuth, async (req, res) => {
     try {
         const enforce = process.env.LIVE_NETWORK_HANDLES === '1';
         res.set('Cache-Control', enforce ? 'no-store' : 'public, max-age=3');
+        // The answer depends on who asks (the streamer's own read below): a shared cache keys it by the sign-in too.
+        res.vary('Authorization'); res.vary('Cookie');
         const person = enforce ? await require('../auth/usernames').activeUser(req.params.username) : null;
         if (enforce && !person) return res.status(404).json({ error: 'Channel not found' });
         const channel = person ? await db.getPublicChannelByUserId(person.id) : await db.getChannelByUsername(req.params.username);
         if (!channel) return res.status(404).json({ error: 'Channel not found' });
 
-        const liveStreams = await db.getChannelLiveStreams(channel.user_id, { slot: String(req.query.slot || '').slice(0, 80), stream: parseInt(req.query.stream, 10) || null });
+        // The streamer's own read (a chat pop-out of their stream) opens their unlisted slot by its numbers too, as the
+        // channel page's read does (channelPage); that answer is theirs alone, never for a cache.
+        const ownRead = !!req.user && Number(req.user.id) === Number(channel.user_id);
+        if (ownRead) res.set('Cache-Control', 'private, no-store');
+        const liveStreams = await db.getChannelLiveStreams(channel.user_id, { slot: String(req.query.slot || '').slice(0, 80), stream: parseInt(req.query.stream, 10) || null, owner: ownRead });
         // The live card's hover preview: Media's DVR playlist of the recording in progress (media-proxy/live-preview.js).
         require('../media-proxy/live-preview').attach(liveStreams);
         require('./live-thumb-cadence').markListed(liveStreams.map((x) => x.id));
@@ -1442,9 +1431,9 @@ router.get('/', optionalAuth, async (req, res) => {
         const channelMap = await db.getChannelsByUserIds(streams.map(s => s.user_id)); // one query, not N
         const enriched = await Promise.all(streams.map(async (s) => {
             const channel = channelMap[s.user_id] || null;
-            // Per-slot external viewer counts (Kick/Twitch/YouTube + RS) for THIS stream slot
+            // Per-slot external viewer counts (Kick/Twitch/YouTube) for THIS stream slot
             // One count everywhere (viewer-totals.js): OpenVibe's own is the larger of the stored count and the open
-            // players, and RobotStreamer counts while its restream is on, as on the channel page and in the studio.
+            // players, as on the channel page and in the studio.
             const counts = await require('./viewer-totals').forStream(s);
             // getLiveStreams() selects s.* plus ms.stream_key, and this endpoint is public
             // (optionalAuth, no user required). Every sibling handler redacts the ingest keys
@@ -1617,14 +1606,13 @@ router.get('/mine', requireAuth, async (req, res) => {
                 s.ai_counted = c.aiCounted !== false;
                 s.viewer_places = viewerPlaces({
                     native: Math.max(s.viewer_count || 0, c.sockets),
-                    rs: c.rsActive ? { viewer_count: c.rsVc, robot_id: null } : null,
                     platforms: c.ext.breakdown || [],
                     ai: s.ai_viewer_count,
                     countAi: s.ai_counted,
                 });
                 s.total_viewer_count = s.viewer_places.total;
                 s.viewer_count_complete = c.externalComplete;
-                s.viewer_counts = { native: Math.max(s.viewer_count || 0, c.sockets), external: (Number(c.ext && c.ext.total) || 0) + (c.rsActive ? (Number(c.rsVc) || 0) : 0), ai: s.ai_viewer_count, total: s.total_viewer_count };
+                s.viewer_counts = { native: Math.max(s.viewer_count || 0, c.sockets), external: Number(c.ext && c.ext.total) || 0, ai: s.ai_viewer_count, total: s.total_viewer_count };
                 const fresh = await db.getDestinationPeaks([s.id]);
                 if (fresh[s.id]) s.destination_peaks = fresh[s.id];
             }
@@ -1991,8 +1979,8 @@ router.get('/channel/:username/resolve/:ref', optionalAuth, async (req, res) => 
         // Resolve the ref to a managed stream
         const managed = await db.getManagedStreamByIdOrSlug(channel.user_id, ref);
         if (!managed) return res.status(404).json({ error: 'Managed stream not found' });
-        // An unlisted slot answers its streamer (or staff), or a ref that opens it: its name, or its number while it has
-        // none. Its number counts up, so answering by it would tell the name (and the live stream) to anyone counting.
+        // An unlisted slot answers its streamer (or staff), or a ref that opens it: its name. Its number counts up, so
+        // answering by it would tell the name (and the live stream) to anyone counting.
         if (managed.unlisted
             && !(req.user && (Number(req.user.id) === Number(managed.user_id) || require('../auth/permissions').isStaff(req.user)))
             && !db.unlistedSlotOpens(managed, ref)) {
@@ -2133,10 +2121,6 @@ router.get('/setup-progress', requireAuth, async (req, res) => {
     const slots = await safe(async () => await db.getManagedStreamsByUserId(uid), []);
     const sessions = await safe(async () => (await db.get('SELECT COUNT(*) AS n FROM streams WHERE user_id = ?', [uid])).n, 0);
     const restreams = await safe(async () => (await db.getRestreamDestinationsByUserId(uid)).length, 0);
-    let rs = false;
-    for (const sl of slots) {
-        if (await safe(async () => { const r = await db.getRobotStreamerIntegrationBySlot(uid, sl.id); return !!(r && (r.robot_id || r.stream_name)); }, false)) { rs = true; break; }
-    }
     const user = await safe(async () => await db.getUserById(uid), {}) || {};
     const channel = await safe(async () => await db.getChannelByUserId(uid), {}) || {};
     const emotes = await moderation.getEmoteCount(uid).catch(() => 0);
@@ -2163,7 +2147,7 @@ router.get('/setup-progress', requireAuth, async (req, res) => {
     const tasks = [
         { id: 'slot', group: 'Stream', title: 'Create your stream slot', why: 'Your show gets its own key, settings, VODs and restreams.', done: slots.length > 0, count: slots.length },
         { id: 'method', group: 'Stream', title: 'Choose how you stream', why: 'Browser, OBS over RTMP, or OBS over WHIP.', done: methodSet },
-        { id: 'restream', group: 'Stream', title: 'Mirror to another platform', why: 'Twitch, YouTube, Kick, RobotStreamer or any RTMP — all at once.', done: restreams > 0 || rs, count: restreams + (rs ? 1 : 0) },
+        { id: 'restream', group: 'Stream', title: 'Mirror to another platform', why: 'Twitch, YouTube, Kick or any RTMP — all at once.', done: restreams > 0, count: restreams },
         { id: 'golive', group: 'Stream', title: 'Go live for the first time', why: 'Nothing teaches like the first ten minutes.', done: sessions > 0, count: sessions },
         { id: 'profile', group: 'Look & feel', title: 'Avatar and bio', why: 'First thing people see on your channel and in chat.', done: !!(user.avatar_url && String(user.bio || '').trim()) },
         { id: 'offline', group: 'Look & feel', title: 'Offline screen', why: 'What visitors see when you are not live — image, video or your own HTML.', done: offline },
@@ -2477,18 +2461,7 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
         if (fields.content_labels) await db.setLiveStreamsContentLabels(msId, contentLabels.labelsOf(updated).labels);
         if (fields.unlisted !== undefined && fields.unlisted !== !!ms.unlisted) await require('./unlisted').changed(updated).catch((err) => console.warn('[Unlisted] after the save:', err.message));
 
-        // If the title changed and this slot has a RobotStreamer integration, mirror the
-        // new title to the RS robot name (best-effort, non-blocking).
-        if (hasOwn(req.body, 'title') && fields.title) {
-            try {
-                const rsIntegration = await db.getRobotStreamerIntegrationForStream(ms.user_id, msId);
-                if (rsIntegration?.token && rsIntegration?.robot_id) {
-                    require('../integrations/robotstreamer-service').syncRobotName(rsIntegration, fields.title)
-                        .catch(() => {});
-                }
-            } catch { /* non-critical */ }
-        }
-        // And to Twitch, YouTube and Kick where the slot switched it on, each on its own (server/profiles-elsewhere):
+        // A new title goes to Twitch, YouTube and Kick where the slot switched it on, each on its own (server/profiles-elsewhere):
         // the owner's own edit only (by), never staff's, whom the page editor does not let change it there either.
         if (hasOwn(req.body, 'title') && fields.title) {
             require('../profiles-elsewhere').keepTitle(updated, fields.title, { by: req.user.id }).catch((err) => console.warn('[PagesElsewhere] title:', err.message));
@@ -2881,11 +2854,11 @@ router.get('/:id', optionalAuth, async (req, res) => {
                 const vt = require('./viewer-totals');
                 const c = await vt.liveCounts(stream);
                 const native = Math.max(Number(stream.viewer_count) || 0, Number(c.sockets) || 0);
-                const external = (Number(c.ext && c.ext.total) || 0) + (c.rsActive ? Number(c.rsVc) || 0 : 0);
+                const external = Number(c.ext && c.ext.total) || 0;
                 const ai = Math.max(0, Number(c.ai) || 0);
                 stream.ai_viewer_count = ai;
                 stream.ai_counted = c.aiCounted !== false;
-                stream.viewer_places = viewerPlaces({ native, rs: c.rsActive ? { viewer_count: c.rsVc, robot_id: null } : null, platforms: (c.ext && c.ext.breakdown) || [], ai, countAi: stream.ai_counted });
+                stream.viewer_places = viewerPlaces({ native, platforms: (c.ext && c.ext.breakdown) || [], ai, countAi: stream.ai_counted });
                 stream.total_viewer_count = stream.viewer_places.total;
                 stream.viewer_count = native;
                 stream.external_viewer_count = external;
@@ -2933,7 +2906,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
 // One go-live per stream slot at a time. A second request while the first is still being created, or within 15 s of it
 // while that stream is live (a double tap, a retried request), answers with the same stream instead of opening a second
 // one. Two live streams for one slot split the room: on 2026-10-17 viewers' chat and TTS went to one stream while the
-// phone studio sat in the other, and the RobotStreamer relay, started on both, delivered every line twice.
+// phone studio sat in the other.
 const GO_LIVE_REPEAT_MS = 15_000;
 const _goLiveInFlight = new Map();   // managed stream id → Promise<{ status, body }>
 async function goLiveEndpoint(stream, managedStream) {
@@ -3065,9 +3038,6 @@ async function createGoLive(req, managedStream, { title, description, category, 
     );
 
     const stream = await attachBroadcastDevice(await db.getStreamById(streamId));
-    robotStreamerService.startForStream(stream).catch((rsErr) => {
-        console.warn(`[RS] Failed to start integration for stream ${streamId}:`, rsErr.message);
-    });
     chatRelayService.startForStream(stream).catch((relayErr) => {
         console.warn(`[ChatRelay] Failed to start relay for stream ${streamId}:`, relayErr.message);
     });
@@ -3185,7 +3155,6 @@ router.delete('/:id', requireAuth, async (req, res) => {
         // End any active group call / remove stream voice channel
         await callsAuthority.removeStreamChannel(stream.id);
 
-        robotStreamerService.stopForStream(stream.id);
         chatRelayService.stopForStream(stream.id);
         try { require('../integrations/ai-chatbot-service').stopForStream(stream.id); } catch { /* non-critical */ }
 

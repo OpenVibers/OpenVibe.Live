@@ -384,7 +384,7 @@ button{font:inherit}
 .msg .chat-src.global{color:#9aa4af;background:rgba(255,255,255,.05);border-color:#333c48;cursor:default}
 .msg .chat-src i{font-size:.9em;margin-right:.15vw}
 .msg.system{color:#7c8795;font-style:italic}
-/* Relay platform badge (kick/twitch/youtube/rs) */
+/* Relay platform badge (kick/twitch/youtube) */
 .msg .chat-relay-badge{
   display:inline-flex;align-items:center;justify-content:center;
   font-size:.6vw;border-radius:4px;padding:.14vh .3vw;margin-right:.3vw;
@@ -394,7 +394,6 @@ button{font:inherit}
 .msg .chat-relay-badge.relay-twitch{color:#a970ff;background:rgba(169,112,255,.15);border-color:rgba(169,112,255,.4)}
 .msg .chat-relay-badge.relay-kick{color:#53fc18;background:rgba(83,252,24,.14);border-color:rgba(83,252,24,.4)}
 .msg .chat-relay-badge.relay-youtube{color:#ff5b5b;background:rgba(255,91,91,.14);border-color:rgba(255,91,91,.4)}
-.msg .chat-relay-badge.relay-rs{color:#7dd3fc;background:rgba(125,211,252,.14);border-color:rgba(125,211,252,.4)}
 /* chat-link inherits shared styles from chat-shared.css; size it for the kiosk */
 .messages .chat-link{font-size:inherit}
 .chat-foot{
@@ -869,8 +868,7 @@ button{font:inherit}
   }
   let ws,retry=1500,timer;
   const colors={
-    twitch:"#a970ff",kick:"#7cff4e",youtube:"#ff5b5b",yt:"#ff5b5b",
-    rs:"#7dd3fc",robotstreamer:"#7dd3fc"
+    twitch:"#a970ff",kick:"#7cff4e",youtube:"#ff5b5b",yt:"#ff5b5b"
   };
 
   // Where did this message come from? A live stream's chat is forwarded to the global feed

@@ -2,7 +2,7 @@
 // Plan 49 (MEDIA-05): a restream row reports its current attempt. Every run gets a newer attempt number, a callback
 // from an earlier run never certifies the newer one, an answer read before the one on screen or before the streamer's
 // Start/Stop is never drawn (even when the poll after the action fails), the Go Live panel keeps its destination list
-// and relay state on its own slot, Stop or End cancels a start still preparing its ingest, and a platform report read
+// on its own slot, Stop or End cancels a start still preparing its ingest, and a platform report read
 // before an attempt was confirmed never downgrades it. Fake FFmpeg, synthetic records, no I/O beyond loopback.
 //
 //   node test/restream-current-attempt.test.js
@@ -54,7 +54,6 @@ saved('../server/db/database', {
 });
 saved('../server/auth/auth', { requireAuth(req, _res, next) { req.user = { id: 23 }; next(); } });
 saved('../server/openre/authority', { slotIsOpenre: async () => false });
-saved('../server/integrations/rs-passthrough-relay', { status: () => null });
 saved('../server/integrations/chat-relay-service', {});
 saved('../server/streaming/jsmpeg-relay', { registerDataTap: () => false, unregisterDataTap() {} });
 const manager = require('../server/streaming/restream-manager');
@@ -296,25 +295,21 @@ const session = (streamId, destId) => ({
     // ── Page ──
     const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'broadcast.js'), 'utf8');
     const cut = (a, b) => { const i = src.indexOf(a), j = src.indexOf(b, i + 1); assert.ok(i >= 0 && j > i, a); return src.slice(i, j); };
-    let panelSlot = 1, rsSlotStream = null, drawn = 0;
-    const pending = [], rsCalls = [];
+    let panelSlot = 1, drawn = 0;
+    const pending = [];
     const ctx = vm.createContext({
         Date, Number, Object, Map, Math, JSON, Promise, console,
         document: { getElementById: () => null },
         getActiveStreamState: () => ({ streamData: { managed_stream_id: panelSlot } }),
-        broadcastState: { activeStreamId: 901, robotStreamer: { passthrough: true } },
-        toast() {}, setRobotStreamerStatus() {}, updateRsRestreamSlotUI() {},
-        setRsRestreamSlot: (id) => { rsCalls.push(['slot', id]); },
-        stopRobotStreamerRestream: async (id) => { rsCalls.push(['stop', id]); },
+        broadcastState: { activeStreamId: 901 },
+        toast() {},
         getStreamState: () => null,
         esc: (t) => String(t), statusIcon: (icon) => `<i class="${icon}"></i>`,
-        getRsRestreamSlotStreamId: () => rsSlotStream,
         updateRestreamControlPanel: () => { drawn++; },
         api: (url, opts) => new Promise((resolve, reject) => pending.push({ url, method: opts?.method || 'GET', body: opts?.body, resolve, reject })),
     });
     ctx.window = ctx;
-    vm.runInContext(cut('/** Client-side cache of loaded destinations', '/** Start polling')
-        + cut('/**\n * Stop RS restream and clear the slot.', '/** Ask the server to (re)start'), ctx);
+    vm.runInContext(cut('/** Client-side cache of loaded destinations', '/** Start polling'), ctx);
     const run = (code) => vm.runInContext(code, ctx);
     // The newest request to `url` (the read an action sends after itself), or with `{ oldest: true }` the first one.
     const take = (url, { oldest = false } = {}) => {
@@ -362,7 +357,7 @@ const session = (streamId, destId) => ({
     // Point 2, reversed sampling: the poll sent first was read later by the server. Its answer is the newer one.
     run(`_restreamDestinations = ${JSON.stringify([{ id: 5, managed_stream_id: 1, enabled: 1 }])}`);
     const B = 1_700_000_000_000;
-    const answer = (sample, list) => ({ boot: B, sample, statuses: { 901: list }, slots: { 901: 1 }, robotstreamer: {}, serverTime: Date.now() });
+    const answer = (sample, list) => ({ boot: B, sample, statuses: { 901: list }, slots: { 901: 1 }, serverTime: Date.now() });
     const sentFirst = run('pollRestreamStatus()'), sentSecond = run('pollRestreamStatus()');
     const [first1, second1] = pending.splice(0, 2);
     first1.resolve(answer(12, [{ destId: 5, status: 'live', attempt: 20 }]));
@@ -482,53 +477,6 @@ const session = (streamId, destId) => ({
     assert.deepEqual(run('_restreamDestinations').map((d) => d.id), [7], 'slot 2\'s list, not slot 1\'s that landed later');
     run(`_restreamDestinations = ${JSON.stringify([{ id: 5, managed_stream_id: 1, enabled: 1 }])}`);
     assert.equal(run('_restreamPanelDestinations()').length, 0, 'slot 1\'s rows never stand in for slot 2\'s');
-
-    // Point 3: relay state. Slot 2's RobotStreamer passthrough is live; slot 1's panel neither shows nor stops it.
-    run('_lastRsServerStatuses = { 901: null, 902: { state: "live" } }; _lastRestreamSlots = { 901: 1, 902: 2 }');
-    panelSlot = 1;
-    assert.equal(run('rsServerStatusFor(null)'), null, 'slot 1 does not borrow slot 2\'s relay Live');
-    run('stopRsRestream()');
-    assert.ok(!pending.some((p) => p.url === '/robotstreamer/restream/stop'), 'slot 1\'s Stop does not stop slot 2\'s relay');
-    panelSlot = 2;
-    assert.equal(run('rsServerStatusFor(null)').state, 'live', 'slot 2 shows its own relay');
-    run('stopRsRestream()');
-    assert.equal(take('/robotstreamer/restream/stop').body.stream_id, 902, 'slot 2\'s Stop stops the relay it shows');
-    rsSlotStream = 901;
-    assert.equal(run('rsServerStatusFor(null)'), null, 'the RS slot\'s stream with no relay session lends nothing from another');
-
-    // Review of 4f18bf01, point 2: RobotStreamer is assigned to slot 2's stream. Slot 1's row shows none of slot 2's
-    // Live, Stop or Start.
-    rsSlotStream = 902; panelSlot = 1; rsCalls.length = 0;
-    run('_lastRsServerStatuses = { 901: null, 902: { state: "live", uptime_ms: 5000, has_audio: true } }');
-    assert.equal(run('rsServerStatusFor(null, { panel: true })'), null, 'slot 1\'s panel does not take the RS slot\'s relay from slot 2');
-    const row1 = run('restreamRsRowHtml()');
-    assert.ok(!/Live|stopRsRestream|startOrRetryRsRestream/.test(row1), `slot 1 shows no slot 2 control: ${row1}`);
-    assert.match(row1, /Other slot/);
-    // A relay of slot 1's own stream is slot 1's: shown, and its Stop stops only it (the RS slot stays slot 2's).
-    run('_lastRsServerStatuses[901] = { state: "live", uptime_ms: 1000, has_audio: true }');
-    const row1own = run('restreamRsRowHtml()');
-    assert.match(row1own, /stopRsRestream\(901\)/);
-    assert.ok(!/startOrRetryRsRestream/.test(row1own), 'no Start or Retry that would act on slot 2\'s RS slot');
-    run('stopRsRestream(901)');
-    assert.equal(take('/robotstreamer/restream/stop').body.stream_id, 901, 'the Stop stops the relay the row showed');
-    assert.deepEqual(rsCalls, [], 'slot 2\'s publisher and RS slot are left alone');
-    // On slot 2's panel the same RS slot is its own.
-    panelSlot = 2;
-    const row2 = run('restreamRsRowHtml()');
-    assert.match(row2, /Live/); assert.match(row2, /stopRsRestream\(902\)/);
-    run('stopRsRestream(902)');
-    assert.equal(take('/robotstreamer/restream/stop').body.stream_id, 902);
-    assert.deepEqual(rsCalls, [['stop', 902], ['slot', null]], 'slot 2\'s Stop stops its publisher and frees the RS slot');
-    // A status read sent before that relay Stop settled must not put the stopped relay back on screen.
-    run('_lastRsServerStatuses = { 901: null, 902: { state: "live" } }');
-    const beforeStop = run('pollRestreamStatus()');
-    run('stopRsRestream(902)');
-    take('/robotstreamer/restream/stop').resolve({ ok: true });
-    await settle();
-    assert.equal(run('_lastRsServerStatuses[902]'), null, 'Stop clears the relay it stopped');
-    take('/restream/status').resolve({ ...answer(93, []), slots: { 901: 1, 902: 2 }, robotstreamer: { 902: { state: 'live' } } });
-    await beforeStop;
-    assert.equal(run('_lastRsServerStatuses[902]'), null, 'a read sent before the Stop settled does not bring its relay back');
 
     assert.equal(pending.length, 0, 'every request was answered');
     finished = true;

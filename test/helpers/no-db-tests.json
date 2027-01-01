@@ -10,5 +10,6 @@
   "home-stat-board.test.js",
   "home-stat-quiet.test.js",
   "legal-pages.test.js",
-  "restream-issues.test.js"
+  "restream-issues.test.js",
+  "robotstreamer-not-served.test.js"
 ]

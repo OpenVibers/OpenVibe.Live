@@ -11,8 +11,6 @@
  *   - Messages are transformed to OpenVibe.Live chat format with `role: 'external'`
  *   - Bridges auto-reconnect with exponential backoff on disconnect
  *   - All bridges are cleaned up when the stream ends
- *
- * Uses the same pattern as robotstreamer-service.js chat bridges.
  */
 const { logRelay } = require('../chat/relay-log');
 const roomOwner = require('./room-owner');
@@ -566,8 +564,8 @@ class ChatRelayService {
 
     async _deliverToChat(delivery, bridge, username, prefixedUsername, color, extras, message) {
         // A channel's !sound commands (and the ones with a picture) work for Twitch, Kick and YouTube chatters too, as
-        // they do for OpenVibe accounts and RobotStreamer (12-16, the owner: "users on other platforms … can't use
-        // emotes or sound commands"). A registered !sound is played by Chat, attributed to the relayed name, and its
+        // they do for OpenVibe accounts (12-16, the owner: "users on other platforms … can't use emotes or sound
+        // commands"). A registered !sound is played by Chat, attributed to the relayed name, and its
         // raw "!cmd" text is not mirrored as well — the same as a native chatter.
         if (await this._relaySoundCommand(delivery, bridge, prefixedUsername, color, extras, message)) return;
         let first = false;

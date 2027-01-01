@@ -290,6 +290,11 @@ const note = (sid, vod, at, src) => frames.noteThumbnail(sid, src, { vodId: vod,
         assert.strictEqual(got.denied, undefined, 'its name does');
         assert.strictEqual(got.cache, 'private, no-store', 'and is still not cached shared');
         got = await frames.checkAccess(anon, 41, fakes({ row: { unlisted: true, managed_stream_slug: null } }));
+        assert.strictEqual(got.denied, 404, 'the number opens no unlisted slot with no name either');
+        got = await frames.checkAccess({ query: { slot: '3' } }, 41, fakes({ row: { unlisted: true, managed_stream_slug: null } }));
+        assert.strictEqual(got.denied, 404, 'nor does naming the slot by its number (?slot=3)');
+        got = await frames.checkAccess(owner, 41, fakes({ row: { unlisted: true, managed_stream_slug: null } }));
+        assert.strictEqual(got.denied, undefined, 'its streamer still reads an unnamed unlisted slot');
         assert.strictEqual(got.cache, 'private, no-store', 'an unnamed unlisted slot is not cached shared either');
         got = await frames.checkAccess(owner, 41, fakes({ row: { kept_unlisted: true } }));
         assert.strictEqual(got.cache, 'private, no-store', 'a kept-unlisted stream is not cached shared');

@@ -3,7 +3,8 @@
 // restream site slots"). Against a stand-in OpenRestream (its stream `where` and GET /api/v1/own-machines, OpenRestream
 // #658): off by default and for a slot that is not on OpenRestream; only the slot's owner; 'own' refused until a machine
 // of theirs is ready, and while the slot is live; the choice is written on OpenRestream as the owner; OpenRestream's
-// refusal to go back above 10 places comes out in plain words.
+// refusal to go back above 10 places comes out in plain words. Only where OpenRestream sends the slot's restreams (main's
+// LIVE_RESTREAM_BY, server/openre/restream-by.js, or a slot ingested there): while Live's FFmpeg does, nothing is drawn.
 const assert = require('assert');
 const http = require('http');
 
@@ -12,6 +13,7 @@ const OTHER = 'usr_01J0000000000000000000000X';
 const defs = {
     std_w1: { id: 'std_w1', ref: 'live:managed_stream:901', owner: SUBJECT, where: 'server' },
     std_w3: { id: 'std_w3', ref: 'live:managed_stream:903', owner: OTHER, where: 'server' },
+    std_w4: { id: 'std_w4', ref: 'live:managed_stream:904', owner: SUBJECT, where: 'server' },
 };
 let machines = [];
 let ownOff = false;
@@ -36,6 +38,7 @@ const stub = http.createServer((req, res) => {
             return send(200, { machines: machines.filter((m) => m.owner === req.headers['x-ov-subject']).map(({ owner, ...m }) => m) });
         }
         const m = /^\/api\/v1\/streams\/(std_\w+)$/.exec(req.url);
+        if (m && req.method === 'GET' && defs[m[1]]) return send(200, { stream: view(defs[m[1]]) });
         if (m && req.method === 'PATCH') {
             const d = defs[m[1]];
             const patch = JSON.parse(body);
@@ -51,6 +54,7 @@ const stub = http.createServer((req, res) => {
     await new Promise((r) => stub.listen(0, '127.0.0.1', r));
     const url = `http://127.0.0.1:${stub.address().port}`;
     delete process.env.LIVE_OWN_MACHINES;
+    delete process.env.LIVE_RESTREAM_BY;
     process.env.OPENRE_URL = url;
     process.env.OV_NETWORK_INTERNAL_URL = url;
     process.env.OV_OAUTH_CLIENT_SECRET = 'live-secret';
@@ -62,6 +66,7 @@ const stub = http.createServer((req, res) => {
     await d.prepare("INSERT INTO users (id, username, display_name, password_hash) OVERRIDING SYSTEM VALUE VALUES (801, 'wanda', 'Wanda', 'x'), (802, 'xavi', 'Xavi', 'x')").run();
     await d.prepare(`INSERT INTO linked_accounts (user_id, service, service_user_id, subject_id) VALUES (801, 'network', '81', '${SUBJECT}'), (802, 'network', '82', '${OTHER}')`).run();
     await d.prepare("INSERT INTO managed_streams (id, user_id, title, protocol, stream_key) OVERRIDING SYSTEM VALUE VALUES (901, 801, 'Main', 'rtmp', 'livekey901aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), (902, 801, 'Not on OpenRestream', 'rtmp', 'livekey902aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), (903, 801, 'Someone else''s definition', 'rtmp', 'livekey903aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')").run();
+    await d.prepare("INSERT INTO managed_streams (id, user_id, title, protocol, stream_key, ingest_authority, openre_stream_id) OVERRIDING SYSTEM VALUE VALUES (904, 801, 'Ingested on OpenRestream', 'rtmp', 'livekey904aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'openre', 'std_w4')").run();
 
     const where = require('../server/openre/where');
     const refused = async (p, status, code) => {
@@ -77,6 +82,17 @@ const stub = http.createServer((req, res) => {
     // Only the owner of the slot.
     await refused(where.read(802, 901), 403);
     await refused(where.set(802, 901, 'own'), 403);
+    // Live's own FFmpeg restreams this person (LIVE_RESTREAM_BY=live, the default): 'own' would change nothing, so the
+    // tab is as before and nothing is written, even with a definition of theirs on OpenRestream.
+    calls.length = 0;
+    assert.deepStrictEqual(await where.read(801, 901), { available: false });
+    await refused(where.set(801, 901, 'own'), 409);
+    assert.ok(!calls.some((c) => c.url === '/api/v1/own-machines' || c.method === 'PATCH'), 'Live restreams: OpenRestream is not asked');
+    // A slot ingested on OpenRestream is restreamed there whatever LIVE_RESTREAM_BY says.
+    assert.strictEqual((await where.read(801, 904)).available, true, 'ingested on OpenRestream: the choice applies');
+    // The person is on OpenRestream's one feed (the pilot): the choice applies to their Live-ingested slot.
+    process.env.LIVE_RESTREAM_BY = 'person';
+    await d.prepare("UPDATE users SET restream_by = 'openre' WHERE id = 801").run();
     // A slot not on OpenRestream, or one whose definition is not this person's: nothing changes.
     assert.deepStrictEqual(await where.read(801, 902), { available: false });
     assert.deepStrictEqual(await where.read(801, 903), { available: false });

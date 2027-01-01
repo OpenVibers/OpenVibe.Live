@@ -8,10 +8,15 @@
  * Off until LIVE_OWN_MACHINES is on and OpenRestream is configured; a slot with no OpenRestream definition of this person
  * answers { available: false } and its tab looks exactly as before. Live refuses 'own' with no machine of theirs ready
  * (the outputs would only wait) and any change while the slot is live (OpenRestream does not move a running output yet).
+ * The choice applies only where OpenRestream sends the slot's restreams: a slot ingested there (ingest_authority
+ * 'openre') or a person on OpenRestream's one feed (restream-by.js). While Live's own FFmpeg restreams them
+ * (LIVE_RESTREAM_BY=live, the default) the tab looks as before: 'own' there would change nothing.
  */
 const db = require('../db/database');
 const client = require('./openre-client');
 const { subjectOf } = require('../auth/identity-sync');
+const { authorityOf } = require('./authority');
+const { restreamBy } = require('./restream-by');
 
 const WHERE = Object.freeze(['server', 'own']);
 // OpenVibe.Link's installer and its page that picks the visitor's system (OpenVibe.Link README).
@@ -28,6 +33,7 @@ async function contextOf(userId, managedStreamId) {
     const slot = await db.getManagedStreamById(managedStreamId);
     if (!slot || slot.user_id !== userId) throw new WhereError(403, 'Not your stream slot');
     if (!switchedOn()) return null;
+    if (authorityOf(slot) !== 'openre' && await restreamBy(userId) !== 'openre') return null;
     const subject = await subjectOf(userId);
     if (!subject) return null;
     const stream = slot.openre_stream_id ? await client.getStream(slot.openre_stream_id, { subject }) : await client.streamForSlot(slot.id);

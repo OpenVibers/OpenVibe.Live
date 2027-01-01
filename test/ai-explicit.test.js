@@ -68,7 +68,7 @@ const ok = (m) => { pass++; console.log(`  ✓ ${m}`); };
     assert.match(PLAIN.minor_sexual, /always blocked and reported/);
     assert.match(PLAIN.sex_acts, /never public/);
 
-    // An AI clip with an explicit overview goes private and loses its description.
+    // An AI clip with an explicit overview goes private and loses its AI-written description.
     clips.set(1, { id: 1, auto_generated: true, visibility: 'public' });
     assert.strictEqual(await guardAutoClip({ id: 1, auto_generated: true, visibility: 'public' }, 'close-up footage of sexual acts'), true);
     assert.deepStrictEqual(calls.pop(), ['update', 1, { visibility: 'private', description: '' }]);
@@ -88,11 +88,13 @@ const ok = (m) => { pass++; console.log(`  ✓ ${m}`); };
     clips.set(5, { id: 5, auto_generated: true, visibility: 'private' });
     assert.strictEqual(await guardAutoClip({ id: 5 }, 'explicit adult content'), false);
     assert.deepStrictEqual(calls.map((c) => c[0]), ['get']);
-    // Category 3: even a person's clip is blocked, and Vision gets the operator report record.
+    // Category 3: even a person's clip is blocked, and Vision gets the operator report record. The person's own
+    // description is not sent, so Media keeps it (a wrong flag, as on 'chicken breast recipes the kids will like', must
+    // not lose what they typed).
     reports.length = 0;
-    clips.set(6, { id: 6, auto_generated: false, visibility: 'public' });
+    clips.set(6, { id: 6, auto_generated: false, visibility: 'public', description: 'chicken breast recipes the kids will like' });
     assert.strictEqual(await guardAutoClip({ id: 6 }, 'a naked child runs across the frame'), true);
-    assert.deepStrictEqual(calls.pop(), ['update', 6, { visibility: 'private', description: '' }]);
+    assert.deepStrictEqual(calls.pop(), ['update', 6, { visibility: 'private' }], 'a person\'s description is kept');
     assert.strictEqual(reports.length, 1);
     assert.strictEqual(reports[0].text, 'a naked child runs across the frame');
     // Already private: still reported, nothing rewritten.

@@ -115,10 +115,20 @@ const destinationViewers = async (managedStreamId) => {
 /** Playback descriptor for a session (the SDK caches it 10 s: the FLV proxy asks on every viewer connect). */
 const playback = async (sessionId) => await wrap('playback', () => openre().sessions.playback(sessionId));
 
+/** Live's one feed (OpenRestream POST /api/v1/live-feeds): → { status, feed }. 201 is a new session, 200 one it
+ *  already had for this stream. Errors as the other calls (409 openre.feed_no_destination: no destination is on). */
+async function announceFeed(body, { subject }) {
+    openre();
+    const r = await wrap('live feed', () => sdk.client.request({ service: 'openre', audience: 'openvibe.openre', method: 'POST', path: '/api/v1/live-feeds',
+        json: body, timeoutMs: 15000, headers: { 'X-OV-Subject': subject } }));
+    return { status: r.status, feed: r.data && r.data.feed };
+}
+const endSession = async (sessionId, { subject, reason } = {}) => await wrap('session end', () => openre().sessions.end(sessionId, { subject, reason }));
+
 function manageUrl(streamId) {
     return `${settings().publicUrl}/streams/${encodeURIComponent(streamId || '')}`;
 }
 
 function _reset() { sdk = null; }
 
-module.exports = { enabled, settings, request, streamForSlot, createStreamForSlot, updateStream, rotateKey, getStream, getSession, playback, destinationViewers, NO_DESTINATION_DEFINITION, manageUrl, OpenReError, _reset };
+module.exports = { enabled, settings, request, streamForSlot, createStreamForSlot, updateStream, rotateKey, getStream, getSession, playback, destinationViewers, NO_DESTINATION_DEFINITION, announceFeed, endSession, manageUrl, OpenReError, _reset };
