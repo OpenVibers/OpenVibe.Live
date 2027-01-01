@@ -43,7 +43,6 @@ async function candidates() {
                (SELECT COUNT(*) FROM follows f WHERE f.streamer_id = u.id AND f.created_at >= datetime('now', ?)) AS new_followers,
                (SELECT COUNT(*) FROM follows f WHERE f.streamer_id = u.id) AS followers,
                (SELECT COUNT(*) FROM rundown_segments r WHERE r.user_id = u.id AND r.status = 'live' AND r.said_at >= datetime('now', ?)) AS takes,
-               (SELECT COALESCE(so.overview_short, so.overview) FROM streamer_overviews so WHERE so.user_id = u.id) AS overview,
                (SELECT ${categorySql('ch')} FROM channels ch WHERE ch.user_id = u.id) AS category
         FROM users u JOIN streams s ON s.user_id = u.id
         WHERE s.started_at >= datetime('now', ?) AND ${db.listedSql('s')} AND COALESCE(u.is_banned, 0) = 0
@@ -78,11 +77,16 @@ function scorePick(cands, exclude) {
 async function aiPick(cands, exclude, previous) {
     let llm = null; try { llm = require('../ai/llm'); } catch { return null; }
     if (!llm || !llm.isEnabled() || !llm.withinBudget()) return null;
-    const list = cands.filter(c => !exclude.has(c.username.toLowerCase())).slice(0, 25).map(c => ({
+    const picked = cands.filter(c => !exclude.has(c.username.toLowerCase())).slice(0, 25);
+    // What they stream is the overview the channel page shows (media-proxy/hidden-streams.js overviewShown): none while it
+    // may tell of a stream that is hidden now, or when they hid it, since the headline and reason the AI writes are public.
+    const hidden = require('../media-proxy/hidden-streams');
+    const shown = await Promise.all(picked.map(c => hidden.overviewShown(c.id).then(o => o && (o.overview_short || o.overview), () => null)));
+    const list = picked.map((c, i) => ({
         username: c.username, name: c.display_name || c.username, language: c.language, category: c.category || null,
         last_14d: { sessions: c.sessions, hours: c.hours, peak_viewers: c.peak_viewers, avg_peak_viewers: c.avg_peak, chat_lines: c.chat_lines, new_followers: c.new_followers, rundown_takes: c.takes },
         followers: c.followers, last_live: c.last_live_at,
-        about: String(c.overview || c.bio || '').replace(/\s+/g, ' ').slice(0, 220) || null,
+        about: String(shown[i] || c.bio || '').replace(/\s+/g, ' ').slice(0, 220) || null,
     }));
     if (!list.length) return null;
     // The picking rules are OpenVibe.AI's versioned template live.home.star (WS-O task 2); Live sends the numbers.

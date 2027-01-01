@@ -1189,6 +1189,13 @@ function logout() {
     document.cookie = 'ov_token=;Max-Age=0;path=/';
     localStorage.removeItem('token');
     localStorage.removeItem('ov_token');
+    // Chat's copies of the rooms (chat.js 'ovchat:v1:<who>:<room>'), a moderator's held lines among them, go too:
+    // the next person at this browser could read them in devtools. Read again from Chat after sign-in.
+    try {
+        const keys = [];
+        for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith('ovchat:v1:')) keys.push(k); }
+        keys.forEach((k) => localStorage.removeItem(k));
+    } catch { /* storage refused: nothing kept to clear */ }
     currentUser = null;
     onAuthChange();
     if (typeof destroyCall === 'function') destroyCall();
