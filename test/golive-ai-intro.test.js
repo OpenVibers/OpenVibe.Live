@@ -242,7 +242,8 @@ async function client() {
     }
     // Where channelKnown comes from: the real _wsLoadManagedStreams, its channel read failing and answering.
     for (const [channelAnswer, known] of [[() => Promise.reject(new Error('500')), false], [() => Promise.resolve({ ai_derivation_enabled: 0 }), true]]) {
-        const ctx = { _wsState: {}, api: (url) => (url === '/streams/channel' ? channelAnswer() : Promise.resolve({ managed_streams: [] })) };
+        // document: the load also shows or hides the Raid button (LIVE_RAID), which is not on this page.
+        const ctx = { _wsState: {}, document: { getElementById: () => null }, api: (url) => (url === '/streams/channel' ? channelAnswer() : Promise.resolve({ managed_streams: [] })) };
         vm.createContext(ctx);
         vm.runInContext(`${slice('async function _wsLoadManagedStreams()', 'const _WS_VIS_NAME')}; this.load = _wsLoadManagedStreams;`, ctx);
         await ctx.load();

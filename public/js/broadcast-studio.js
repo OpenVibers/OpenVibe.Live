@@ -1269,6 +1269,7 @@
             el('h3', { id: 'bcs-confirm-t', text: 'End your stream?' }),
             el('p', { id: 'bcs-confirm-d', text: 'Viewers will see it end. Restreams stop too, and the recording goes to your VODs.' }),
             el('div', { class: 'bcs-confirm-acts' }, keep,
+                typeof _wsState !== 'undefined' && _wsState.raidOffered && el('button', { type: 'button', class: 'bcs-chip', onclick: () => { closeConfirm(); openRaidSheet(); } }, 'Raid'),
                 el('button', { type: 'button', class: 'bcs-end', onclick: () => { closeConfirm(); stopBroadcast(); } }, 'End stream')));
         st.confirm = el('div', { class: 'bcs-sheet-wrap bcs-center', onclick: (e) => { if (e.target === st.confirm) closeConfirm(); } }, box);
         document.body.append(st.confirm);

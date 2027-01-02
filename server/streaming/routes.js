@@ -755,6 +755,7 @@ async function channelPage(req, res) {
             aiClipsOffset,
             aiClipsHasMore: aiClipsOffset + aiClips.length < aiClipsTotal,
             ...(botEmbed !== undefined ? { bot_embed: botEmbed } : {}),
+            ...require('../raid/routes').raidsOf(liveStreams),   // a raid counting here: the page loads its bar (LIVE_RAID)
             // The player's buttons are the shared player's for this viewer (LIVE_SHARED_PLAYER, off by default)
             ...(await require('./shared-player').sharedPlayerFor(req.user) ? { shared_player: true } : {}),
         });
@@ -1027,6 +1028,12 @@ router.put('/channel', requireAuth, async (req, res) => {
         // Whether OpenVibe's AI may make Moments from this channel's streams (roadmap 33.7).
         if (hasOwn(req.body, 'ai_derivation_enabled')) {
             fields.ai_derivation_enabled = cleanBooleanFlag(req.body.ai_derivation_enabled) ? 1 : 0;
+        }
+        // Who may raid this channel (server/raid/routes.js): everyone, people it follows, or nobody.
+        if (hasOwn(req.body, 'raids_from')) {
+            const r = String(req.body.raids_from || '');
+            if (!['everyone', 'follows', 'nobody'].includes(r)) return res.status(400).json({ error: 'Invalid channel settings' });
+            fields.raids_from = r;
         }
         // Chat/stream language: 'auto' (detect from bio) or an ISO code from i18n.LANG_NAMES.
         if (hasOwn(req.body, 'chat_language')) {
@@ -2188,7 +2195,7 @@ router.get('/managed', requireAuth, async (req, res) => {
         // An account with no limit answers limit null and unlimited true (JSON has no Infinity).
         // chat_moments_offered: the server's LIVE_CHAT_MOMENTS switch; Go live shows the slot's own switch only with it on.
         res.json({ managed_streams: managed.map(openreAuthority.serializeSlot), limit: Number.isFinite(limit) ? limit : null, unlimited: !Number.isFinite(limit), chat_moments_offered: require('../ai/chat-moments').serverOn(),
-            everybody_plays_offered: require('../polls/routes').on() });
+            everybody_plays_offered: require('../polls/routes').on(), raid_offered: require('../raid/routes').on() });
     } catch (err) {
         console.error('[ManagedStreams] List error:', err.message);
         res.status(500).json({ error: 'Failed to list managed streams' });

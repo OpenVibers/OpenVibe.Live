@@ -678,6 +678,10 @@ WantedBy=multi-user.target</code>
                             <button class="bc-ctrl-btn bc-ctrl-btn-danger" id="bc-toggle-stream" onclick="stopBroadcast()">
                                 <i class="fa-solid fa-stop"></i> Stop Stream
                             </button>
+                            <!-- Raid: take everybody to the next stream (LIVE_RAID; shown by broadcast-workspace.js when the server offers it). -->
+                            <button class="bc-ctrl-btn" id="bc-btn-raid" type="button" onclick="openRaidSheet()" style="display:none">
+                                <i class="fa-solid fa-people-arrows"></i> Raid
+                            </button>
                             <button class="bc-ctrl-btn" id="bc-btn-mic-mute" onclick="bcStudio.toggleMic()" aria-pressed="false" style="display:none">
                                 <i class="fa-solid fa-microphone"></i> Mute
                             </button>
