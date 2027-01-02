@@ -519,6 +519,23 @@ function _rdEpisodeWidth(root, segments) {
         const top = parseFloat(getComputedStyle(side).top) || 0;
         side.classList.toggle('rd-ep-side-sticky', side.getBoundingClientRect().height <= window.innerHeight - top - 16);
     };
+    // Each width hides one copy of a topic link (a take's chip when wide, the side's list when compact). Focus on the
+    // copy now hidden goes to the same link still shown; crossing back returns it to the link it came from.
+    const shown = el => el.getClientRects().length > 0;
+    let handed = null;
+    const keepFocus = (focus) => {
+        if (shown(focus)) {
+            if (focus !== document.activeElement) focus.focus({ preventScroll: true });
+            return;
+        }
+        const href = focus.getAttribute('href');
+        const same = href ? [...article.querySelectorAll('a[href]')].filter(a => a !== focus && a.getAttribute('href') === href && shown(a)) : [];
+        const to = handed && handed.to === focus && same.includes(handed.from) ? handed.from : same[0];
+        handed = null;
+        if (!to) return;
+        to.focus({ preventScroll: true });
+        handed = { from: focus, to };
+    };
     const layout = () => {
         const wide = query.matches && (actions?.children.length || chosen.length || more || side.querySelector('.rd-ep-topics'));
         const was = article.classList.contains('rd-ep-wide');
@@ -533,7 +550,7 @@ function _rdEpisodeWidth(root, segments) {
             }
             best.hidden = !wide || !chosen.length;
             takes.hidden = !!wide && chosen.length > 0 && !takes.querySelector('.rd-take');
-            if (focus && focus !== document.activeElement && article.contains(focus)) focus.focus({ preventScroll: true });
+            if (focus && article.contains(focus)) keepFocus(focus);
         }
         sticky();
     };

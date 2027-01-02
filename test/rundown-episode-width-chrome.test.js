@@ -70,6 +70,18 @@ function snap(){
         more:page.querySelectorAll('.rd-episode').length, watch:rect(watch),ask:rect(ask),picture:rect(picture),pictureLoaded:picture?.naturalWidth||0,bar:rect(bar),watchHit:hit(watch),askHit:hit(ask),quoteStamp:quoteStamp?.getClientRects().length?quoteStamp.textContent:null,watchCount:page.querySelectorAll('.rd-actions .rd-watch').length,askCount:page.querySelectorAll('.rd-actions .ovk-ask').length,
         overflow:document.documentElement.scrollWidth>innerWidth+1,reads:[...reads],cls:shifts.reduce((a,b)=>a+b,0),sticky:side&&getComputedStyle(side).position};
 }
+// topic-focus: each width hides one copy of a topic link; focus on it goes to the copy still shown, and back again.
+async function topicFocus(p,label){
+    const at=()=>p.evaluate("(()=>{const a=document.activeElement,side=a.closest('.rd-ep-side');return {href:a.getAttribute('href'),take:a.closest('.rd-take')?.id||null,side:!!side,topics:!!a.closest('.rd-ep-topics'),rects:a.getClientRects().length};})()");
+    const resize=async(width,height,wide)=>{await p.send('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});await h.eventually(async()=>{assert.equal(await p.evaluate('innerWidth+\'x\'+innerHeight'),width+'x'+height);assert.equal((await p.evaluate('('+snap.toString()+')()')).actionsSide,wide);});};
+    for(const id of ['rd-take-1','rd-take-3']){
+        const chip=`document.querySelector('#${id} .rd-card-top a.rd-chip')`;
+        await p.evaluate(chip+'.focus()');assert.deepEqual(await at(),{href:'/rundown/t/gardens',take:id,side:false,topics:false,rects:1},label+' '+id+' focused');
+        await resize(1079,901,false);assert.ok(await p.evaluate(chip+'===document.activeElement'),label+' '+id+': 1079 unchanged keeps the same link');
+        await resize(1080,900,true);assert.deepEqual(await at(),{href:'/rundown/t/gardens',take:null,side:true,topics:true,rects:1},label+' '+id+': wide hands focus to the shown Gardens link');
+        await resize(1079,900,false);assert.ok(await p.evaluate(chip+'===document.activeElement'),label+' '+id+': crossing back returns to the take');assert.equal((await at()).rects,1);
+    }
+}
 (async()=>{
  await new Promise(r=>server.listen(0,'127.0.0.1',r));const base='http://127.0.0.1:'+server.address().port;
  const tmpDir=fs.mkdtempSync(path.join(os.tmpdir(),'ov-rd-width-'));const browser=await h.launch({tmpDir,args:localChromeArgs});
@@ -92,6 +104,7 @@ function snap(){
     // Never activate a watch or agent control. The alternate route shares the same renderer, with no previous cards.
     await p.evaluate("stopRundownPage();loadRundownPage(['rundown','e','43'])");let q=await p.evaluate('('+snap.toString()+')()');assert.equal(q.title,'Short episode');assert.deepEqual(q.takes,[]);assert.equal(q.more,0);assert.equal(q.askCount,1);assert.equal(q.watchCount,0);if(width>=1080){await h.eventually(async()=>assert.equal((await p.evaluate('('+snap.toString()+')()')).sticky,'sticky'));await p.evaluate('window.scrollTo(0,500)');await p.evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');const stuck=await p.evaluate('('+snap.toString()+')()');assert.ok(stuck.side.y>=stuck.bar.bottom+15&&stuck.side.y<stuck.bar.bottom+18,'sticky side stays below the actual bar');await p.evaluate('window.scrollTo(0,0)');}
     await p.evaluate("stopRundownPage();loadRundownPage(['rundown','e','41'])");q=await p.evaluate('('+snap.toString()+')()');assert.equal(q.takes.length,5);assert.equal(q.askCount,1);assert.equal(q.overflow,false);assert.deepEqual(q.reads,['/rundown/e/41','/rundown/e/43','/rundown/e/41']);
+    if(width===1079)await topicFocus(p,label);
     if(width===1080){await p.send('Emulation.setDeviceMetricsOverride',{width:1079,height:900,deviceScaleFactor:1,mobile:false});await h.eventually(async()=>assert.equal((await p.evaluate('('+snap.toString()+')()')).actionsSide,false));await p.send('Emulation.setDeviceMetricsOverride',{width:1081,height:900,deviceScaleFactor:1,mobile:false});await h.eventually(async()=>assert.equal((await p.evaluate('('+snap.toString()+')()')).actionsSide,true));}
     n++;
    }catch(e){wrong++;console.error('FAIL',label,e.message);}finally{await p.close();}
