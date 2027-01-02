@@ -4122,6 +4122,15 @@ body.bc-studio-on .gl-go-bar { display: none !important; }
     display: flex; flex-direction: column; align-items: flex-start; gap: 10px; pointer-events: none; }
 .bcs-test-foot .bcs-test-go { pointer-events: auto; }
 .bcs-test-note { margin: 0; padding: 8px 14px; width: fit-content; max-width: 100%; border-radius: 14px; background: rgba(8, 12, 20, .72); color: #fff; font-size: .86rem; font-weight: 650; pointer-events: none; }
+/* No live camera in the test: a card over the black picture, in the theme's colours. */
+.bcs-test-none { position: fixed; left: 50%; top: 42%; transform: translate(-50%, -50%); z-index: 1221; box-sizing: border-box; width: min(320px, calc(100vw - 132px));
+    display: grid; justify-items: center; gap: 6px; padding: 16px 18px; border: 1px solid var(--border); border-radius: var(--radius, 14px);
+    background: var(--bg-card); color: var(--text-primary); text-align: center; pointer-events: none; }
+.bcs-test-none[hidden] { display: none; }
+.bcs-test-none i { font-size: 1.5rem; color: var(--text-muted); }
+.bcs-test-none b { font-size: 1rem; font-weight: 800; }
+.bcs-test-none-why { font-size: .88rem; color: var(--text-secondary); overflow-wrap: anywhere; }
+.bcs-test.is-going .bcs-test-none { display: none; }
 .bcs-test-go { display: inline-flex; align-items: center; gap: 10px; min-height: 52px; padding: 0 22px; border: 0; border-radius: 999px; cursor: pointer;
     font: inherit; font-size: 1rem; font-weight: 800; color: #fff; background: var(--live-red-fill, #dc2626);
     box-shadow: 0 10px 28px -10px rgba(220, 38, 38, .8), inset 0 1px 0 rgba(255, 255, 255, .18);
