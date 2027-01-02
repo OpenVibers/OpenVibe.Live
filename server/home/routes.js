@@ -538,9 +538,10 @@ router.get('/featured', async (req, res) => {
         } else if (pick.protocol === 'webrtc') {
             // 2027-01-01: a browser stream's live picture is its room on Live's own SFU, watched through the viewer socket
             // the channel page and the picture-in-picture use, with their rules (stream-gate, bans, labels on the card).
-            // Only while a producer there sends: an OpenRestream stream's picture is not in Live's room.
+            // Only while a video producer there sends (sound alone is no picture, #2367 review): an OpenRestream stream's
+            // picture is not in Live's room.
             let ready = false;
-            try { ready = require('../streaming/offers').readyOnLive(require('../streaming/webrtc-sfu'), pick.id); } catch { /* no SFU */ }
+            try { ready = require('../streaming/offers').videoReadyOnLive(require('../streaming/webrtc-sfu'), pick.id); } catch { /* no SFU */ }
             stream.endpoint = ready ? { webrtc: true } : null;
         } else stream.endpoint = null;
         let moment = null;

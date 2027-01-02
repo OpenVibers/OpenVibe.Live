@@ -316,6 +316,13 @@
                     viewer = window.ovWebrtcViewer.open({ streamId: s.id, alive: () => !signal.aborted && (gate.started || !scope.signal.aborted), onDrop: fail, onTrackEnded: fail });
                     const stream = await viewer.ready;
                     if (!stream) return;
+                    // #2367 review: a room that gave only sound (its camera went between the poll and the press) has no
+                    // frame to wait for; said at once, not after the 10 s wait and four retries under a pressed button.
+                    if (!stream.getVideoTracks().length) {
+                        const err = new Error('webrtc: sound alone, no picture');
+                        err.permanent = err.noPicture = true;
+                        throw err;
+                    }
                     media.appendChild(video);
                     video.srcObject = stream;
                     video.play().then(() => gate.played(), fail);
@@ -1234,6 +1241,16 @@
             else p = playFrames(s, media);
         } catch (err) {
             if (signal.aborted) return;
+            // #2367 review: the room has no picture after all. The card forgets it (the next poll names it again once a
+            // camera sends), the live picture goes off and the button with it, unless a playlist is left to offer.
+            if (err?.noPicture && st.current === s) {
+                s.endpoint = null;
+                destroyPlayer();
+                st.peek = '';
+                syncPeek();
+                st.player = playFrames(s, media);
+                return;
+            }
             // 12-21 review: a failure before the first frame (a playlist not written yet, a dropped request) is retried
             // like a failure during playback; only a browser that cannot play the kind at all keeps the frames for good.
             // Any cancellation (destroyPlayer) clears the retry timer.

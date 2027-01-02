@@ -4,7 +4,7 @@
 //     (VP8/VP9 or sound alone over WebRTC, a MediaRecorder upload) or a private one names nothing, so no card, hover
 //     preview or other reader asks Media for a 404. What Live's recorder already knows decides; no request per card.
 //   - GET /api/home/featured says when the stream's picture is in Live's own room (endpoint.webrtc), the way the card
-//     then watches it; an OpenRestream stream or a room with nobody sending says nothing.
+//     then watches it; an OpenRestream stream, a room with nobody sending or one that sends sound alone says nothing.
 // The real route, recorder and preview code with stream, SFU and Media fixtures; no network beyond loopback.
 const assert = require('node:assert/strict');
 const express = require('express');
@@ -74,6 +74,18 @@ const featured = require('../server/home/routes');
         recorder.activeRecordings.set(10, { vodId: 50, container: 'mp4', visibility: 'public' });
         s = await get();
         assert.match(s.preview_url, /\/v\/50\/dvr\.m3u8$/, 'an H.264 stream keeps its playlist, the second choice');
+
+        // audio-only (#2367 review): a connected microphone alone is no picture; the card keeps its still, no Preview.
+        const sound = { ...sending, id: 'a1', kind: 'audio' };
+        producers = [sound];
+        s = await get();
+        assert.equal(s.endpoint, null, 'sound alone in the room: no WebRTC picture to offer');
+        producers = [sound, { ...sending, paused: true }];
+        s = await get();
+        assert.equal(s.endpoint, null, 'sound and a paused camera: still no picture');
+        producers = [sound, sending];
+        s = await get();
+        assert.deepEqual(s.endpoint, { webrtc: true }, 'the camera sends too: the card may watch the room');
 
         producers = [{ ...sending, iceState: 'disconnected' }];
         s = await get();

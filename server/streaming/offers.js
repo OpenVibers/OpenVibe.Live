@@ -75,6 +75,15 @@ function readyOnLive(sfu, id) {
     catch { return false; }
 }
 
+// 2027-01-01 (#2367 review): a picture to show, not only a stream to hear. A room whose only ready producer is sound
+// (a browser that sends its microphone alone, or a camera not connected yet) plays no frame, so the home card offers
+// its still, not a Preview that stays pressed over a black picture.
+function videoReadyOnLive(sfu, id) {
+    if (!sfu || sfu.ready !== true) return false;
+    try { return sfu.getProducers(`stream-${id}`).some((p) => p?.kind === 'video' && producerReady(p)); }
+    catch { return false; }
+}
+
 // The media codecs a stream's ready producers actually carry, in the contract's known names
 // (streaming.offer@1 `codecs`), so a player can pick an offer by device support. Retransmission
 // and FEC auxiliaries (rtx/red/ulpfec) are not media codecs and are ignored; any other codec we
@@ -168,4 +177,4 @@ function createPlaybackProjection({ db, sfu, contracts }) {
     };
 }
 
-module.exports = { endpointFor, flvPath, jsmpegWsUrl, createPlaybackProjection, selectPlaybackProducers, readyOnLive };
+module.exports = { endpointFor, flvPath, jsmpegWsUrl, createPlaybackProjection, selectPlaybackProducers, readyOnLive, videoReadyOnLive };
