@@ -435,6 +435,33 @@ and the channel page at 390 and 1280 px, light and dark, by keyboard, with what 
 once OpenRestream counts anons; channel → studio and studio → channel by SPA navigation) and
 `test/poll-overlay-chrome.test.js` (the overlay at 1920 × 1080 and 1280 × 720, its motion, its 15 s and its reads).
 
+## Captions on the other platforms
+
+Off unless `LIVE_CAPTIONS_OUT=1` (with OpenRestream configured, and `OPENRE_CAPTIONS` on there). The final caption
+lines Live's own viewers get (browser voices and server captions, with `LIVE_CAPTIONS=1`) go on to the stream's
+OpenRestream session, `PUT /api/v1/sessions/:id/captions`, as the streamer (`server/openre/captions-out.js`).
+OpenRestream keeps them a minute and puts them on each place whose captions are on there (Twitch and YouTube in the
+video, YouTube's caption address by HTTP; OpenRestream's docs/captions.md).
+
+- **What is sent:** `{ at, text, lang }` for each final line, once. `at` is when it was said; `lang` is the language
+  the engine heard, or the channel's language when it does not say (browser voices never do). Partial lines are not
+  sent.
+- **When:** lines wait up to a second and go 20 at a time, one request per stream at a time. A request that fails or
+  takes more than 3 seconds is not sent again, and the stream waits 5 seconds before the next one.
+- **Nothing is sent** for a stream without an OpenRestream session (the feed Live hands over, or OBS through
+  OpenRestream), or while the streamer has captions off in the studio: switching them off drops what waits, with any
+  engine (the studio sends the stop for browser voices and on-device captions too). A stream found without a session
+  is looked up again at its next line, so lines said once the session is there go out, those said while the lookup
+  that found nothing still waits too: only the lines that waited for it are dropped.
+- **Never in the way:** the viewers get each line before it is queued, and a slow or failing OpenRestream never
+  touches the stream or Live's own captions. The words are never logged; a failure logs its status once.
+- **Grant:** Live's client needs `openre.session.captions` on audience `openvibe.openre` in Network's registry. It is
+  asked for here, not added by this change: without it OpenRestream answers 403 and only the log says so.
+
+Tests: `test/captions-out.test.js` (the batches, the times and languages, no session, a session found after a miss,
+the feed attaching during the lookup, captions off, browser voices switched off before their batch, a failure, a hanging OpenRestream under the broadcast
+socket, and the real client against a fake OpenRestream).
+
 ## Tests
 
 - `test/openre-hold-rtmp.test.js`: the real RTMP server and a real RTMP publisher: killed without a goodbye (held, not
