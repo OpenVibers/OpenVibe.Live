@@ -309,15 +309,7 @@
         } catch {}
     };
 
-    // Re-show the on-page chat immediately when this popout is closed
-    // (the opener's setInterval poll is the fallback for this).
-    window.addEventListener('beforeunload', function() {
-        if (!window.opener) return;
-        try {
-            window.opener.document.querySelectorAll('.chat-popped-out')
-                .forEach(function(el) { el.classList.remove('chat-popped-out'); });
-        } catch {}
-    });
+    // Reload and navigation are not closes. The opener restores its chat when the window's closed flag is true.
 
     function initPopoutChat() {
         // Keep the input-area TTS button state in sync with the shared settings.
