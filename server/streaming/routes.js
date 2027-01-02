@@ -2104,7 +2104,7 @@ router.get('/managed/:managedStreamId/profile', requireAuth, async (req, res) =>
         const rtmpHost = config.rtmp.host || (() => {
             try { return new URL(config.baseUrl).hostname; } catch { return req.hostname; }
         })();
-        const rtmpUrl = `rtmp://${rtmpHost}:${config.rtmp.port}/live`;
+        const rtmpUrl = `rtmp://${rtmpHost}:${config.rtmp.publicPort}/live`;
 
         const body = {
             managed_stream: msPublic,
@@ -3304,7 +3304,7 @@ router.get('/:id/endpoint', requireAuth, async (req, res) => {
                 try { return new URL(config.baseUrl).hostname; } catch { return hostname; }
             })();
             // Standard port stays implicit → rtmp://ingest.openvibe.live/live
-            const rtmpPortSuffix = config.rtmp.port === 1935 ? '' : `:${config.rtmp.port}`;
+            const rtmpPortSuffix = config.rtmp.publicPort === 1935 ? '' : `:${config.rtmp.publicPort}`;
             endpoint = {
                 rtmpUrl: `rtmp://${rtmpHost}${rtmpPortSuffix}/live`,
                 streamKey: msKey,

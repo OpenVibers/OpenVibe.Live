@@ -69,7 +69,12 @@ window.look = (sel = '#a') => {
     const targets = [...card.querySelectorAll('button, input')].filter((e) => e.offsetParent);
     const rects = [card, ...targets].map((e) => e.getBoundingClientRect());
     return { sw: document.documentElement.scrollWidth, out: rects.filter((x) => x.right > innerWidth + 0.5 || x.left < -0.5).length,
-        small: targets.filter((e) => { const r = e.getBoundingClientRect(); return r.height < 43.5 || r.width < 43.5; }).map((e) => e.className + ':' + e.textContent),
+        // What a finger hits: the box, and for the switch the room its ::after adds around the pill.
+        small: targets.filter((e) => { const r = e.getBoundingClientRect(), p = getComputedStyle(e, '::after'), add = (a, b) => (p.content !== 'none' && p.position === 'absolute' ? -parseFloat(p[a]) - parseFloat(p[b]) : 0); return r.height + add('top', 'bottom') < 43.5 || r.width + add('left', 'right') < 43.5; }).map((e) => e.className + ':' + e.textContent),
+        // Width, height, the knob's vertical centre, and its nearer side gap (4 = 1 px border + 3 px inset in both states;
+        // less is a knob past the pill). Its slide is finished first, so the look is where it stops.
+        pill: [...card.querySelectorAll('[role=switch]')].map((e) => { e.firstElementChild.getAnimations().forEach((a) => a.finish()); const r = e.getBoundingClientRect(), k = e.firstElementChild.getBoundingClientRect(); return [r.width, r.height, Math.round((k.top + k.height / 2 - r.top - r.height / 2) * 10) / 10, Math.round(Math.min(k.left - r.left, r.right - k.right) * 10) / 10]; }),
+        squeezed: [...card.querySelectorAll('.rs-ao-now > i, .rs-ao-empty > i, .rs-ao-places li > i')].filter((e) => e.offsetWidth !== 16).length,
         native: card.querySelectorAll('input[type=checkbox], input[type=radio], select').length, icons: card.querySelectorAll('[data-ov-icon]').length,
         fg: getComputedStyle(card).color, bg: getComputedStyle(document.body).backgroundColor, coarse: matchMedia('(pointer: coarse)').matches };
 };
@@ -105,6 +110,8 @@ const json = async (p, expr) => JSON.parse(await p.evaluate(`JSON.stringify(${ex
             const fit = (l, what) => {
                 assert.ok(l.sw <= w && l.out === 0, `${at} ${what}: inside the screen (${l.sw}, ${l.out} out)`);
                 if (l.coarse) assert.deepStrictEqual(l.small, [], `${at} ${what}: 44 px targets on touch`);
+                for (const p of l.pill) assert.deepStrictEqual(p, [48, 28, 0, 4], `${at} ${what}: the switch is a pill with its knob in the middle, inside it on or off`);
+                assert.strictEqual(l.squeezed, 0, `${at} ${what}: long words squeeze no glyph`);
                 assert.strictEqual(l.native, 0, `${at} ${what}: no native checkbox or select`);
                 assert.ok(l.icons > 0, `${at} ${what}: our icons`);
                 assert.notStrictEqual(l.fg, l.bg, `${at} ${what}: the words are not the page's colour`);

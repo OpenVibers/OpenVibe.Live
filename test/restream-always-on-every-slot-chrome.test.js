@@ -55,7 +55,8 @@ window.look = () => {
     const targets = [...card.querySelectorAll('button, input')].filter((e) => e.offsetParent);
     const rects = [card, ...targets].map((e) => e.getBoundingClientRect());
     return { sw: document.documentElement.scrollWidth, out: rects.filter((x) => x.right > innerWidth + 0.5 || x.left < -0.5).length,
-        small: targets.filter((e) => { const r = e.getBoundingClientRect(); return r.height < 43.5 || r.width < 43.5; }).map((e) => e.className + ':' + e.textContent),
+        // What a finger hits: the box, and for the switch the room its ::after adds around the pill.
+        small: targets.filter((e) => { const r = e.getBoundingClientRect(), p = getComputedStyle(e, '::after'), add = (a, b) => (p.content !== 'none' && p.position === 'absolute' ? -parseFloat(p[a]) - parseFloat(p[b]) : 0); return r.height + add('top', 'bottom') < 43.5 || r.width + add('left', 'right') < 43.5; }).map((e) => e.className + ':' + e.textContent),
         native: card.querySelectorAll('input[type=checkbox], input[type=radio], select').length,
         fg: getComputedStyle(card).color, bg: getComputedStyle(document.body).backgroundColor, coarse: matchMedia('(pointer: coarse)').matches,
         sw_on: card.querySelector('[role=switch]').getAttribute('aria-checked'), now: (card.querySelector('.rs-ao-now') || {}).textContent || '',

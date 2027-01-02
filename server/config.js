@@ -175,6 +175,8 @@ function buildConfig(registryValues) {
         openvibeToolsInternalUrl: openvibeToolsEntry.value || DEFAULTS.OV_NETWORK_INTERNAL_URL,
         rtmp: {
             port: parseInt(process.env.RTMP_PORT || '1935', 10),
+            // What streamers are told to send to: another port than Live's own once OpenRestream's door holds 1935 (docs/media-plane.md).
+            publicPort: parseInt(process.env.RTMP_PUBLIC_PORT || process.env.RTMP_PORT || '1935', 10),
             chunkSize: parseInt(process.env.RTMP_CHUNK_SIZE || '60000', 10),
             host: normalizeRtmpHost(process.env.RTMP_HOST || rtmpEntry.value || DEFAULTS.RTMP_HOST),
         },
