@@ -545,7 +545,7 @@ function _wsRenderPanel() {
             ` : `
             ${_glAppPickHTML(method)}
             ${liveSessionId ? '' : '<section class="gl-ai-intro" id="gl-ai-intro" aria-labelledby="gl-ai-intro-title" hidden></section>'}
-            <div class="gl-wait" id="bc-ws-golive-section"${liveSessionId ? ' style="display:none"' : ''}>
+            <div class="gl-wait" id="bc-ws-golive-section" aria-live="polite"${liveSessionId ? ' style="display:none"' : ''}>
                 <span class="gl-wait-dot" aria-hidden="true"></span>
                 <div>
                     <b>Waiting for your ${method === 'rtmp' ? 'streaming app' : method === 'whip' ? 'WHIP encoder' : 'encoder'}…</b>
@@ -1076,6 +1076,8 @@ function _wsRenderPanel() {
 
     _glSyncSummaries();
     _glPreviewWatch();
+    // An app's slot, waiting: the line says why OBS was refused, if it was (obs-refused.js).
+    if (!isBrowser && !liveSessionId && window.ObsRefused) ObsRefused.watch(document.getElementById('bc-ws-golive-section'), ms.id);
     ['bc-ws-resolution', 'bc-ws-fps', 'bc-ws-bitrate'].forEach((id) => document.getElementById(id)?.addEventListener('change', _glQSync));
     _glAutoTitleLoad(ms);
     _glBotPicks(ms);
