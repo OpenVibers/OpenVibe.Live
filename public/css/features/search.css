@@ -32,9 +32,17 @@
 .ls-facets { display: flex; flex-direction: column; gap: 8px; margin: 0 0 8px; }
 .ls-facet { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 0.8rem; color: var(--text-muted); }
 .ls-facet-label { margin-right: 2px; }
-.ls-facet button { padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); background: transparent; color: var(--text-secondary); font: inherit; cursor: pointer; overflow-wrap: anywhere; max-width: 100%; }
+.ls-facet button { display: inline-flex; align-items: center; min-height: 32px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--border); background: transparent; color: var(--text-secondary); font: inherit; cursor: pointer; overflow-wrap: anywhere; max-width: 100%; }
 .ls-facet button[aria-pressed="true"] { border-color: var(--accent); color: var(--text-primary); background: var(--bg-tertiary); }
 .ls-facet button .ls-count { color: var(--text-muted); margin-left: 4px; }
+.ls-more { min-height: 44px; padding-inline: 20px; }
+/* On a phone each filter is one line that swipes sideways, at a finger's height (they were 27 px high, on five lines). */
+@media (max-width: 640px), (pointer: coarse) {
+    .ls-facet { flex-wrap: nowrap; gap: 8px; margin-inline: -16px; padding-inline: 16px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+    .ls-facet::-webkit-scrollbar { display: none; }
+    .ls-facet > * { flex: none; }
+    .ls-facet button { min-height: 44px; padding: 0 14px; max-width: none; white-space: nowrap; }
+}
 
 
 /* Without JavaScript (the server inlines this fragment for a direct visit): what needs it, and where to go instead. */

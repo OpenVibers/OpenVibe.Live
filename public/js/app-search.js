@@ -66,7 +66,9 @@
         for (const group of box.querySelectorAll('.ls-facet')) {
             const key = group.dataset.lsFacet;
             const rows = ((facets && facets[key]) || []).slice();
-            if (state[key] && !rows.some((r) => r.value === state[key])) rows.unshift({ value: state[key], count: null });
+            // The chosen one stands first: on a phone the line swipes, and it must be in sight to be taken off again.
+            const at = state[key] ? rows.findIndex((r) => r.value === state[key]) : -1;
+            if (state[key]) rows.unshift(at < 0 ? { value: state[key], count: null } : rows.splice(at, 1)[0]);
             group.replaceChildren();
             if (!rows.length || (rows.length === 1 && !state[key])) continue;   // one value narrows nothing
             any = true;
