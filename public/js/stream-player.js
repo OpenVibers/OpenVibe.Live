@@ -744,12 +744,12 @@ let dvrState = {
     linkSeekLiveProbeAt: 0, // when history was last re-read while waiting for a future shared moment to enter the stream
 };
 
-function loadExternalScriptOnce(src) {
+function loadExternalScriptOnce(src, ready) {
     if (!src) return Promise.reject(new Error('Missing script URL'));
     if (externalScriptPromises.has(src)) return externalScriptPromises.get(src);
 
-    const promise = new Promise((resolve, reject) => {
-        const key = encodeURIComponent(src);
+    const key = encodeURIComponent(src);
+    const request = new Promise((resolve, reject) => {
         const existing = document.querySelector(`script[data-external-src="${key}"]`);
         if (existing) {
             if (existing.dataset.loaded === 'true') {
@@ -757,7 +757,7 @@ function loadExternalScriptOnce(src) {
                 return;
             }
             existing.addEventListener('load', () => resolve(), { once: true });
-            existing.addEventListener('error', () => reject(new Error(`Failed to load ${src}`)), { once: true });
+            existing.addEventListener('error', () => { existing.remove(); reject(new Error(`Failed to load ${src}`)); }, { once: true });
             return;
         }
 
@@ -769,9 +769,16 @@ function loadExternalScriptOnce(src) {
             script.dataset.loaded = 'true';
             resolve();
         };
-        script.onerror = () => reject(new Error(`Failed to load ${src}`));
+        // Forget the failed element with its promise: a retry cannot wait on an already-fired error.
+        script.onerror = () => { script.remove(); reject(new Error(`Failed to load ${src}`)); };
         document.head.appendChild(script);
-    }).catch((err) => {
+    });
+    // A caller that needs an export may reject an empty download. A failed or empty load forgets its tag as well as
+    // the promise: a dead tag left behind would take a retry's listeners and never answer it.
+    const promise = (ready ? request.then(() => {
+        if (!ready()) throw new Error(`Incomplete script load: ${src}`);
+    }) : request).catch((err) => {
+        document.querySelector(`script[data-external-src="${key}"]`)?.remove();
         externalScriptPromises.delete(src);
         throw err;
     });
@@ -1778,7 +1785,7 @@ async function initWebRTC(stream, options = {}) {
             for (let i = 0; i < 4 && before !== null; i++) {
                 await new Promise((r) => setTimeout(r, 250));
                 const n = await _arrivedCount(transport);
-                arriving = n !== null && n > before;
+                arriving = n === null ? null : n > before;
                 if (arriving || n === null) break;
             }
             if (!player || _myGen !== _playerGen || _viewerIntentionalClose || player._sfuRecvTransport !== transport) return;   // replaced meanwhile

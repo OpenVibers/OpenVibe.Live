@@ -46,7 +46,9 @@ for (const s of named) {
 const FILES = ['public/css/features/home.css', 'public/css/home-fx.css', 'public/css/home-tour.css', 'public/css/i18n-star.css',
     'node_modules/openvibe-shared/ov-app-row.css', 'node_modules/openvibe-shared/ov-icons.css', 'public/css/style.css'];
 const features = JSON.parse(read('public/features.json')).features;
-for (const f of FILES.slice(0, -1)) assert.ok(features.home.css.includes(f.replace('public', '').replace('node_modules/openvibe-shared', '/shared')), `${f} is one of the home's styles`);
+// Compare in both directions: a later feature stylesheet must not escape the checker. style.css is the shared base.
+const listed = FILES.slice(0, -1).map((f) => f.replace('public', '').replace('node_modules/openvibe-shared', '/shared'));
+assert.deepStrictEqual(listed.sort(), [...features.home.css].sort(), 'the home animation checker lists exactly the home feature styles');
 const texts = FILES.map(read);
 const keyframes = new Set(texts.flatMap((t) => [...t.matchAll(/@keyframes\s+([\w-]+)/g)].map((m) => m[1])));
 // Not paused, and why: none of these runs in an off-screen section on its own.

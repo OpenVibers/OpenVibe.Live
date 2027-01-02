@@ -5,7 +5,7 @@
  * production's database, any database it did not make, production's RTP range and ports in use, and a TMPDIR that is
  * relative or in the release or production, and leaves nothing; its guard lets TCP and UDP reach only the run's ports.
  * Where Chrome, ffmpeg and mediasoup's worker are: a rehearsal with two restarts (SIGTERM, SIGKILL) prints a table
- * whose nine parts are all OK, then kills the plane and prints a second table whose nine parts all came back on Live's
+ * whose eight parts are all OK, then kills the plane and prints a second table whose eight parts all came back on Live's
  * own worker, exits 0, keeps its logs with --keep-logs, and leaves no process and no directory behind; one killed with SIGKILL in the middle leaves nothing behind either (its watchdog ends the rest).
  */
 const assert = require('node:assert/strict');
@@ -18,7 +18,7 @@ const harness = require('openvibe-shared/browser-harness');
 const mediasoup = require('mediasoup');
 
 const SCRIPT = path.join(__dirname, '..', 'scripts', 'media-plane-rehearsal.js');
-const PARTS = ['publisher', 'viewer', 'player page', 'studio', 'recording', 'ffmpeg restream', 'RobotStreamer', 'speech', 'thumbnail'];
+const PARTS = ['publisher', 'viewer', 'player page', 'studio', 'recording', 'ffmpeg restream', 'speech', 'thumbnail'];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Short, for the unix sockets under it (the script refuses a TMPDIR over 40 characters).
 const root = fs.mkdtempSync(path.join(os.tmpdir().length <= 24 ? os.tmpdir() : '/tmp', 'ov-rt-'));
@@ -68,16 +68,6 @@ async function guardCheck() {
             const sent = (...a) => new Promise((resolve) => u.send(b, ...a, (e) => resolve(e ? e.code : 'sent')));
             for (const a of [[P.uOther, '127.0.0.1'], [0, 1, P.uOther, '127.0.0.1'], [P.uOther], [{ address: '8.8.8.8', port: 53 }]]) out.refusedSend.push(await sent(...a));
             await sent(P.uOurs, '127.0.0.1'); await sent(0, 1, P.uOurs, '127.0.0.1'); await sent(P.uOurs);
-            // A STUN binding request for a server outside (werift's, at each RobotStreamer relay start): answered here.
-            const stun = Buffer.alloc(20);
-            stun.writeUInt16BE(1, 0); stun.writeUInt32BE(0x2112A442, 4); stun.write('abcdefghijkl', 8);
-            const answer = new Promise((resolve) => {
-                setTimeout(() => resolve(null), 1000);
-                u.once('message', (m, r) => resolve({ type: m.readUInt16BE(0), id: m.toString('utf8', 8, 20), port: m.readUInt16BE(26) ^ 0x2112, from: r.address + ':' + r.port }));
-            });
-            out.stunSend = await new Promise((resolve) => u.send(stun, 19302, '74.125.250.129', (e) => resolve(e ? e.code : 'sent')));
-            out.stun = await answer;
-            out.stunPort = u.address().port;
             const c = dgram.createSocket('udp4');
             c.connect(P.uOther, '127.0.0.1', (e) => { out.connectOther = e ? e.code : 'connected'; c.close(); u.close(); console.log('GUARD ' + JSON.stringify(out)); });
         })();`;
@@ -95,11 +85,6 @@ async function guardCheck() {
     assert.ok(m, log);
     const out = JSON.parse(m[1]);
     assert.equal(out.connectOther, 'ECONNREFUSED', `dgram connect() to a port not the run's: ${log}`);
-    assert.equal(out.stunSend, 'sent', log);
-    assert.deepEqual(out.stun, { type: 0x0101, id: 'abcdefghijkl', port: out.stunPort, from: '74.125.250.129:19302' },
-        `a STUN binding request for a server outside is answered here with the socket's own address, as the server would: ${log}`);
-    assert.ok(log.includes('[rehearsal] answered a STUN binding request for 74.125.250.129:19302 here (nothing left)'), log);
-    assert.ok(!log.includes('refused UDP to 74.125.250.129'), log);
     return { tcp: out.tcp, udp: got, refusedSend: out.refusedSend, log };
 }
 
@@ -143,7 +128,7 @@ async function guardCheck() {
         assert.deepEqual(dirs(), []);
         console.log('media-plane-rehearsal: refuses a relative TMPDIR, one in the release and one in production, before it makes anything');
 
-        // Review of #2137, 3: the guard its Live, plane and relays load lets TCP and UDP reach only the run's own ports
+        // Review of #2137, 3: the guard its Live and plane load lets TCP and UDP reach only the run's own ports
         // on 127.0.0.1 (OV_REHEARSAL_PORTS), in every form of net.connect, dgram send() and dgram connect().
         const guarded = await guardCheck();
         assert.deepEqual(guarded.tcp, { ours: 'connected', other: 'ECONNREFUSED', otherOpts: 'ECONNREFUSED', outside: 'ECONNREFUSED' }, guarded.log);
@@ -165,8 +150,8 @@ async function guardCheck() {
         assert.match(out, /restart 1\/2 {2}SIGTERM: .*\n.*restart 2\/2 {2}SIGKILL: /);
         for (const part of PARTS) assert.match(out, new RegExp(`^${part} +\\S+ +\\S+ +\\d+ ms +OK, under 500 ms$`, 'm'), `${part}: OK\n${out}`);
         // The third act: the plane killed with everything running; each part back on Live's own worker, with its time away.
-        // Its FFmpeg and relays end by themselves (setpriv's parent-death signal; a relay's IPC channel closing): nothing ends them.
-        assert.match(out, /^plane +killed \(SIGKILL\) with everything running; its \d+ FFmpeg and relay process\(es\) ended by themselves within \d+ ms$/m);
+        // Its FFmpeg end by themselves (setpriv's parent-death signal): nothing ends them.
+        assert.match(out, /^plane +killed \(SIGKILL\) with everything running; its \d+ FFmpeg process\(es\) ended by themselves within \d+ ms$/m);
         assert.match(out, /^back +.*media_plane away \(not_running\), streams \{"plane":0,"live":2\}$/m);
         // Each one fed by the WHIP stream within 6 s of its source (the publisher's new offer, the encoder's own wait).
         for (const part of PARTS) assert.match(out, new RegExp(`^${part} +\\d+ ms +(\\d+ ms|-) +Live's own worker +OK, back on Live's own worker$`, 'm'), `${part}: back\n${out}`);

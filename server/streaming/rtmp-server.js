@@ -40,13 +40,35 @@ async function startRecordingAtFirstVideo({ publisher, streamId, streamKey }) {
         const mode = await db.resolveStreamRecordingMode(await db.getStreamById(streamId));
         if (!publisher.recordingReady()) return 'gone';
         if (mode === 'none') return 'none';
-        await recorder.startRecording(streamId, 'rtmp', { streamKey }, { mode, stillWanted: publisher.recordingReady });
+        // A publisher that sent nothing lately (the 20 s timeout of one that sends nothing) gets its part once media comes.
+        await recorder.startRecording(streamId, 'rtmp', { streamKey }, { mode, stillWanted: publisher.recordingReady, mediaFlow: publisher.flow });
         return seen;
     } catch (e) {
         console.warn(`[RTMP] recording start for stream ${streamId} failed: ${e.message}`);
         return 'failed';
     }
 }
+
+/**
+ * An encoder that ends says goodbye before its socket closes (FCUnpublish, deleteStream or closeStream); a socket that
+ * breaks, times out or goes with a Live restart says nothing. node-media-server 2.7.4 ends a broken socket's session
+ * (isStarting false) before it emits donePublish, and acts on deleteStream and closeStream while the session is still
+ * open; FCUnpublish it ignores, so the session is marked here when one comes (the command name is the first AMF0
+ * string of the message). The restreams through OpenRestream keep a lost stream on its card (openre/live-feed.js).
+ */
+const FC_UNPUBLISH = Buffer.from([0x02, 0x00, 0x0b, ...Buffer.from('FCUnpublish')]);
+function noteGoodbye(session) {
+    if (!session || typeof session.rtmpInvokeHandler !== 'function' || session.ovNotesGoodbye) return;
+    const invoke = session.rtmpInvokeHandler;
+    session.ovNotesGoodbye = true;
+    session.rtmpInvokeHandler = function () {
+        const p = this.parserPacket;
+        const at = p && p.header && p.header.type === 17 ? 1 : 0;   // AMF3 command message: one byte before the AMF0
+        if (p && p.payload && p.payload.subarray(at, at + FC_UNPUBLISH.length).equals(FC_UNPUBLISH)) this.ovSaidGoodbye = true;
+        return invoke.apply(this, arguments);
+    };
+}
+const saidGoodbye = (session) => !!session && (session.isStarting === true || session.ovSaidGoodbye === true);
 
 let NodeMediaServer;
 try {
@@ -61,6 +83,9 @@ class RTMPServer extends EventEmitter {
         super();
         this.nms = null;
         this.activeStreams = new Map(); // streamKey → { streamId, userId }
+        // Streams dead air is ending (beginEnding): streamId → its stream key. Until the end is done, nothing publishes
+        // on that key or takes that stream over, so a reconnect can never land on a stream that is being ended.
+        this.endingStreams = new Map();
         // A publisher that left is kept for a reconnect (server/streaming/resume-grace.js): the same key publishing again
         // within RTMP_RESUME_GRACE_MS carries on the same stream; after it, the stream ends when the publisher left.
         this.resumeGrace = createResumeGrace({
@@ -153,6 +178,7 @@ class RTMPServer extends EventEmitter {
             // database calls, and a publisher that sends its first packets and disconnects in that time is still a
             // stream that had media (first-media.js keeps what it sent until the stream is known).
             const publisher = require('./first-media').watchRtmpSession(this.nms, id, { trackPicture: true });
+            noteGoodbye(this.nms.getSession(id));
             const refuse = () => {
                 publisher.forget();
                 const session = this.nms.getSession(id);
@@ -168,6 +194,11 @@ class RTMPServer extends EventEmitter {
             const existingActive = this.activeStreams.get(streamKey);
             if (existingActive && existingActive.sessionId !== id) {
                 console.log(`[RTMP] Rejected duplicate publisher for stream key ${maskKey(streamKey)}`);
+                refuse();
+                return;
+            }
+            if ([...this.endingStreams.values()].includes(streamKey)) {
+                console.log(`[RTMP] Rejected publisher for stream key ${maskKey(streamKey)}: its stream is being ended (dead air)`);
                 refuse();
                 return;
             }
@@ -219,7 +250,7 @@ class RTMPServer extends EventEmitter {
                     done(!!reused);
                 };
             }
-            const candidates = existingStreams.filter(s => s.protocol === 'rtmp' && !fed.has(s.id)
+            const candidates = existingStreams.filter(s => s.protocol === 'rtmp' && !fed.has(s.id) && !this.endingStreams.has(Number(s.id))
                 && (!managedStream || s.managed_stream_id === managedStream.id));
             if (held) {
                 const heldRow = existingStreams.find(s => s.id === held.streamId);
@@ -240,6 +271,8 @@ class RTMPServer extends EventEmitter {
                     // Carrying on a broadcast (held for this key, or already recorded before a Live restart) keeps its start;
                     // a stream the Go Live page made for this encoder starts now.
                     const candidateResuming = isHeld || await wasFed(candidate.id);
+                    // Dead air may have begun ending it while wasFed waited: never take over a stream being ended.
+                    if (this.endingStreams.has(Number(candidate.id))) continue;
                     // wasFed can wait on Media. Recheck the row under the lifecycle lock before binding this publisher;
                     // an intervening End or successor wins over this stale setup, then the next candidate may own it.
                     if (await db.reuseRtmpStreamIfActive(candidate.id, resolvedUser.id, candidate.managed_stream_id, { resetStart: !candidateResuming })) {
@@ -307,6 +340,7 @@ class RTMPServer extends EventEmitter {
                 connectedAt: new Date().toISOString(),
                 heartbeatTimer,
                 recordingReady: publisher.recordingReady,
+                mediaFlow: publisher.flow,   // when its media last came (first-media.js): the recorder and dead air read it
                 publicationCurrent: publisher.isCurrent,
                 publicationId: randomUUID(),
                 streamPath,
@@ -341,6 +375,8 @@ class RTMPServer extends EventEmitter {
             // is kept for binding. Use the session id: the stream key may point to a newer publisher.
             require('./first-media').endRtmpSession(id, streamPath);
 
+            // Said goodbye, or lost? Read before anything is awaited: the library ends a broken socket's session first.
+            const bye = saidGoodbye(this.nms.getSession(id));
             const info = this.activeStreams.get(streamKey);
 
             if (info?.sessionId === id) {
@@ -348,7 +384,7 @@ class RTMPServer extends EventEmitter {
                 recorder.stopRecording(info.streamId);
 
                 // Emit event for restream cleanup
-                this.emit('unpublish', { streamId: info.streamId, userId: info.userId, streamKey });
+                this.emit('unpublish', { streamId: info.streamId, userId: info.userId, streamKey, lost: !bye });
 
                 if (info.heartbeatTimer) {
                     clearInterval(info.heartbeatTimer);
@@ -356,8 +392,10 @@ class RTMPServer extends EventEmitter {
                 }
 
                 // Not ended yet: the same key may publish again within the grace and carry on this stream (a blip, an
-                // encoder reconnecting). Ended after it, at the publisher's last heartbeat.
+                // encoder reconnecting). Ended after it, at the publisher's last heartbeat. Closed by Live (dead air):
+                // its stream is being ended, nothing is held.
                 this.activeStreams.delete(streamKey);
+                if (info.closedByLive) return;
                 this.resumeGrace.hold(streamKey, { streamId: info.streamId, userId: info.userId, streamKey });
                 console.log(`[RTMP] Publisher left stream ${info.streamId} (${maskKey(streamKey)}): kept ${Math.round(RTMP_RESUME_GRACE_MS / 1000)} s for a reconnect`);
             } else {
@@ -374,8 +412,7 @@ class RTMPServer extends EventEmitter {
 
         // Bind the HTTP-FLV server to loopback. node-media-server 2.7.4 calls httpServer.listen(port)
         // with no host, so it listened on every interface — but every consumer of it (the FLV
-        // proxy route, the restreamer, AI audio/vision, live thumbnails, the RobotStreamer
-        // publisher) connects to 127.0.0.1, and browsers only ever reach it through the proxy.
+        // proxy route, the restreamer, AI audio/vision, live thumbnails) connects to 127.0.0.1, and browsers only ever reach it through the proxy.
         // The library starts that server synchronously inside run(), so the host is supplied for
         // exactly that one listen() call and the original is put back straight after. RTMP ingest
         // (a net.Server on config.rtmp.port) is not an http.Server and is untouched: streamers
@@ -419,9 +456,46 @@ class RTMPServer extends EventEmitter {
             && info.publicationId === publicationId && info.publicationCurrent?.() === true;
     }
 
+    /** The connected publisher of a stream ({ streamKey, info }), or null. */
+    publisherOf(streamId) {
+        for (const [streamKey, info] of this.activeStreams) {
+            if (Number(info.streamId) === Number(streamId)) return { streamKey, info };
+        }
+        return null;
+    }
+
+    /**
+     * Dead air is about to end a stream whose connected publisher sends nothing (dead-air.js sweep). Marked before the end
+     * is awaited: the publication's loss opens no reconnect grace, and until close() nothing publishes on its key or takes
+     * the stream over (a reconnect is refused; after close() it gets a new stream). `measured(info)` false: the publisher
+     * is not the one that was measured, nothing is marked. → { info, close() } or null (no measured publisher connected).
+     * close() closes only the measured publication's connection (OBS shows it is no longer connected), then unmarks.
+     */
+    beginEnding(streamId, measured = () => true) {
+        const found = this.publisherOf(streamId);
+        if (!found || !measured(found.info)) return null;
+        const { streamKey, info } = found;
+        const id = Number(streamId);
+        info.closedByLive = true;
+        this.endingStreams.set(id, streamKey);
+        let closed = false;
+        return {
+            info,
+            close: () => {
+                if (closed) return;
+                closed = true;
+                try {
+                    this.nms?.getSession?.(info.sessionId)?.stop();   // donePublish, then the socket is destroyed
+                } finally {
+                    if (this.endingStreams.get(id) === streamKey) this.endingStreams.delete(id);
+                }
+            },
+        };
+    }
+
     getActiveStreams() {
         return Array.from(this.activeStreams.entries()).map(([key, info]) => {
-            const { publicationId, publicationCurrent, streamPath, ...visible } = info;
+            const { publicationId, publicationCurrent, streamPath, mediaFlow, closedByLive, ...visible } = info;
             return { streamKey: key, ...visible, heartbeatActive: !!info.heartbeatTimer };
         });
     }

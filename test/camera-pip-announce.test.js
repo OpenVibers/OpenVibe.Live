@@ -20,8 +20,7 @@ console.warn = () => {};
     const signIn = async (req) => { const u = await db.getUserById(Number(req.headers['x-test-user'] || 0)); if (u) req.user = u; return u; };
     auth.requireAuth = async (req, res, next) => ((await signIn(req)) ? next() : res.status(401).json({ error: 'Authentication required' }));
     auth.optionalAuth = async (req, res, next) => { await signIn(req); next(); };
-    // No outside integrations from a test: RobotStreamer, chat relays, AI viewers, go-live notices.
-    require('../server/integrations/robotstreamer-service').startForStream = async () => {};
+    // No outside integrations from a test: chat relays, AI viewers, go-live notices.
     require('../server/integrations/chat-relay-service').startForStream = async () => {};
     try { require('../server/integrations/ai-chatbot-service').startForStream = () => {}; } catch { /* optional module */ }
     const announcements = [];

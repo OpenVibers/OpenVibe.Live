@@ -635,6 +635,7 @@ async function youtubeGoLive(token, title, connection) {
         }
         // Remember what we're on so reconnects reuse it (and the rate floor applies to fresh mints).
         saveState({ broadcastId, ytStreamId, lastCreateAt: reuse ? (st.lastCreateAt || now) : now, quotaCooldownUntil: 0 });
+        ret.broadcast_id = broadcastId;   // made or reused and bound: it goes live (server/openre/move.js look() asks)
     } catch (e) {
         // Still return the key — if the user has auto-start enabled in YT Studio it works anyway.
         console.warn('[PlatformOAuth] YouTube broadcast setup failed (key still returned):', e.message);
@@ -661,6 +662,8 @@ module.exports = {
     ytQuotaNote,
     ytQuotaPressure,
     YT_QUOTA_HARD,
+    YT_QUOTA_SOFT,
     getJson,
+    postForm,
     sendJson,
 };
