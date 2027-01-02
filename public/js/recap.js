@@ -6,6 +6,14 @@
 (function () {
     'use strict';
     const GRADE = { S: { color: '#fbbf24', label: 'Legendary night' }, A: { color: '#a78bfa', label: 'Great night' }, B: { color: '#38bdf8', label: 'Solid night' }, C: { color: '#94a3b8', label: 'Quiet night' } };
+    // The four audiences, in the Rundown episode page's words: a report follows its episode's setting, and the
+    // same Share sheet (kind rundown-episode) changes it from here too.
+    const AUD = {
+        public: ['Everyone', 'fa-earth-americas', 'Anyone can find it.'],
+        link: ['Anyone with the link', 'fa-link', 'Left off the listings; its link opens it.'],
+        people: ['Specific people', 'fa-user-group', 'Only the people you add.'],
+        private: ['Only me', 'fa-lock', 'Nobody else sees it.'],
+    };
     const n = (v) => Number(v || 0).toLocaleString();
     const dur = (sec) => { sec = Math.max(0, Math.round(sec || 0)); const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60); return h ? `${h}h ${m}m` : `${m}m`; };
     const when = (ts) => { const t = Date.parse(String(ts || '').replace(' ', 'T') + (String(ts || '').endsWith('Z') ? '' : 'Z')); return Number.isFinite(t) ? new Date(t).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''; };
@@ -64,6 +72,24 @@
         const more = (data.more || []).length ? `<div class="recap-section"><h3><i class="fa-solid fa-clock-rotate-left"></i> More nights from ${esc(u.display_name)}</h3><div class="recap-more">${data.more.map(m => `<a class="recap-more-item" ${go(`/recap/${m.stream_id}`)}><span class="recap-grade-mini" style="--g:${(GRADE[m.grade] || GRADE.B).color}">${esc(m.grade)}</span><span class="recap-more-title">${esc(m.headline || m.title)}</span><span class="recap-more-meta">${esc(timeAgo(m.ended_at))} · ${dur(m.duration_seconds)} · peak ${n(m.peak_viewers)}</span></a>`).join('')}</div></div>` : '';
         const shareUrl = `${location.origin}/recap/${id}`;
         const shareText = `${w.headline || s.title} — ${u.display_name}'s stream report on OpenVibe.Live`;
+        // Who sees this report, as the server decided it on this read (mine/audience): the streamer sees who and
+        // changes it with the Share sheet; anyone else let in by a link or by name sees the chip, as on the episode page.
+        const mine = !!data.mine;
+        const aud = AUD[data.audience] || AUD.public;
+        const chip = !mine && data.audience && data.audience !== 'public'
+            ? `<span class="recap-aud-chip"><i class="fa-solid ${aud[1]}" aria-hidden="true"></i>${esc(data.audience_chip || aud[0])}</span>` : '';
+        const ownBox = mine ? `<section class="recap-own" aria-label="Your report">
+                    <span class="recap-own-icon"><i class="fa-solid ${aud[1]}" aria-hidden="true"></i></span>
+                    <div><p class="recap-own-who">Who sees it: <b>${esc(data.audience_chip || aud[0])}</b></p>
+                    <p class="recap-own-line">${data.following_vod
+                        ? `The recording is ${esc(data.following_vod_label || 'private')}, so this report is too. Open the recording up on openvibe.video to change it.`
+                        : `${esc(aud[2])} Share changes who sees this report and its Rundown episode.`}</p></div>
+                </section>` : '';
+        // The streamer's Share is the Shared Share sheet with its audience choices (kind/id: the navbar opens it);
+        // everyone else's is the plain share button, as before.
+        const shareBtn = mine
+            ? `<button type="button" class="btn btn-outline" data-ov-share-sheet data-kind="rundown-episode" data-id="${Number(s.id)}" data-url="${esc(shareUrl)}" data-title="${esc(w.headline || s.title)}"${w.summary ? ` data-text="${esc(w.summary)}"` : ''}><i class="fa-solid fa-arrow-up-from-bracket" aria-hidden="true"></i> Share</button>`
+            : shareButtonHtml({ url: shareUrl, title: w.headline || s.title, text: shareText, image: (r.vod && r.vod.thumbnail_url) || '' });
         // Ask your agent (openvibe-shared kit.askAgent, plan 122): one chip beside Share. The navbar opens the reader's Vibe
         // in the Dock with these words in its box, unsent, and keeps the agent they picked; signed out, it asks them to
         // sign in. Only what the page shows goes in: the headline, whose stream, its address. No kit, no chip.
@@ -76,20 +102,21 @@
                 <header class="recap-head">
                     <div class="recap-grade" title="${esc(g.label)}"><span>${esc(w.grade || 'B')}</span><small>${esc(g.label)}</small></div>
                     <div class="recap-head-body">
-                        <div class="recap-kicker"><i class="fa-solid fa-clipboard-list"></i> After-show report ${r.ai ? '<span class="recap-ai"><i class="fa-solid fa-sparkles"></i> written by OpenVibe AI</span>' : ''}</div>
+                        <div class="recap-kicker"><i class="fa-solid fa-clipboard-list"></i> After-show report ${r.ai ? '<span class="recap-ai"><i class="fa-solid fa-sparkles"></i> written by OpenVibe AI</span>' : ''}${chip}</div>
                         <h1 class="recap-headline">${esc(w.headline || s.title)}</h1>
                         <div class="recap-by">${av(u, 34)}<a class="recap-by-name" ${go(path)}>${esc(u.display_name)}</a><span class="muted">streamed</span><b>${esc(s.title)}</b><span class="recap-by-meta">${esc(when(s.started_at))} · ${dur(s.duration_seconds)}${s.category ? ` · ${esc(s.category)}` : ''}</span></div>
                         ${(w.tags || []).length ? `<div class="recap-tags">${w.tags.map(t => `<span>#${esc(t)}</span>`).join('')}</div>` : ''}
                     </div>
                 </header>
                 ${w.summary ? `<p class="recap-summary">${esc(w.summary)}</p>` : ''}
+                ${ownBox}
                 <div class="recap-tiles">${tiles}</div>
                 ${r.viewers.curve.length >= 2 ? `<div class="recap-card recap-curve-card"><h3><i class="fa-solid fa-chart-area"></i> The room, minute by minute <span class="recap-legend"><i class="l1"></i> viewers <i class="l2"></i> chat</span></h3>${curveSvg(r.viewers.curve, s.started_at)}</div>` : ''}
                 <div class="recap-cols">${moment}${chatters}</div>
                 ${clips}
                 ${vod}
                 <div class="recap-share">
-                    ${shareButtonHtml({ url: shareUrl, title: w.headline || s.title, text: shareText, image: (r.vod && r.vod.thumbnail_url) || '' })}
+                    ${shareBtn}
                     ${ask}
                     <a class="btn btn-outline" ${go(path)}><i class="fa-solid fa-user"></i> ${esc(u.display_name)}'s channel</a>
                     ${owner ? `<button type="button" class="btn btn-outline" id="recap-regen"><i class="fa-solid fa-rotate"></i> Rewrite report</button>` : ''}
@@ -114,4 +141,12 @@
         if (!data || !data.recap) { root.innerHTML = '<div class="empty-state"><p>No report for this stream.</p></div>'; return; }
         render(root, data, id);
     };
+
+    // After the Share sheet changes who sees the episode, this report (which follows it) says the new setting.
+    document.addEventListener('ov-share:change', (e) => {
+        const d = e.detail || {};
+        if (d.kind !== 'rundown-episode') return;
+        const m = /^\/recap\/(\d+)$/.exec(location.pathname);
+        if (m) window.loadRecapPage(m[1]);
+    });
 })();
