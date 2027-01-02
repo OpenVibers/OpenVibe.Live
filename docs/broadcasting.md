@@ -55,6 +55,32 @@ For a chat-free channel player that can float across OpenVibe sites, see [Channe
   embedded browsers built on the Chromium Embedded Framework (CEF), whose default builds leave out the H.264 and AAC
   codecs, and in older or unusual browsers where the other players cannot start.
 
+### Captions from OBS or an encoder
+
+A stream from the browser studio has its own Captions button. A stream from OBS, WHIP, FFmpeg or another encoder has
+one switch instead, in its card on the Go live page (there while the slot waits for the encoder and while it is live):
+**Captions**, off to begin with, kept for that slot. It reads: "Your words are transcribed on OpenVibe servers and shown
+to viewers a few seconds later." It works on a running stream: no restart, and off stops the next line.
+
+- **How**: Live already writes a live transcript of every listed stream (`server/ai/timeline-job.js`: one ffmpeg per
+  stream cuts its sound into 10 s pieces, each decoded once on the live lane). With Captions on, each final line of that
+  transcript goes the way a studio's caption goes (`server/ai/encoder-captions.js`, `_relayCaption`): to viewers watching
+  over WebRTC, drawn on the picture, and on to the restreams through OpenRestream (`server/openre/captions-out.js`), with
+  the channel's speech language and the time the line was said. Nothing is decoded twice, and it adds no work to the
+  live lane.
+- **How late**: a line shows once its 10 s piece has ended and been decoded. That is up to 10 s of waiting for the rest
+  of the piece, up to 2 s before the transcript takes the piece, then the decode. The live transcript lands about 10 to
+  20 seconds behind live (the same figure Vibe measured on it, see [the dashboard](dashboard.md)); the log line
+  `[AI-Timeline] stream N +Xs (Ys behind live …): … captions A sent B too late` gives it for each piece. A line that is
+  more than 30 s old by then is dropped, not shown late.
+- **Nothing is sent** while the stream is silent or muted, after it ends, for an unlisted stream (no transcript is made
+  of it), or when a studio is connected to the stream (the studio sends its own). The words are never written to logs.
+- **Needs** `LIVE_CAPTIONS=1` on the server and the live transcript on (`ai_timeline_enabled`, transcription on);
+  without them the switch is not shown. Only the slot's owner sees the switch's state or changes it
+  (`PUT /api/streams/managed/:id { "encoder_captions": true }`).
+- **Not yet**: viewers of an RTMP or JSMPEG stream watch through HLS, FLV or the canvas player, which have no caption
+  socket yet, so the lines reach them only through the restreams and the transcript panel.
+
 ## Broadcast Page Features
 
 ### Live Controls

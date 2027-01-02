@@ -685,7 +685,9 @@ class BroadcastServer extends EventEmitter {
         if (cue.final !== false) this._relayCaption(streamId, cue);
     }
 
-    _relayCaption(streamId, cue) {
+    /** A stream with no studio (OBS, an encoder: ai/encoder-captions.js) names its `owner` and when each line was said
+     *  (`saidAtMs`, wall clock); a studio's cue is its broadcaster's, timed by captions-out.js. */
+    _relayCaption(streamId, cue, { owner, saidAtMs } = {}) {
         for (const [ws, info] of this.clients) {
             if (info && info.streamId === streamId && info.role === 'viewer') {
                 this.safeSend(ws, { type: 'caption-cue', ...cue });
@@ -693,7 +695,7 @@ class BroadcastServer extends EventEmitter {
         }
         const room = this.rooms.get(streamId);
         const studio = room && room.broadcaster ? this.clients.get(room.broadcaster) : null;
-        captionsOut.take(streamId, cue, { owner: studio && studio.user ? studio.user.id : null });
+        captionsOut.take(streamId, cue, { owner: owner != null ? owner : (studio && studio.user ? studio.user.id : null), saidAtMs });
     }
 
     handleMessage(ws, msg) {

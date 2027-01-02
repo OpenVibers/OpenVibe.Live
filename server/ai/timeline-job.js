@@ -110,6 +110,9 @@ async function _processSegment(stream, seg) {
     } catch (e) {
         console.warn(`[AI-Timeline] stream ${stream.id} seg ${seg.name}: transcribe error`, e.message);
     }
+    // Captions for a stream from OBS or another encoder (encoder-captions.js, the slot's switch): this decode's lines,
+    // never a second decode, sent before the translation below waits on a model.
+    const captioned = await require('./encoder-captions').fromSegment(stream, seg, tx, { language: effLang, segmentSec: audio.SEGMENT_SEC });
     if (tx && tx.ok && Array.isArray(tx.segments)) {
         for (const s of tx.segments) {
             const text = String(s.text || '').trim();
@@ -195,7 +198,8 @@ async function _processSegment(stream, seg) {
         const lag = seg.endedAtMs ? `${Math.round((Date.now() - seg.endedAtMs) / 1000)}s behind live` : 'lag unknown';
         const st = pieces.live().stats(stream.id);
         const measured = st ? `; speech to words p50 ${st.p50Ms == null ? '-' : (st.p50Ms / 1000).toFixed(1)}s p95 ${st.p95Ms == null ? '-' : (st.p95Ms / 1000).toFixed(1)}s, pieces ${st.pieces}: ${st.sent} sent ${st.cached} cached ${st.silent} silent ${st.failed} failed` : '';
-        console.log(`[AI-Timeline] stream ${stream.id} +${seg.offsetSec}s (${lag}${measured}): ${spoken} speech, ${heard} sound` +
+        const caps = captioned.sent || captioned.late ? `, captions ${captioned.sent} sent ${captioned.late} too late` : '';
+        console.log(`[AI-Timeline] stream ${stream.id} +${seg.offsetSec}s (${lag}${measured}): ${spoken} speech, ${heard} sound${caps}` +
             (preview ? ` — ${JSON.stringify(String(preview.text).slice(0, 80))}` : ''));
     }
     return events.length;

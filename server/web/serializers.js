@@ -37,6 +37,8 @@ function publicManagedStream(ms) {
         'weather_zip', 'broadcast_settings', 'pip_defaults', 'pip_source_msid',
         // Which robot a slot shows reaches viewers as its live stream's bot_embed (server/bot/embed.js), not as the row.
         'bot_attach',
+        // Whether the streamer's words are captioned (migration 0121) is the streamer's setting.
+        'encoder_captions',
     ]);
 }
 
