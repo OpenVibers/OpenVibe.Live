@@ -18,12 +18,10 @@ html:not([data-ov-motion="off"]) .floating-chat-widget.is-chat-app { animation: 
     .floating-chat-widget.is-chat-app .fcw-header-btns button { min-width: 44px; min-height: 44px; }
     .floating-chat-widget.is-chat-app .fcw-resize-handle { display: none; }
 }
-/* The native list also needs to stay above a keyboard on a low landscape screen.
-   The height cap stays in force when the beside-page fallback layout is present. */
+/* The native list beside the page on a low landscape screen (below) ends above a keyboard, and only while one is up
+   (is-keyboard, chat-window.js fit()): a height the keyboard left never holds the window afterwards. */
 @media (max-height: 500px) and (orientation: landscape) {
-    html .floating-chat-widget:not(.is-chat-app) { inset: 0 0 auto auto !important; height: var(--fcw-vh, 100dvh) !important; min-height: 0; max-height: none; }
-    .floating-chat-widget:not(.is-chat-app) .fcw-body { min-height: 0; }
-    .floating-chat-widget:not(.is-chat-app) .fcw-input-area { flex-shrink: 0; }
+    html .floating-chat-widget.is-keyboard:not(.is-chat-app) { height: var(--fcw-vh, 100dvh) !important; }
 }
 /* A phone held sideways, or any low screen (the owner, 12-28: "This interface is terrible on mobile."): the window was 200 px high
    and half under the navbar. It stands beside the page now, over everything, its whole height for the chat; what closes it
