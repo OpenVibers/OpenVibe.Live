@@ -263,7 +263,7 @@ router.post('/stream/:streamId/chunk', requireAuth, memUpload.single('chunk'), a
                 meta: { protocol: stream.protocol || 'browser', chunked: true },
             });
             try { await require('../rundown/visibility').seedVodVisibility(streamId, visibility); } catch { /* best effort */ }
-            rec = recorder.registerChunkSession(streamId, id);
+            rec = recorder.registerChunkSession(streamId, id, visibility);
             created = true;
         }
         rec.chunkCount = (rec.chunkCount || 0) + 1;

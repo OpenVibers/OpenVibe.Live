@@ -168,4 +168,4 @@ function createPlaybackProjection({ db, sfu, contracts }) {
     };
 }
 
-module.exports = { endpointFor, flvPath, jsmpegWsUrl, createPlaybackProjection, selectPlaybackProducers };
+module.exports = { endpointFor, flvPath, jsmpegWsUrl, createPlaybackProjection, selectPlaybackProducers, readyOnLive };

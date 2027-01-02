@@ -180,4 +180,21 @@ router.post('/openre/rtmp-key', guard('live.openre.feed.write', OPENRE_ONLY), as
     }
 });
 
+// OpenRestream refused OBS's video (docs/rtmp-door.md "Video Live cannot take"): the streamer reads why, for 10 minutes,
+// only where they go live (server/streaming/obs-refused.js). The words are plain text, at most 400 characters.
+router.post('/openre/rtmp-door/refused', guard('live.openre.feed.write', OPENRE_ONLY), async (req, res) => {
+    const ctx = http.requestContext(req.headers);
+    if (!require('../streaming/rtmp-door').enabled()) return http.sendProblem(res, 404, 'request.not_found', { detail: 'the RTMP door is off', ctx });
+    try {
+        const b = req.body || {};
+        const out = await require('../streaming/obs-refused').note(b.stream_ref, { reason: b.reason, video: b.video, words: b.words });
+        if (out === 'bad') return res.status(400).json({ error: 'a stream_ref, a known reason and video, and plain words of at most 400 characters' });
+        if (out === 'unknown') return res.status(404).json({ error: 'no such stream_ref' });
+        return res.json({ kept: true });
+    } catch (err) {
+        console.error('[Internal] openre/rtmp-door/refused error:', err.message);
+        return res.status(500).json({ error: 'refused failed' });
+    }
+});
+
 module.exports = router;

@@ -432,7 +432,7 @@ OpenRestream's `docs/rtmp-door.md` (`OPENRE_RTMP_DOOR=on` there); Live's half is
 - **The key question.** OpenRestream asks `POST /internal/openre/rtmp-key { key, address }` with its service token
   (`live.openre.feed.write`, `svc:openre` only, loopback only). Live makes the checks a publish gets: the key, a
   banned person or deleted account, a banned address (OBS's, the one OpenRestream names), a slot OpenRestream ingests
-  itself. A yes is `{ stream_ref, slot_ref, user_ref, live_url, hold_s: 120 }` with `live_url`
+  itself. A yes is `{ stream_ref, slot_ref, user_ref, live_url, hold_s: 120, video: ["avc"] }` with `live_url`
   `rtmp://127.0.0.1:1937/live/<a one-time name>`; a no is 403, a key Live does not know 404.
 - **The one-time name** stands for that key while its stream lasts and 15 minutes after. It is kept in
   `rtmp_door_names` as a SHA-256, with its slot, a SHA-256 of the key (a renewed key ends it), OBS's address and the
@@ -444,6 +444,36 @@ OpenRestream's `docs/rtmp-door.md` (`OPENRE_RTMP_DOOR=on` there); Live's half is
   number, the recording's next part, the same viewers (the players get the repeat `stream-live` and come back), no
   second go-live. The row is kept by the usual 5 minutes of heartbeat after a restart, longer than `hold_s`.
 - **`restart_cuts`** does not count a stream that came through the door.
+- **The places of a door stream** (OpenRestream's `OPENRE_RTMP_DOOR_PLACES`): the door's own session there feeds them
+  from OBS, so they keep running while Live restarts, and Live does not announce its copy of the stream
+  (`server/openre/live-feed.js`). Before announcing a door stream Live looks for that session
+  (`GET /api/v1/sessions`, `media_info.source: 'door'`) and, if one is open, takes it as the stream's session: nothing
+  is announced and no linked place gets a fresh key, so after a restart of Live nothing is announced twice. An
+  announce answered `409 openre.feed_in_door` is final: no retry, one journal line
+  (`… feeds its places from the RTMP door (openre.feed_in_door); Live announces no copy`), and Live looks for the
+  door's session once a second for 30 s (it opens at the door worker's next beat). The Restream tab, Start and Stop
+  work on that session as on Live's own. Live never holds it, and ends it in one case only: OBS leaving, or Live ending
+  the stream at the door, ends it there. The one case is the way back to Live's own restreaming during a door stream
+  (`server/openre/move.js`): Live ends the door's session there, which ends the places only (OBS's push to Live goes
+  on). It starts its own restreams only once that session has ended, either by its `openre.session.ended` event or by
+  reading the session once a second for 30 s. If the end is refused or does not come by then, Live restreams nothing of
+  that stream, so no place ever gets two streams. When the door's session ends there while OBS stays connected (the
+  places ended there), the `openre.session.ended` (or `failed`) event makes Live forget that session id
+  (`server/openre/mirror.js`, `live-feed.js` `sessionEnded`). The Restream tab then shows no place running, and Live's
+  stream goes on. With the places off there, a door stream is announced from Live as any OBS stream.
+- **Video Live cannot take.** `video` is what works from OBS to a viewer, and today that is H.264 only:
+  node-media-server passes HEVC and AV1 on as FLV codec 12 and 13, flv.js (the player, and the picture under the shared
+  player's buttons) plays codec 7 only, so every viewer would see nothing (the recorder's ffmpeg reads HEVC from version
+  8 on, not 6.1; `test/obs-refused.test.js` shows each with a real file). OpenRestream refuses any other video at the door and tells
+  Live `POST /internal/openre/rtmp-door/refused { stream_ref, reason, video, words }` (the same token; `reason`
+  `video_not_taken` or `no_picture`; `words` plain text of at most 400 characters, else 400; an unknown `stream_ref`
+  404). Live's own RTMP server does the same without the door: the first video message of a publish decides, and HEVC,
+  AV1, VP9 or any other is closed at once, with the words in OBS's log (an `onStatus` error). A key refused that way
+  makes its next publish (OBS reconnects by itself) wait up to 3 s for its first video, so a reconnect with the same
+  video is refused before a stream is made and no follower hears of it. The sentence, with the way to fix it, is kept
+  for the slot (or the account key) for 10 minutes, in memory, and shown only to the streamer: Go live's line for the
+  slot, the studio's connection card and the dashboard (`server/streaming/obs-refused.js`, `public/js/obs-refused.js`).
+  It goes as soon as a stream of the slot runs. It is never in a public answer or an event.
 
 - **Ending at the door.** Closing the push alone ends nothing: OpenRestream would push again 500 ms later. So End now,
   a force end by staff, a ban (the person, their alts, an address), a renewed key (a slot's or the account's), a

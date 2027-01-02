@@ -7,7 +7,8 @@
  *   POST /internal/openre-events   the endpoint of Live's OpenVibe.Events subscription (topic
  *                                  openre.session.*), signed with OPENRE_EVENTS_SECRET. Each event
  *                                  is applied exactly once (openvibe-sdk inbox, consumer
- *                                  'live-openre-mirror'), in revision order per session.
+ *                                  'live-openre-mirror'), in revision order per session. openre.session.audience
+ *                                  (each place's totals) goes to server/openre/audience-recap.js.
  *   reconcile (every 30 s)         mirrors live heartbeats and verifies a bounded page of recent detached ends.
  *                                  Detached verification never refreshes a heartbeat or revives a stream.
  *
@@ -62,6 +63,8 @@ async function apply(event) {
     const sessionId = String(p.session_id || (event.subject && event.subject.id) || '');
     const revision = Number(event.subject && event.subject.revision) || 0;
     if (event.source !== 'openre' || (event.subject?.id && event.subject.id !== sessionId)) return { outcome: 'ignored' };
+    // Each place's totals once a counted session ended: the stream's "who came from where" card (LIVE_AUDIENCE_RECAP).
+    if (type === 'openre.session.audience') return require('./audience-recap').record(event);
     if (!/^openre\.session\.(started|ended|failed)$/.test(type) || !/^ses_[0-9A-HJKMNP-TV-Z]{26}$/.test(sessionId)) return { outcome: 'ignored' };
     const known = await db.get('SELECT * FROM openre_sessions WHERE session_id = ?', [sessionId]);
     if (known && known.revision >= revision) return { outcome: 'stale' };
@@ -168,7 +171,12 @@ async function apply(event) {
             },
         };
     }
-    return owner ? db.withBroadcastLifecycle(owner.user_id, recordEnd) : recordEnd();
+    const out = owner ? await db.withBroadcastLifecycle(owner.user_id, recordEnd) : await recordEnd();
+    // A door session (OBS through OpenRestream's RTMP door) is not mirrored, but Live's feed of the stream reads it: once
+    // this is committed, the feed forgets it (its places were ended there while OBS may stay connected).
+    const feed = require('./live-feed');
+    if (!feed.readsDoor(sessionId)) return out;
+    return { ...out, after: async () => { feed.sessionEnded(sessionId); if (out.after) await out.after(); } };
 }
 
 async function finishMirror(sessionId, streamId, state) {

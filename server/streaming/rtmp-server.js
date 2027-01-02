@@ -12,6 +12,7 @@ const db = require('../db/database');
 const recorder = require('./recorder');
 const { createResumeGrace, RTMP_RESUME_GRACE_MS } = require('./resume-grace');
 const door = require('./rtmp-door');
+const refused = require('./obs-refused');
 
 /**
  * Whether a live RTMP stream has already been fed (a reconnect after a Live restart carries it on): Media holds a
@@ -27,6 +28,8 @@ async function wasFed(streamId) {
 
 const RTMP_HEARTBEAT_INTERVAL_MS = 30000; // Refresh live stream timestamp while RTMP session is active
 const RECORD_WAIT_VIDEO_MS = 20000;        // how long the recording waits for the publisher's first video
+const VIDEO_DECIDE_MS = 3000;              // how long a refused key's next publish waits for its first video
+const REFUSE_CLOSE_MS = 1000;              // OBS reads the words (into its log) before its connection is closed
 
 /**
  * Ask Media to pull as soon as this publisher has sent a picture, without the old fixed delay or codec polling.
@@ -96,6 +99,41 @@ function takeDoorPublishes() {
             message.streamName = entry.streamKey;
         }
         return onPublish.call(this, message);
+    };
+}
+
+/**
+ * Video Live cannot pass on (obs-refused.js TAKES): the first video message of a publish decides. node-media-server would
+ * pass HEVC and AV1 on as FLV codec 12 and 13, which Live's players do not play and the recorder cannot read. Such a
+ * publish is closed at once, with the reason in OBS's log (an onStatus error) and for the streamer where they go live.
+ */
+const FOURCC = { 0x68766331: 'hevc', 0x61763031: 'av1', 0x76703039: 'vp9' };   // hvc1, av01, vp09 (enhanced RTMP)
+function videoOf(payload) {
+    if (payload[0] & 0x80) return payload.length >= 5 ? FOURCC[payload.readUInt32BE(1)] || 'other' : 'other';
+    return { 7: 'avc', 12: 'hevc', 13: 'av1' }[payload[0] & 0x0f] || 'other';
+}
+function refuseVideoLiveCannotTake() {
+    const Session = require('node-media-server/src/node_rtmp_session');
+    if (Session.prototype.ovVideoCheck) return;
+    const handle = Session.prototype.rtmpVideoHandler;
+    Session.prototype.ovVideoCheck = true;
+    Session.prototype.rtmpVideoHandler = function () {
+        if (this.ovVideoRefused) return undefined;
+        const p = this.parserPacket;
+        if (!this.ovVideo && this.isPublishing && p && Buffer.isBuffer(p.payload) && p.header.length > 0) {
+            this.ovVideo = videoOf(p.payload.subarray(0, p.header.length));
+            if (this.ovVideoSeen) this.ovVideoSeen();
+            if (!refused.TAKES.includes(this.ovVideo)) {
+                const video = this.ovVideoRefused = this.ovVideo;
+                console.log(`[RTMP] Refused a publish: ${video} video, which Live cannot pass on`);
+                this.sendStatusMessage(this.publishStreamId, 'error', 'NetStream.Publish.Rejected', refused.wordsFor('video_not_taken', video));
+                refused.refuse(this.ovDoor || String(this.publishStreamPath).split('/').pop(), video)
+                    .catch((e) => console.warn(`[RTMP] refused ${video} video, not kept for the streamer: ${e.message}`));
+                setTimeout(() => this.reject(), REFUSE_CLOSE_MS);
+                return undefined;
+            }
+        }
+        return handle.apply(this, arguments);
     };
 }
 
@@ -195,6 +233,7 @@ class RTMPServer extends EventEmitter {
         };
 
         this.nms = new NodeMediaServer(nmsConfig);
+        refuseVideoLiveCannotTake();
 
         // ── Auth: Validate stream key on publish ─────────────
         this.nms.on('prePublish', async (id, streamPath, args) => {
@@ -209,6 +248,8 @@ class RTMPServer extends EventEmitter {
             const publisher = require('./first-media').watchRtmpSession(this.nms, id, { trackPicture: true });
             noteGoodbye(this.nms.getSession(id));
             const doorEntry = this.nms.getSession(id)?.ovDoor || null;   // came through OpenRestream's door
+            const session = this.nms.getSession(id);
+            const videoRefused = () => !!session?.ovVideoRefused;   // its first video was one Live cannot take: no stream
             const refuse = () => {
                 publisher.forget();
                 const session = this.nms.getSession(id);
@@ -262,6 +303,15 @@ class RTMPServer extends EventEmitter {
                 refuse();
                 return;
             }
+            // OBS back on a key whose video was refused (it reconnects by itself): nothing is made or taken over, and
+            // no follower hears of a go-live, before its first video says Live can take it (OBS sends its video's
+            // header as it connects: a fixed OBS waits no longer than that; one with no video goes on after 3 s).
+            const ref = doorEntry ? door.refOf(doorEntry) : managedStream ? `live:managed_stream:${managedStream.id}` : `live:user:${resolvedUser.id}`;
+            if (session && !session.ovVideo && refused.waitsForVideo(ref)) {
+                await new Promise((resolve) => { session.ovVideoSeen = resolve; setTimeout(resolve, VIDEO_DECIDE_MS); });
+                session.ovVideoSeen = null;
+            }
+            if (videoRefused()) { publisher.forget(); return; }
 
             // Create or update stream record
             // Look for an existing RTMP stream (created via Go Live page) that's waiting for the RTMP
@@ -327,6 +377,7 @@ class RTMPServer extends EventEmitter {
                 } else {
                     // No pre-created RTMP stream — auto-create one (direct OBS connect without Go Live page)
                     await db.ensureChannel(resolvedUser.id);
+                    if (videoRefused()) { publisher.forget(); return; }
                     const result = await db.createStream({
                         user_id: resolvedUser.id,
                         managed_stream_id: managedStream ? managedStream.id : null,
@@ -359,7 +410,11 @@ class RTMPServer extends EventEmitter {
             // Ensure heartbeat is always set (for stale-stream cleanup)
             await db.run('UPDATE streams SET last_heartbeat = ov_now() WHERE id = ?', [streamId]);
             // The disconnected publisher can still stamp its first media, but does not own a live slot or start.
-            if (!publisher.isCurrent()) return;
+            if (!publisher.isCurrent()) {
+                // Refused for its video while the stream was being made for it: no stream is left live for it.
+                if (videoRefused() && !rtmpStream) await db.endStream(streamId, 'ingest_ended');
+                return;
+            }
 
             // A throw inside a timer is an uncaught exception, and the process exits on those — one
             // "database is locked" here would drop every live stream, not just this one.
@@ -385,6 +440,8 @@ class RTMPServer extends EventEmitter {
             });
             if (doorEntry) await door.carry(doorEntry, streamId).catch((e) => console.warn(`[RTMP] door name for stream ${streamId}: ${e.message}`));
             console.log(`[RTMP] Stream started: ${resolvedUser.username} (stream ${streamId})`);
+            // A stream of the slot runs: why OBS was refused before is no longer so.
+            refused.clear(ref);
 
             // Emit event for restream auto-start
             this.emit('publish', { streamId, userId: resolvedUser.id, streamKey });
@@ -416,6 +473,7 @@ class RTMPServer extends EventEmitter {
 
             // Said goodbye, or lost? Read before anything is awaited: the library ends a broken socket's session first.
             const bye = saidGoodbye(this.nms.getSession(id));
+            const videoGone = !!this.nms.getSession(id)?.ovVideoRefused;   // closed for video Live cannot take
             const info = this.activeStreams.get(streamKey);
 
             if (info?.sessionId === id) {
@@ -435,6 +493,10 @@ class RTMPServer extends EventEmitter {
                 // its stream is being ended, nothing is held.
                 this.activeStreams.delete(streamKey);
                 if (info.closedByLive) return;
+                if (videoGone) {   // OBS reconnects with the same video and is refused again: nothing to hold it for
+                    await db.endStream(info.streamId, 'ingest_ended');
+                    return;
+                }
                 this.resumeGrace.hold(streamKey, { streamId: info.streamId, userId: info.userId, streamKey });
                 console.log(`[RTMP] Publisher left stream ${info.streamId} (${maskKey(streamKey)}): kept ${Math.round(RTMP_RESUME_GRACE_MS / 1000)} s for a reconnect`);
             } else {
