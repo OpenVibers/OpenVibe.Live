@@ -215,6 +215,7 @@
         "/js/card-preview-live.js",
         "/shared/ov-tabs.js",
         "/js/app-channel.js",
+        "/js/channel-rerun.js",
         "/js/viewer-deck.js",
         "/js/bench-stream-watch.js",
         "/js/everybody-plays.js",
@@ -320,6 +321,9 @@
     },
     "homeRest": {
       "js": ["/js/home-rest.js"]
+    },
+    "homeLoops": {
+      "js": ["/js/home-loops.js"]
     },
     "tv": {
       "css": [
