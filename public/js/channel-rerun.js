@@ -3,7 +3,9 @@
  * carries `rerun`, the offline screen plays the recording OpenRestream plays again (GET
  * /api/streams/channel/:username/rerun.flv) with a plain "Rerun" chip, the day it was recorded and the rerun's own
  * viewers. Never "LIVE": a rerun is not a live stream. When the feed ends (the rerun ended, or the streamer went live)
- * the page loads the channel again; a feed that fails is not tried again for a minute, the offline screen shows instead.
+ * the page draws its offline screen and checks the channel at once; a feed that fails is not tried again for a minute, the
+ * offline screen shows instead. The offline page's status check (app-channel.js _followRerun) starts a rerun that began
+ * after the page opened, drops one that is over, and keeps the day of the recording that plays now (update).
  */
 (function () {
     'use strict';
@@ -18,6 +20,32 @@
         return `Recorded ${d.toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' })}`;
     }
     const watchingLine = (n) => (n > 0 ? `${n} watching the rerun` : '');
+
+    /** The chip and the lines under the picture: "Rerun", the recording's day, the rerun's own viewers. */
+    function fillTags(tags, rerun) {
+        const chip = document.createElement('span');
+        chip.className = 'ch-rerun-chip';
+        chip.textContent = 'Rerun';
+        const lines = [recordedLine(rerun.recorded_at), watchingLine(Number(rerun.viewers) || 0)].filter(Boolean).map((line) => {
+            const s = document.createElement('span');
+            s.className = 'ch-rerun-line';
+            s.textContent = line;
+            return s;
+        });
+        tags.replaceChildren(chip, ...lines);
+    }
+
+    /** Whether this channel's rerun plays on the page now. */
+    const playing = (username) => Boolean(now && username && now.username === username);
+    /** Whether a rerun of this channel may be tried now (its feed did not fail in the last minute). */
+    const mayPlay = (username) => Date.now() - (failedAt.get(username) || 0) >= RETRY_MS;
+
+    /** A newer answer about the rerun that plays: the next recording's day, the viewers now. The picture goes on. */
+    function update(username, rerun) {
+        if (!playing(username) || !rerun || rerun.rerun !== true) return false;
+        fillTags(now.tags, rerun);
+        return true;
+    }
 
     function stop() {
         const p = now;
@@ -36,7 +64,7 @@
         stop();
         const username = ch && ch.username;
         if (!host || !username || !rerun || rerun.rerun !== true) return false;
-        if (Date.now() - (failedAt.get(username) || 0) < RETRY_MS) return false;
+        if (!mayPlay(username)) return false;
         const box = document.createElement('div');
         box.className = 'ch-rerun';
         const video = document.createElement('video');
@@ -45,20 +73,10 @@
         video.setAttribute('aria-label', `Rerun of ${ch.display_name || username}'s stream`);
         const tags = document.createElement('div');
         tags.className = 'ch-rerun-tags';
-        const chip = document.createElement('span');
-        chip.className = 'ch-rerun-chip';
-        chip.textContent = 'Rerun';
-        tags.append(chip);
-        for (const line of [recordedLine(rerun.recorded_at), watchingLine(Number(rerun.viewers) || 0)]) {
-            if (!line) continue;
-            const s = document.createElement('span');
-            s.className = 'ch-rerun-line';
-            s.textContent = line;
-            tags.append(s);
-        }
+        fillTags(tags, rerun);
         box.append(video, tags);
         host.replaceChildren(box);
-        const mine = { username, player: null, video, box };
+        const mine = { username, player: null, video, box, tags };
         now = mine;
         let gone = false;
         const began = Date.now();
@@ -91,5 +109,5 @@
     // Leaving the channel page stops the picture and its sound.
     document.addEventListener('ov:page', (e) => { if (!e.detail || e.detail.page !== 'channel') stop(); });
 
-    window.ChannelRerun = { show, stop, recordedLine };
+    window.ChannelRerun = { show, stop, update, playing, mayPlay, recordedLine };
 })();

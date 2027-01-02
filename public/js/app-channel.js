@@ -1367,6 +1367,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         if (liveStreams.length > 0) {
             // ── LIVE STATE ──
             if (window.ChannelRerun) ChannelRerun.stop(); // a real stream always wins over the rerun
+            _offlineView = null; // and an offline status answer still on its way starts no rerun behind it
             document.getElementById('ch-live-area').style.display = '';
             document.getElementById('ch-offline-area').style.display = 'none';
             _setChannelLive(true);
@@ -5074,14 +5075,41 @@ function _lastLive(data) {
 }
 
 
+// Always on: what the offline screen was drawn from, so the status check can draw it again with or without the rerun.
+let _offlineView = null;
+
+/**
+ * Always on: the offline page's status check (startOfflineStatusPoll) says whether a rerun plays now. One that began
+ * after the page opened starts here, one that is over is dropped for the ordinary offline screen, and one that goes on
+ * keeps the day of the recording that plays now. No reload, and a feed that failed a moment ago is not tried again yet.
+ */
+function _followRerun(username, answer) {
+    const view = _offlineView;
+    if (!window.ChannelRerun || !view || !view.ch || view.ch.username !== username || currentChannelUsername !== username) return;
+    const rerun = answer && answer.rerun && answer.rerun.rerun === true ? answer.rerun : null;
+    if (ChannelRerun.playing(username)) {
+        if (rerun) ChannelRerun.update(username, rerun);
+        else _renderOfflineScreen(view.ch, { ...view.data, rerun: null });
+    } else if (rerun && ChannelRerun.mayPlay(username)) {
+        _renderOfflineScreen(view.ch, { ...view.data, rerun });
+    }
+}
+
+// The rerun's feed ended (it is over, or the streamer went live): the ordinary offline screen, and the status check
+// asked again in a moment (it opens a live stream, or a rerun that still plays once its minute has passed).
+function _rerunGone(ch, data) {
+    if (currentChannelUsername !== ch.username) return;
+    _renderOfflineScreen(ch, { ...data, rerun: null });
+    if (typeof _accelerateStreamStatusPoll === 'function') _accelerateStreamStatusPoll();
+}
+
 function _renderOfflineScreen(ch, data) {
     const host = document.getElementById('ch-offline-screen');
     if (!host) return;
+    _offlineView = { ch, data: data || {} };
     _stopOfflineCycler(); // clear any prior offline cycler before re-rendering
-    // Always on: the channel plays its rerun here (channel-rerun.js); when it ends, the channel is loaded again.
-    if (window.ChannelRerun && data && data.rerun && ChannelRerun.show(host, ch, data.rerun, () => {
-        if (currentChannelUsername === ch.username) loadChannelPage(ch.username);
-    })) return;
+    // Always on: the channel plays its rerun here (channel-rerun.js) while the answer carries it.
+    if (window.ChannelRerun && data && data.rerun && ChannelRerun.show(host, ch, data.rerun, () => _rerunGone(ch, data))) return;
     if (window.ChannelRerun) ChannelRerun.stop();
     const type = ch && ch.offline_screen_type;
     const url = ch && ch.offline_screen_url;
@@ -5446,7 +5474,9 @@ function startOfflineStatusPoll(username) {
                 stopStreamStatusPoll();
                 loadChannelPage(username);
                 toast(`${username} is now live!`, 'success');
+                return;
             }
+            _followRerun(username, data);
         } catch { /* silent */ }
     };
 

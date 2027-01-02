@@ -64,6 +64,81 @@ function page(html) {
     console.log('  ✓ a feed that ends loads the channel again once; leaving the page stops it');
 }
 
+// The open channel page follows the rerun by itself (app-channel.js _followRerun, run as written): its status check
+// starts a rerun that began after the page opened, keeps the day of the recording that plays now, drops one that is
+// over, and a feed that ends draws the offline screen and asks again soon instead of loading the channel.
+{
+    const { ctx, window, document } = page('<div id="ch-offline-screen"></div>');
+    const players = [];
+    ctx.flvjs = {
+        isSupported: () => true,
+        Events: { ERROR: 'error', LOADING_COMPLETE: 'complete' },
+        createPlayer(source) {
+            const handlers = {};
+            const p = { source, handlers, destroyed: false, on: (e, fn) => { handlers[e] = fn; }, attachMediaElement() {}, load() {}, play: () => Promise.resolve(),
+                pause() {}, unload() {}, detachMediaElement() {}, destroy() { p.destroyed = true; } };
+            players.push(p);
+            return p;
+        },
+    };
+    vm.runInContext(read('js/channel-rerun.js'), ctx);
+    const R = ctx.ChannelRerun = window.ChannelRerun;
+    const channel = read('js/app-channel.js');
+    const start = channel.indexOf('// Always on: what the offline screen was drawn from');
+    const end = channel.indexOf('// Compact "top content" cycler');
+    assert.ok(start >= 0 && end > start, 'the rerun\'s follower is in app-channel.js');
+    let reloads = 0;
+    let faster = 0;
+    Object.assign(ctx, { currentChannelUsername: 'rewinder', esc: (v) => String(v), _stopOfflineCycler() {}, loadChannelPage() { reloads++; },
+        _accelerateStreamStatusPoll() { faster++; } });
+    vm.runInContext(channel.slice(start, end), ctx);
+    const host = document.getElementById('ch-offline-screen');
+    const ch = { username: 'rewinder', offline_screen_type: 'video', offline_screen_url: '/data/offline/loop.mp4' };
+    const dec20 = { rerun: true, recorded_at: '2026-12-20T18:00:00Z', viewers: 1 };
+    const dec12 = { rerun: true, recorded_at: '2026-12-12T18:00:00Z', viewers: 4 };
+    const lines = () => [...host.querySelectorAll('.ch-rerun-line')].map((e) => e.textContent);
+
+    ctx._renderOfflineScreen(ch, { last_session: null });
+    const offline = host.querySelector('video.ch-offline-media');
+    assert.ok(offline, 'the page opened on the ordinary offline screen');
+    ctx._followRerun('rewinder', { streams: [] });
+    assert.strictEqual(host.querySelector('video.ch-offline-media'), offline, 'no rerun in the answer: nothing is drawn again');
+
+    ctx._followRerun('rewinder', { streams: [], rerun: dec20 });
+    assert.strictEqual(players.length, 1, 'a rerun that began after the page opened starts');
+    assert.ok(R.playing('rewinder') && host.querySelector('.ch-rerun-chip'));
+    assert.deepStrictEqual(lines(), [R.recordedLine(dec20.recorded_at), '1 watching the rerun']);
+
+    ctx._followRerun('rewinder', { streams: [], rerun: dec12 });
+    assert.strictEqual(players.length, 1, 'the next recording plays in the same picture');
+    assert.ok(!players[0].destroyed);
+    assert.deepStrictEqual(lines(), [R.recordedLine(dec12.recorded_at), '4 watching the rerun'], 'the day of the recording that plays now');
+    assert.notStrictEqual(lines()[0], R.recordedLine(dec20.recorded_at));
+    console.log('  ✓ an open page starts a rerun by itself and shows the day of the recording that plays now');
+
+    ctx._followRerun('rewinder', { streams: [] });
+    assert.ok(players[0].destroyed, 'a rerun that is over is dropped');
+    assert.ok(!R.playing('rewinder'));
+    assert.ok(host.querySelector('video.ch-offline-media') && !host.querySelector('.ch-rerun'), 'the ordinary offline screen is back');
+
+    ctx.currentChannelUsername = 'other';
+    ctx._followRerun('rewinder', { streams: [], rerun: dec20 });
+    assert.strictEqual(players.length, 1, 'an answer for a channel the viewer has left changes nothing');
+    ctx.currentChannelUsername = 'rewinder';
+
+    ctx._followRerun('rewinder', { streams: [], rerun: dec20 });
+    assert.strictEqual(players.length, 2);
+    players[1].handlers.complete(); // its feed ends at once: the streamer went live, or it failed
+    assert.strictEqual(reloads, 0, 'the channel is not loaded again');
+    assert.strictEqual(faster, 1, 'the status check is asked again soon');
+    assert.ok(host.querySelector('video.ch-offline-media'), 'the offline screen instead');
+    ctx._followRerun('rewinder', { streams: [], rerun: dec20 });
+    assert.strictEqual(players.length, 2, 'a feed that just failed is not tried again at every check');
+    assert.ok(!R.mayPlay('rewinder'));
+    assert.strictEqual(R.update('rewinder', dec20), false, 'nothing to update while nothing plays');
+    console.log('  ✓ an over rerun is dropped in place; an ended feed draws the offline screen, no reload and no loop');
+}
+
 // The home's row.
 {
     const { ctx, window, document } = page('<div class="container"><div id="stream-grid-live"></div><div class="home-agents" id="home-agents" hidden></div><div id="after"></div></div>');
@@ -136,6 +211,7 @@ const loaderCheck = (async () => {
     assert.deepStrictEqual(f.homeLoops.js, ['/js/home-loops.js']);
     assert.ok(f.channel.js.includes('/js/channel-rerun.js'));
     assert.ok(/ChannelRerun\.show\(host, ch, data\.rerun/.test(read('js/app-channel.js')));
+    assert.ok(/_followRerun\(username, data\)/.test(read('js/app-channel.js')), 'the offline status check follows the rerun');
     console.log('  ✓ the home and the channel page are wired to them');
 }
 

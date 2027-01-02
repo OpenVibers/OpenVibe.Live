@@ -938,12 +938,16 @@ router.get('/channel/:username/live', optionalAuth, async (req, res) => {
             const policy = await moderation.getChannelModeration(channel.id);
             chatLimits = publicChatLimits(policy.settings || {});
         }
+        // Always on (LIVE_RERUNS): the offline page's poll learns here that a rerun plays now (or no longer does) and starts
+        // or drops it in place, with the day of the recording that plays. A real stream always wins: no rerun beside one.
+        const rerun = liveStreams.length ? null : await require('../openre/reruns').forChannel(channel.user_id);
         res.json({
             channel: { username: channel.username, display_name: channel.display_name, user_id: channel.user_id,
                 subject_id: await require('../auth/identity-sync').subjectOf(channel.user_id),
                 is_nsfw: Number(channel.is_nsfw) ? 1 : 0,   // marked mature while a stream runs: the stream's own flag is from its start
                 ...(chatLimits ? { chat_limits: chatLimits } : {}) },
             streams: liveStreams,
+            ...(rerun ? { rerun } : {}),
         });
     } catch (err) {
         console.error('[Channels] Live-only error:', err.message);
