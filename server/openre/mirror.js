@@ -17,6 +17,7 @@
 const db = require('../db/database');
 const client = require('./openre-client');
 const { authorityOf } = require('./authority');
+const reruns = require('./reruns');
 
 const CONSUMER = 'live-openre-mirror';
 const RECONCILE_MS = 30000;
@@ -64,6 +65,8 @@ async function apply(event) {
     if (!/^openre\.session\.(started|ended|failed)$/.test(type) || !/^ses_[0-9A-HJKMNP-TV-Z]{26}$/.test(sessionId)) return { outcome: 'ignored' };
     const known = await db.get('SELECT * FROM openre_sessions WHERE session_id = ?', [sessionId]);
     if (known && known.revision >= revision) return { outcome: 'stale' };
+    // Always on: OpenRestream playing recordings again is never a live stream here (no row, no announcement: reruns.js).
+    if (type === 'openre.session.started' && reruns.isRerun(p)) return await reruns.started({ sessionId, revision, slotId: slotRef(p), payload: p });
 
     if (type === 'openre.session.started') {
         const slotId = slotRef(p);
@@ -398,6 +401,7 @@ async function reconcileOnce() {
         }
         const proofs = await Promise.all(detached.map(r => verifyDetached(r).catch(err => { logProofError(err); return false; })));
         await relinkRecent();
+        await reruns.reconcile().catch(err => console.warn('[OpenRestream] rerun reconcile failed:', err.message));
         return n + proofs.filter(Boolean).length;
     } finally { reconciling = false; }
 }
