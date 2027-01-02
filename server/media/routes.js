@@ -425,7 +425,6 @@ router.post('/queue/:id/fail', requireAuth, async (req, res) => {
 router.get('/downloader/status', requireAuth, (req, res) => {
     res.json({
         available: downloader.isAvailable(),
-        cache_dir: downloader.CACHE_DIR,
     });
 });
 
