@@ -452,8 +452,15 @@ OpenRestream's `docs/rtmp-door.md` (`OPENRE_RTMP_DOOR=on` there); Live's half is
   announce answered `409 openre.feed_in_door` is final: no retry, one journal line
   (`… feeds its places from the RTMP door (openre.feed_in_door); Live announces no copy`), and Live looks for the
   door's session once a second for 30 s (it opens at the door worker's next beat). The Restream tab, Start and Stop
-  work on that session as on Live's own. Live never ends or holds it: OBS leaving, or Live ending the stream at the
-  door, ends it there. With the places off there, a door stream is announced from Live as any OBS stream.
+  work on that session as on Live's own. Live never holds it, and ends it in one case only: OBS leaving, or Live ending
+  the stream at the door, ends it there. The one case is the way back to Live's own restreaming during a door stream
+  (`server/openre/move.js`): Live ends the door's session there, which ends the places only (OBS's push to Live goes
+  on). It starts its own restreams only once that session has ended, either by its `openre.session.ended` event or by
+  reading the session once a second for 30 s. If the end is refused or does not come by then, Live restreams nothing of
+  that stream, so no place ever gets two streams. When the door's session ends there while OBS stays connected (the
+  places ended there), the `openre.session.ended` (or `failed`) event makes Live forget that session id
+  (`server/openre/mirror.js`, `live-feed.js` `sessionEnded`). The Restream tab then shows no place running, and Live's
+  stream goes on. With the places off there, a door stream is announced from Live as any OBS stream.
 - **Video Live cannot take.** `video` is what works from OBS to a viewer, and today that is H.264 only:
   node-media-server passes HEVC and AV1 on as FLV codec 12 and 13, flv.js (the player, and the picture under the shared
   player's buttons) plays codec 7 only, so every viewer would see nothing (the recorder's ffmpeg reads HEVC from version

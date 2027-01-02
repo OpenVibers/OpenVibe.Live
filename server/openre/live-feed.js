@@ -49,7 +49,11 @@
  * stream is announced as any OBS stream (the door's places may be off there); `409 openre.feed_in_door` is final: no
  * retry, one log line, and Live looks for the door's session a few times (it starts at the door worker's next beat).
  * The Restream tab, a Start and a Stop then read and act on that session, as on Live's own. Live never ends or holds a
- * door session: OBS leaving, or Live ending the stream at the door (rtmp-door.js endStream), ends it there.
+ * door session: OBS leaving, or Live ending the stream at the door (rtmp-door.js endStream), ends it there. Two
+ * exceptions, both while OBS stays connected: the way back to Live's own restreaming (move.js look, leaveDoor()) ends
+ * the door's session there (its places only) and lets Live restream the stream once it has ended, never beside it; and
+ * a door session ended there (openre.session.ended or failed, mirror.js: sessionEnded()) is forgotten, so nothing reads
+ * its places any more.
  */
 const db = require('../db/database');
 const client = require('./openre-client');
@@ -543,6 +547,79 @@ async function adopt(carried = []) {
     }
 }
 
+// Door sessions a way back waits to see ended (leaveDoor): session id → wakes that wait (sessionEnded).
+const doorEnds = new Map();
+
+/**
+ * The way back to Live's own restreaming (move.js look) of a stream that came in through the door: the door's session
+ * there is ended, which ends its places only (OBS's push to Live goes on, and the door starts no other session for that
+ * connection), and the feed stops once it has ended. → null: not a door stream (the caller stops it as before); true:
+ * no door session feeds the places any more, Live may restream the stream; false: the end was refused or did not come
+ * in doorLooks × doorLookMs, the places may still run from the door, so Live restreams nothing of this stream.
+ */
+async function leaveDoor(streamId, reason = 'feed_failed') {
+    const feed = feeds.get(Number(streamId));
+    if (!feed || !feed.door) return null;
+    let sid = feed.sessionId;
+    if (!sid) {
+        try { sid = await client.doorSession(feed.slotId, { subject: feed.subject }); } catch (err) {
+            console.warn(`[OpenRe.Stream] stream ${feed.streamId}: the door's session could not be read (${err.message}); Live restreams nothing of it`);
+            return false;   // unread: it may feed the places
+        }
+    }
+    if (sid) {
+        let ended = false;
+        try { await client.endSession(sid, { subject: feed.subject, reason }); } catch (err) {
+            ended = err.status === 404 || err.status === 409;   // gone there already
+            if (!ended) { console.warn(`[OpenRe.Stream] stream ${feed.streamId}: ending the door's session ${sid} failed (${err.message}); Live restreams nothing of it`); return false; }
+        }
+        if (!ended && !await doorEnded(sid)) {
+            console.warn(`[OpenRe.Stream] stream ${feed.streamId}: the door's session ${sid} did not end in time; Live restreams nothing of it`);
+            return false;
+        }
+    }
+    console.log(`[OpenRe.Stream] stream ${feed.streamId}: the door's session ${sid || '(none seen)'} no longer feeds its places; OBS stays connected`);
+    await stop(feed.streamId, reason);   // a door feed: nothing more is ended there
+    return true;
+}
+
+/** true once the door's session has ended there: its event (sessionEnded) or a read, every doorLookMs, doorLooks times. */
+async function doorEnded(sid) {
+    let heard = false, wake = () => {};
+    doorEnds.set(sid, () => { heard = true; wake(); });
+    try {
+        for (let look = 0; !heard && look < settings.doorLooks; look++) {
+            let s = null;
+            try { s = await client.getSession(sid); } catch (err) { if (err.status === 404) return true; }
+            if (s && (s.state === 'ended' || s.state === 'failed')) return true;
+            if (heard) break;
+            await new Promise((r) => { const t = setTimeout(r, settings.doorLookMs); wake = () => { clearTimeout(t); r(); }; });
+        }
+        return heard;
+    } finally { doorEnds.delete(sid); }
+}
+
+/**
+ * openre.session.ended or failed (mirror.js): a door session is over there while OBS may stay connected (its places
+ * ended only). The feed that had it forgets it, so the Restream tab, the channel page and the watch read no places of
+ * it, and a way back waiting for that end goes on. → whether a feed had it.
+ */
+function sessionEnded(sessionId) {
+    const wake = doorEnds.get(sessionId);
+    if (wake) wake();
+    let had = false;
+    for (const f of feeds.values()) {
+        if (!f.door || f.sessionId !== sessionId) continue;
+        f.sessionId = null;
+        had = true;
+        console.log(`[OpenRe.Stream] stream ${f.streamId}: the door's session ${sessionId} ended there; Live reads its places no more`);
+    }
+    return had;
+}
+
+/** Whether a feed reads this door session, or a way back waits for its end (mirror.js: its end is for sessionEnded). */
+const readsDoor = (sessionId) => doorEnds.has(sessionId) || [...feeds.values()].some((f) => f.door && f.sessionId === sessionId);
+
 /** The OpenRestream session a stream feeds now, or null. */
 const sessionOf = (streamId) => { const f = feeds.get(Number(streamId)); return f && f.state === 'fed' ? f.sessionId : null; };
 
@@ -553,4 +630,4 @@ const list = () => [...feeds.values()].map((f) => ({ stream_id: f.streamId, user
 /** 'fed', 'starting', 'waiting' or 'error' for a stream Live feeds or is handing over, else null. */
 const stateOf = (streamId) => { const f = feeds.get(Number(streamId)); return f ? f.state : null; };
 
-module.exports = { start, stop, release, ended, move, adopt, sessionOf, stateOf, list, whenFed, forget, holdOn, heldOf, endHeldFor, forgetHeld, settings, _feeds: feeds, _pending: pending, _holds: holds };
+module.exports = { start, stop, release, ended, move, adopt, leaveDoor, sessionEnded, readsDoor, sessionOf, stateOf, list, whenFed, forget, holdOn, heldOf, endHeldFor, forgetHeld, settings, _feeds: feeds, _pending: pending, _holds: holds };
