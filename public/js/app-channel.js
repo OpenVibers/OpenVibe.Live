@@ -1200,13 +1200,54 @@ function _applyChatHistoryLinks(username) {
     }
 }
 
-async function loadChannelPage(username, managedStreamRef = null, legacySessionId = null) {
+// The channel's answer did not come (a restart, a dropped connection, a busy minute): the visitor stays at this address and the page
+// asks again by itself, at once when the connection is back. It used to say "Channel not found" and go to the home page (2027-01-02).
+// A page that is already drawn stays as it is and says nothing.
+const CHANNEL_AGAIN_MS = [1200, 2500, 5000, 9000, 15000, 20000];
+let _channelAgain = null;
+function _channelAgainStop() {
+    if (!_channelAgain) return;
+    clearTimeout(_channelAgain.timer); window.removeEventListener('online', _channelAgain.now);
+    _channelAgain = null;
+}
+function _channelAgainSoon(args, tries, fresh) {
+    _channelAgainStop();
+    const [username] = args;
+    const now = () => {
+        _channelAgainStop();
+        if (currentChannelUsername !== username || currentPage !== 'channel') return;      // they went on
+        if (fresh) currentChannelUsername = null;       // the first drawing of this channel is still to come
+        loadChannelPage(...args, tries + 1);
+    };
+    // A little apart for everyone, so a server that is back is not asked by all at the same moment.
+    _channelAgain = { now, timer: setTimeout(now, CHANNEL_AGAIN_MS[Math.min(tries, CHANNEL_AGAIN_MS.length - 1)] * (0.8 + Math.random() * 0.5)) };
+    window.addEventListener('online', now);
+    if (fresh) _channelAway(tries, now);
+}
+function _channelAway(tries, now) {
+    const page = document.getElementById('page-channel'); if (!page) return;
+    let box = document.getElementById('ch-away');
+    if (!box) { box = document.createElement('div'); box.id = 'ch-away'; box.className = 'ch-away'; box.setAttribute('role', 'status'); page.prepend(box); }
+    const words = navigator.onLine === false ? 'You are offline. This channel opens by itself when you are back.'
+        : tries < 2 ? 'One moment, this channel is on its way.' : 'This channel is taking longer than usual. It opens by itself as soon as it can.';
+    if (box.dataset.words === words) return;
+    box.dataset.words = words;
+    const p = document.createElement('p'); p.textContent = words;
+    box.replaceChildren(p);
+    if (tries < 2) return;
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'btn btn-outline'; b.textContent = 'Try now'; b.addEventListener('click', () => { if (_channelAgain) _channelAgain.now(); });
+    box.append(b);
+}
+
+async function loadChannelPage(username, managedStreamRef = null, legacySessionId = null, tries = 0) {
+    _channelAgainStop();
+    let fresh = false, arrived = false;
     if (typeof activatePrintedPasteCounts === 'function') activatePrintedPasteCounts(document.getElementById('ch-pastes-grid'));
     _restoreChannelChat();
     _watchTabsClip();
     let offlineBlocks = null;
     try {
-        const isNewChannel = currentChannelUsername !== username;
+        const isNewChannel = fresh = currentChannelUsername !== username;
         currentChannelUsername = username;
         _applyChatHistoryLinks(username);
         currentChannelDisplayName = null;
@@ -1255,6 +1296,8 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         const earlyChannel = isNewChannel ? _takeEarly(channelApi) : null;
         const data = (earlyChannel && await earlyChannel) || await api(channelApi);
         if (currentChannelUsername !== username || channelKey !== _channelRecordKey(username)) return;
+        arrived = true;
+        document.getElementById('ch-away')?.remove();
         const subject = _profileSubject(username);
         if (subject && (data.channel?.subject_id !== subject || data.channel.username?.toLowerCase() !== username.toLowerCase())) {
             throw Object.assign(new Error('Channel not found'), { status: 404 });
@@ -1525,6 +1568,9 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         Promise.resolve(offlineBlocks).catch(() => {}).then(() => _channelReady());
 
     } catch (e) {
+        if (currentChannelUsername !== username) return;      // an older channel's late failure is not this page's
+        if (!(e && e.status === 404) && !arrived) { console.warn('Channel load:', e && (e.status || e.name || e.message)); _channelAgainSoon([username, managedStreamRef, legacySessionId], tries, fresh); return; }
+        document.getElementById('ch-away')?.remove();
         _channelReady();
         if (e && e.status === 404) {
             // Nobody has this name: say so at this address (the server answered it 404 too), not a toast and the home page.
@@ -1532,9 +1578,8 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
             showNotFound({ title: `No channel called @${username}`, message: 'Nobody streams under this name. The link may be mistyped, or the account was renamed or removed.' });
             return;
         }
+        // The channel is here and one part of it could not be drawn: the rest stays (ov-rum reports the line below).
         console.error('Channel load error:', e);
-        toast('Channel not found', 'error');
-        navigate('/');
     }
 }
 
@@ -5751,8 +5796,7 @@ async function openStream(streamId) {
         startUptime(s.started_at);
     } catch (e) {
         if (e && e.status === 404) return showNotFound({ title: 'This stream is not here', message: 'It ended long ago or the link is mistyped. Live channels are at /@name.' });
-        toast('Stream not found', 'error');
-        navigate('/');
+        showNotFound({ title: 'Could not open this stream', message: 'It did not load just now. Try again in a moment.' });
     }
 }
 
