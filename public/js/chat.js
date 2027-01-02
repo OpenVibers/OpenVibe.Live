@@ -4601,10 +4601,12 @@ function _chatEvApply(el, st) {
     el.classList.toggle('chat-ev--over', over);
     if (over) { clearTimeout(el._ovFresh); el.classList.remove('chat-ev--fresh'); }
     const what = el.querySelector('.chat-ev-what');
-    if (what) what.textContent = over ? 'stream ended' : 'is live';
+    // The quiet line on the channel (or studio) it announced says it in the past: went live, then stream ended.
+    const here = el.classList.contains('chat-ev--here'), mine = here && el.dataset.evMine === '1';
+    if (what) what.textContent = mine ? (over ? 'Your stream ended' : 'You went live') : over ? 'stream ended' : here ? 'went live' : 'is live';
     if (el._ovReply?.ref) {
         const who = el.querySelector('.chat-ev-line b');
-        if (who) el._ovReply.ref.title = _chatReplyTitle(who.textContent + (over ? ' — stream ended' : ' is live'));
+        if (who) el._ovReply.ref.title = _chatReplyTitle(who.textContent + (over ? ' — stream ended' : here ? ' went live' : ' is live'));
     }
     const cta = el.querySelector('.chat-ev-cta');
     if (cta) cta.hidden = over;
@@ -4623,15 +4625,6 @@ function _chatEvApply(el, st) {
     const who = el.querySelector('.chat-ev-line b');
     replay.setAttribute('aria-label', who && who.textContent ? `Watch the replay of ${who.textContent}'s stream` : 'Watch the replay');
 }
-function _chatEvHereState(el, ev) {
-    if (!ev.channelCopy) return;
-    const ended = ev.liveCard?.live === false;
-    el.classList.toggle('chat-ev--over', ended);
-    const what = el.querySelector('.chat-ev-what');
-    const mine = _chatEvIsHere(ev)?.mine;
-    if (what) what.textContent = ended ? (mine ? 'Your stream ended' : 'stream ended') : (mine ? 'You went live' : 'went live');
-}
-
 /** Point a card at its stream (or at none) and ask about it. */
 function _chatEvTrack(el, sid, liveCard = null, channelCopy = false) {
     el._ovLiveCard = channelCopy ? liveCard : null;
@@ -4877,8 +4870,8 @@ function renderChatEventCard(ev, opts = {}) {
             const faceEl = recent.querySelector('.chat-ev-face');
             if (faceEl && ev.username) faceEl.src = ev.subject ? `https://openvibe.network/avatar/u/${ev.subject}?s=64` : `https://openvibe.network/avatar/${encodeURIComponent(ev.username)}?s=64`;
             // The newer announcement's stream is the one the card is about now (an ended first one must not hide Watch).
-            if (!recent.classList.contains('chat-ev--here')) _chatEvTrack(recent, ev.streamId, ev.liveCard, ev.channelCopy);
-            else _chatEvHereState(recent, ev);
+            // The quiet line on its own channel asks too: Chat gives a channel's copy no live_card, Live knows the stream.
+            _chatEvTrack(recent, ev.streamId, ev.liveCard, ev.channelCopy);
             }
             return;
         }
@@ -4889,6 +4882,7 @@ function renderChatEventCard(ev, opts = {}) {
     const here = ev.kind === 'live' && _chatEvIsHere(ev);
     const el = document.createElement('div');
     el.className = `chat-msg system chat-ev chat-ev--${ev.kind}${here ? ' chat-ev--here' : ''}`;
+    if (here && here.mine) el.dataset.evMine = '1';
     if (!_loadingHistory) el.classList.add('chat-msg-new');
     if (opts.delivery) _chatMarkRow(el, opts.delivery.msg, opts.delivery.scope);
     else if (ev.id != null) el.dataset.msgId = String(ev.id);
@@ -4999,8 +4993,8 @@ function renderChatEventCard(ev, opts = {}) {
     _chatRowReply(el, _chatEventReplyFor(ev));
     el.classList.add('chat-event-compact');
     _chatAppendEvent(container, el, ev.kind);
-    if (ev.kind === 'live' && !here) _chatEvTrack(el, ev.streamId, ev.liveCard, ev.channelCopy);
-    else if (here) _chatEvHereState(el, ev);
+    // Every go-live line asks about its stream, the quiet one on its own channel as well (it is the copy people reopen).
+    if (ev.kind === 'live') _chatEvTrack(el, ev.streamId, ev.liveCard, ev.channelCopy);
     if (!_loadingHistory) {
         if (typeof _chatTrim === 'function') _chatTrim(container, MAIN_CHAT_MAX_MESSAGES);
         if (typeof queueFullscreenChatEntry === 'function') {

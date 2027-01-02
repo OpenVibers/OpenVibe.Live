@@ -1,5 +1,7 @@
 'use strict';
 // Channel-chat announcements use Chat’s display state, including on the channel itself and while a stream status is unknown.
+// The copy Chat really returns for a channel carries no live_card (Chat attaches it to Global rows only), so the quiet line on
+// that channel asks Live about its stream: the real-channel-history case below is that row, as Live posts it, with nothing added.
 // Data-only page: no chat server, real stream reads, media, accounts or external requests.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -16,7 +18,7 @@ const cut = (a, b) => { const x = src.indexOf(a), y = src.indexOf(b, x + a.lengt
 const code = cut('const _CHAT_EV_LIVE_RE', 'function _chatEvAsk(wait)') + cut('async function _chatEvRead(ids)', '/* A saved broadcast as a picture card') + cut('function renderChatEventCard(', '/* ── Broadcast timeline cards');
 const setup = `
 const chatSettings = { showTimestamps:true, timestampFormat:'24h' }, _chatStaging = null, _loadingHistory=true;
-const currentUser=null;
+let currentUser=null; window.signIn=(u)=>{currentUser=u;};
 function getChatEl(){ return {messages:document.querySelector('main')}; }
 function _chatActiveScope(){return 'channel:fixture';} function _chatAlreadyShown(){return false;}
 function _chatId(x){return x;} function _chatRowAlreadyRendered(){return false;}
@@ -32,7 +34,10 @@ const fixture = `
 window.makeRow=(id, state, name, at, meta={})=>({id,is_global:0,stream_id:id+50,message_type:'system',message:'🔴 '+name+' is live. Share the stream: https://openvibe.live/@fixture',metadata:{kind:'live_link',url:'https://openvibe.live/@fixture',...meta},live_card:state,timestamp:new Date(at).toISOString()});
 window.show=(row)=>{renderChatEventCard(_chatEventOf(row),{isGlobal:false});return document.querySelector('main').lastElementChild;};
 window.result=(el)=>({what:el.querySelector('.chat-ev-what').textContent,watch:!!el.querySelector('.chat-ev-cta:not([hidden])'),over:el.classList.contains('chat-ev--over'),sid:el.dataset.evStream||null,wide:el.scrollWidth>el.clientWidth+1,picture:!!el.querySelector('.chat-ev-thumb')});
-window.readState=async(value)=>{reply=value;await _chatEvRead([54]);return result(document.querySelector('[data-ev-id="4"]'));};`;
+window.readState=async(value,sid=54,id=4)=>{reply=value;await _chatEvRead([sid]);return result(document.querySelector('[data-ev-id="'+id+'"]'));};
+// A channel's go-live line as Live posts it (server/streaming/live-events.js postLiveLink) and Chat's channel history returns it: no live_card.
+window.channelRow=(id,sid,at)=>({id,is_global:0,stream_id:sid,user_id:null,username:'OpenVibe.Live',message_type:'system',message:'🔴 fixture is live. Share the stream: https://openvibe.live/@fixture',
+    metadata:JSON.stringify({kind:'live_link',url:'https://openvibe.live/@fixture',name:'fixture',username:'fixture',streamer_subject:null,thumb:'https://openvibe.live/api/thumbnails/first-'+sid+'.jpg'}),timestamp:new Date(at).toISOString()});`;
 (async()=>{
     const tmpDir=fs.mkdtempSync(path.join(os.tmpdir(),'ov-channel-card-state-'));
     let html='';
@@ -68,12 +73,14 @@ window.readState=async(value)=>{reply=value;await _chatEvRead([54]);return resul
                 })()`);
                 const where=width+' '+theme;
                 const view=(x)=>[x.what,x.watch,x.over,x.sid];
-                assert.deepStrictEqual(view(out.here),['stream ended',false,true,null],where+' ended copy on its own channel');
-                for(const key of ['hereLive','hereUnknown','foldedLive']) assert.deepStrictEqual(view(out[key]),['went live',false,false,null],where+' '+key);
+                assert.deepStrictEqual(view(out.here),['stream ended',false,true,'51'],where+' ended copy on its own channel');
+                assert.deepStrictEqual(view(out.hereLive),['went live',false,false,'52'],where+' hereLive');
+                assert.deepStrictEqual(view(out.hereUnknown),['went live',false,false,'53'],where+' hereUnknown');
+                assert.deepStrictEqual(view(out.foldedLive),['went live',false,false,'60'],where+' foldedLive');
                 assert.deepStrictEqual(view(out.ended),['stream ended',false,true,'54'],where+' ended copy while exact stream state is unknown');
                 assert.deepStrictEqual(view(out.live),['is live',true,false,'55'],where+' live copy');
                 assert.deepStrictEqual(view(out.malformed),['is live',true,false,'56'],where+' malformed state');
-                for(const key of ['foldedEnded','stale']) assert.deepStrictEqual(view(out[key]),['stream ended',false,true,null],where+' '+key);
+                for(const key of ['foldedEnded','stale']) assert.deepStrictEqual(view(out[key]),['stream ended',false,true,'58'],where+' '+key);
                 assert.deepStrictEqual(view(out.globalEnded),['stream ended',false,true,null],where+' global control');
                 assert.ok(out.noOverflow,where+' no overflow');
                 // Actual focus and input on an ordinary visible button, navigation prevented by the inert page.
@@ -91,7 +98,18 @@ window.readState=async(value)=>{reply=value;await _chatEvRead([54]);return resul
                 assert.deepStrictEqual(view(await p.evaluate('readState(null)')),['stream ended',false,true,'54'],where+' failed exact-stream read keeps the known display');
                 assert.deepStrictEqual(view(await p.evaluate('readState({})')),['stream ended',false,true,'54'],where+' unknown exact-stream read keeps the known display');
                 assert.deepStrictEqual(view(await p.evaluate('readState({54:{live:true}})')),['is live',true,false,'54'],where+' exact-stream state wins when known');
-                console.log(where+': channel and global ended states, live/unknown/malformed, folds and stale row, keyboard/touch, no overflow');
+                // real-channel-history: reopen /@fixture after its listed stream ended. Chat's row has no state; Live's answer ends it.
+                const real=await p.evaluate(`result(show(channelRow(20,70,Date.parse('2026-12-15T18:00:00Z'))))`);
+                assert.deepStrictEqual(view(real),['went live',false,false,'70'],where+' real channel row: it asks about its stream');
+                assert.ok(await p.evaluate('window.asks')>0,where+' real channel row: the stream is asked about');
+                assert.deepStrictEqual(view(await p.evaluate('readState({70:{live:false,vod_id:null,settled:false}},70,20)')),['stream ended',false,true,'70'],where+' real channel row: ended stream');
+                assert.deepStrictEqual(view(await p.evaluate('readState(null,70,20)')),['stream ended',false,true,'70'],where+' real channel row: a failed read keeps ended');
+                assert.deepStrictEqual(view(await p.evaluate('readState({70:{live:true}},70,20)')),['went live',false,false,'70'],where+' real channel row: live → went live');
+                // The streamer in her own studio reads it about herself.
+                const mine=await p.evaluate(`(async()=>{const s=document.createElement('section');s.id='page-broadcast';s.className='active';document.body.appendChild(s);signIn({username:'fixture'});
+                    const before=result(show(channelRow(21,71,Date.parse('2026-12-15T20:00:00Z'))));const after=await readState({71:{live:false}},71,21);s.remove();signIn(null);return [before.what,after.what,after.over];})()`);
+                assert.deepStrictEqual(mine,['You went live','Your stream ended',true],where+' own studio');
+                console.log(where+': real channel history ended/live/failed, own studio, channel and global ended states, live/unknown/malformed, folds and stale row, keyboard/touch, no overflow');
             } finally { await p.close(); }
         }
     } finally { try { await browser?.close(); } finally { server.close(); fs.rmSync(tmpDir,{recursive:true,force:true}); } }
