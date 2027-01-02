@@ -16,7 +16,9 @@
  *                      YouTube place linked to an account: with its broadcast, linked-ingest.js reached()), else
  *                      the person goes back by themselves: what they changed there since the move is put on Live's
  *                      rows (way-back.js pull), the feed stops, Live's own restreaming starts the stream's destinations
- *                      from those rows, and the admin status (report()) says who, why and which fields may be old.
+ *                      from those rows, and the admin status (report()) says who, why and which fields may be old. OBS
+ *                      through the RTMP door: the door's session there is ended first (its places only, OBS stays
+ *                      connected), and Live restreams the stream only once it has ended (live-feed.js leaveDoor).
  */
 const db = require('../db/database');
 const client = require('./openre-client');
@@ -234,7 +236,13 @@ async function look(streamId, userId) {
     });
     if (sent !== true) return null;
     console.warn(`[OpenRe.Stream] user ${userId} went back to Live's restreaming (${back})`);
-    await require('./live-feed').stop(streamId, 'feed_failed');
+    const liveFeed = require('./live-feed');
+    // OBS through the RTMP door: the door's session feeds the places. It is ended there first (the places only, OBS's
+    // push to Live goes on), and Live restreams the stream only once it has ended, so no place gets two streams.
+    const door = await liveFeed.leaveDoor(streamId, 'feed_failed');
+    if (door === false) return 'back';   // it may still feed them: Live restreams the person's next streams
+    if (door === null) await liveFeed.stop(streamId, 'feed_failed');
+    else if (!(await db.getStreamById(streamId) || {}).is_live) return 'back';   // OBS left meanwhile
     const manager = require('../streaming/restream-manager');
     // As the stream came in: an OBS or JSMPEG stream is read from Live's own copy, by its slot's key (index.js, at boot).
     const slot = await db.getManagedStreamById(stream.managed_stream_id);

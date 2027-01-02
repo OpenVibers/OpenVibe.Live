@@ -445,12 +445,13 @@ class StreamRecorder {
             },
         });
         rec.vodId = id;
+        rec.visibility = visibility;   // what a live card may preview (media-proxy/live-preview.js)
         // Asked again once Media answered (the timeline branch too): an agent stream made private while its VOD was
         // being made records private (plan 319). A narrowing Media refused is written down for the agent sweep, which
         // tries it again even after the stream ended or the process restarted.
         if (visibility !== 'private' && stream.managed_stream_id
             && await db.resolveStreamVodVisibility(stream) === 'private') {
-            visibility = 'private';
+            visibility = rec.visibility = 'private';
             await media.updateVod(id, { visibility }).catch(async (err) => {
                 console.warn(`[VOD] stream ${streamId}: vod ${id} not made private yet:`, err.message);
                 await require('../agent-streams/recording-privacy').queue(stream.managed_stream_id, id)
@@ -469,6 +470,7 @@ class StreamRecorder {
     async _startRtmpRecording(streamId, stream, rec, endpoint, opts = {}) {
         if (!endpoint.streamKey) throw new Error('RTMP recording needs a stream key');
         const config = require('../config');
+        rec.container = 'mp4';   // Media's RTMP pull writes a fragmented MP4
         await this._createVod(streamId, stream, rec, rec);
         if (rec._cancel || (opts.stillWanted && !opts.stillWanted())) return this._abort(streamId, rec);
         // Media's answer waited too: a publisher that sent nothing meanwhile gets no pull of the server's cached last
@@ -493,6 +495,7 @@ class StreamRecorder {
             return this._abort(streamId, rec);
         }
         if (Date.now() < this._mpegtsMissingUntil) return this._abort(streamId, rec);   // said once already
+        rec.container = 'mp4';   // encoded to H.264 + AAC in a fragmented MP4 by Media
         await this._createVod(streamId, stream, rec, rec);
         if (rec._cancel || (opts.stillWanted && !opts.stillWanted())) return this._abort(streamId, rec);
         const askedAt = Date.now();
@@ -647,6 +650,7 @@ class StreamRecorder {
             rec.audioProducerId = null;
         }
 
+        rec.container = this.rtpContainer(video);
         const sourcesCurrent = () => ownsStart() && (!replacement || replacement.stillWanted())
             && (!videoProducer || current(videoProducer)) && (!audioProducer || current(audioProducer));
         await this._createVod(streamId, stream, rec, rec);
@@ -658,7 +662,7 @@ class StreamRecorder {
         // On a media plane each plain transport carries the recording, so the next Live takes it back (adoptPlaneRecordings).
         const carry = (kind, producer, every = 0) => (!this._onMediaPlane() ? {} : { appData: { recording: {
             streamId, vodId: rec.vodId, part: rec.part, mode: rec.mode, why: rec.why, baseTitle: rec.baseTitle,
-            protocol: rec.protocol, startedAt: rec.startedAt, audioOnly: !!rec.audioOnly, kind, producerId: producer.id, keyframeEverySec: every,
+            protocol: rec.protocol, startedAt: rec.startedAt, audioOnly: !!rec.audioOnly, container: rec.container, visibility: rec.visibility, kind, producerId: producer.id, keyframeEverySec: every,
         } } });
         let oldPauseAttempted = false;
         let cutoverAt;
@@ -737,6 +741,12 @@ class StreamRecorder {
         require('./stream-history').partStarted(stream, { vodId: rec.vodId, part: rec.part, why: rec.why, atMs: rec.mediaStartedAt }).catch(() => {});
     }
 
+    /** The file Media writes for an RTP recording (OpenVibe.Media vod/recorder.js startRtp): H.264 is copied into a
+     *  fragmented MP4, VP8/VP9 (or sound alone) into WebM. Only the MP4 has a DVR playlist (media-proxy/live-preview.js). */
+    rtpContainer(video) {
+        return video && /h264/i.test(String(video.codec || '')) ? 'mp4' : 'webm';
+    }
+
     async _setPlainConsumersPaused(state, paused) {
         if (!state) return;
         const sfu = require('./webrtc-sfu');
@@ -768,10 +778,10 @@ class StreamRecorder {
      * Register a browser-chunk-upload recording (driven by media-proxy/vods.js) so
      * finalize/stale-cleanup and the live auto-clip job can see it.
      */
-    registerChunkSession(streamId, vodId) {
+    registerChunkSession(streamId, vodId, visibility) {
         if (this.activeRecordings.has(streamId)) return this.activeRecordings.get(streamId);
         const rec = {
-            vodId, protocol: 'browser', endpoint: {}, mode: 'vod', clipsOnly: false,
+            vodId, protocol: 'browser', endpoint: {}, mode: 'vod', clipsOnly: false, container: 'webm', visibility,
             startedAt: Date.now(), part: 1, baseTitle: null, type: 'chunks', webrtcState: null,
         };
         this.activeRecordings.set(streamId, rec);
@@ -822,6 +832,7 @@ class StreamRecorder {
                     startedAt: Number(c.startedAt) || Date.now(), part: Number(c.part) || 1, why: c.why || null, baseTitle: c.baseTitle || null,
                     type: 'rtp', webrtcState: { roomId: c.roomId, videoTransportId: null, audioTransportId: null }, _cancel: false,
                     mediaStartedAt: Number(c.mediaStartedAt) || null, audioOnly: !!c.audioOnly, audioSettled: true,
+                    container: c.container || undefined, visibility: c.visibility || undefined,
                     videoProducerId: null, audioProducerId: null, sources: { video: null, audio: null },
                 } };
                 parts.set(c.vodId, p);

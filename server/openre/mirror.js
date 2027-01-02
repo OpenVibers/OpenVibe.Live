@@ -171,7 +171,12 @@ async function apply(event) {
             },
         };
     }
-    return owner ? db.withBroadcastLifecycle(owner.user_id, recordEnd) : recordEnd();
+    const out = owner ? await db.withBroadcastLifecycle(owner.user_id, recordEnd) : await recordEnd();
+    // A door session (OBS through OpenRestream's RTMP door) is not mirrored, but Live's feed of the stream reads it: once
+    // this is committed, the feed forgets it (its places were ended there while OBS may stay connected).
+    const feed = require('./live-feed');
+    if (!feed.readsDoor(sessionId)) return out;
+    return { ...out, after: async () => { feed.sessionEnded(sessionId); if (out.after) await out.after(); } };
 }
 
 async function finishMirror(sessionId, streamId, state) {
