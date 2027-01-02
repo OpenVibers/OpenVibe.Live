@@ -24,14 +24,14 @@ const renderCode = [
     "function _stopOfflineCycler(){}; function _avatarInner(){return 'S';}; function scrollChat(){};",
     "function _fillOfflineExplore(){document.getElementById('ch-offline-explore').innerHTML='<div class=\"off-cyc\"><div class=\"off-cyc-head\"><span class=\"off-cyc-title\">Most watched</span></div><div class=\"off-cyc-body\"><div>Sample recording</div><div>Sample clip</div></div></div>';}",
     extract(channel, '_lastLive'), extract(channel, '_renderOfflineScreen'), extract(channel, 'toggleChannelChat'),
-    extract(chat, 'toggleMobileChat'), extract(chat, 'setUnreadBadge'),
+    extract(chat, '_setChatPoppedOut'), extract(chat, 'toggleMobileChat'), extract(chat, 'setUnreadBadge'),
     "const t = document.getElementById('t').content, p = document.getElementById('page-channel');",
     "p.append(t.querySelector('#ch-live-area'), t.querySelector('#ch-chat-reopen'), t.querySelector('#mobile-chat-toggle'), t.querySelector('#ch-offline-area'));",
     "document.getElementById('ch-live-area').replaceChildren();",
     "document.getElementById('offline-chat-messages').textContent = 'Sample message';",
     "const picture = " + JSON.stringify(sampleImage) + ";",
     "function draw(type) { _renderOfflineScreen({ display_name: 'Sample channel', offline_screen_type: type, offline_screen_url: type === 'image' ? picture : null }, {}); }",
-    "function popoutStreamChat(){document.getElementById('offline-global-chat').classList.add('chat-popped-out');}",
+    "function popoutStreamChat(){_setChatPoppedOut(document.getElementById('offline-global-chat'), true);}",
     "draw('image');"
 ].join('\n');
 function page(theme) {
@@ -115,7 +115,7 @@ async function settled(p) { await p.evaluate("new Promise(r=>requestAnimationFra
                     const deck=await p.evaluate(`(() => { const d=document.getElementById('ch-deck-offline'); d.hidden=false; const b=d.getBoundingClientRect(); d.hidden=true; return b.width; })()`);
                     assert.ok(near(deck,popped.main.w),where+' offline deck keeps its native full width with the popout');
                 }
-                await p.evaluate("draw('image'); document.getElementById('offline-global-chat').classList.remove('chat-popped-out')");
+                await p.evaluate("draw('image'); _setChatPoppedOut(document.getElementById('offline-global-chat'), false)");
                 const restored=await settled(p);
                 assert.ok(!restored.popped && restored.chat && near(restored.main.w,open.main.w),where+' popup closure restores same layout');
                 column(restored,where+' restored');

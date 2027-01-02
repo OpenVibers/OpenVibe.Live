@@ -8939,7 +8939,7 @@ function toggleMobileChat() {
     if (!sidebar) return;
 
     // The FAB can always reopen the on-page chat, even if a popout hid it.
-    sidebar.classList.remove('chat-popped-out');
+    _setChatPoppedOut(sidebar, false);
 
     const fab = document.getElementById('mobile-chat-toggle');
 
@@ -9484,6 +9484,13 @@ let _popoutChatWindows = new Map(); // key → Window reference
  * Return the on-page chat container(s) that should be hidden while a popout
  * of the given mode is open (and re-shown when it closes).
  */
+// The on-page chat hidden while it has its own window, and its layout told so by a class of its own (channel.css gives the
+// sidebar's width back; asking the layout with :has() made phones recalculate the whole page).
+function _setChatPoppedOut(el, on) {
+    el.classList.toggle('chat-popped-out', on);
+    const layout = el.closest('.stream-layout');
+    if (layout) layout.classList.toggle('has-chat-popped-out', on);
+}
 function _getChatPopoutContainers(mode) {
     if (mode === 'global') {
         return [document.querySelector('.global-chat-main')].filter(Boolean);
@@ -9536,14 +9543,14 @@ function popoutChat(mode = 'global', streamId = null, username = null, slot = nu
     _popoutChatWindows.set(key, popup);
 
     // Hide the on-page chat surface while it's popped out.
-    _getChatPopoutContainers(mode).forEach(el => el.classList.add('chat-popped-out'));
+    _getChatPopoutContainers(mode).forEach(el => _setChatPoppedOut(el, true));
 
     // Clean up on popup close — and re-show the on-page chat.
     const checkClosed = setInterval(() => {
         if (popup.closed) {
             clearInterval(checkClosed);
             _popoutChatWindows.delete(key);
-            _getChatPopoutContainers(mode).forEach(el => el.classList.remove('chat-popped-out'));
+            _getChatPopoutContainers(mode).forEach(el => _setChatPoppedOut(el, false));
         }
     }, 1000);
 }

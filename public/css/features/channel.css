@@ -1800,7 +1800,7 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
         body.mobile-chat-visible #page-channel .video-container:not(:fullscreen) .video-controls .uptime-badge { display: none; }
         body.mobile-chat-visible #page-channel .video-container:not(:fullscreen) :is(.video-overlay > .video-controls, .ov-player-row) { flex-wrap: wrap; }
         /* A popout hides the sidebar without clearing the mobile open state. Return its space to the offline column. */
-        body.mobile-chat-visible #page-channel .ch-offline-area .stream-layout:has(> .chat-sidebar.chat-popped-out) > :is(.stream-main, .ch-deck) { max-width: none; }
+        body.mobile-chat-visible #page-channel .ch-offline-area .stream-layout.has-chat-popped-out > :is(.stream-main, .ch-deck) { max-width: none; }
     }
     #page-channel .stream-layout > .chat-sidebar { border-radius: 0; }
     #page-channel .chat-sidebar .chat-header { min-height: 0; padding-block: 0; }

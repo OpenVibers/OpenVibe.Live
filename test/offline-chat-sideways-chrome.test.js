@@ -32,7 +32,7 @@ const renderCode = [
     "function _stopOfflineCycler(){}; function _avatarInner(){return 'S';}; function scrollChat(){};",
     "function _fillOfflineExplore(){document.getElementById('ch-offline-explore').innerHTML='<div class=\"off-cyc\"><div class=\"off-cyc-head\"><span class=\"off-cyc-title\">Most watched</span></div><div class=\"off-cyc-body\"><div>Sample recording</div><div>Sample clip</div></div></div>';}",
     extract(channel, '_lastLive'), extract(channel, '_renderOfflineScreen'), extract(channel, 'toggleChannelChat'),
-    extract(chat, 'toggleMobileChat'), extract(chat, 'setUnreadBadge'),
+    extract(chat, '_setChatPoppedOut'), extract(chat, 'toggleMobileChat'), extract(chat, 'setUnreadBadge'),
     // Only the passive deck renderer, with an offline fixture (all buttons disabled).
     "const state = { cooldowns: {}, inflight: {} }; function press(){throw new Error('offline sample buttons must not act');}",
     ...['node','points','mmss','stateText','itemView','push'].map(deckFunction),
