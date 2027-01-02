@@ -19,7 +19,7 @@ function uniqueIds(...lists) {
 }
 
 /**
- * A withdrawn memory was just cleared in the database: the worker's copies go too, whatever this fold returns (the
+ * A retired memory was just cleared in the database: the worker's copies go too, whatever this fold returns (the
  * engine refreshes its bots and its cached prompt prefix only after a fold that updated something). The bot's copy
  * gets the cleared brain, and the cached prefix with its memory check is dropped, so the next prompt checks again.
  */
@@ -80,55 +80,43 @@ async function foldAll(worker, { provider = null, guard = null, admit = null, on
 
     // A persisted memory (bot or channel) can contain facts from a past-stream source that has since become
     // private, deleted, hidden or opted out. Check every recorded source before sending or keeping that memory.
-    // Only a positive "withdrawn" answer clears it from the database. When a source cannot be settled now (Media
-    // down or slow), the memory is kept as it is but sits this fold out: it is not sent, and nothing replaces it.
-    // A memory citing more than MAX_SOURCES streams (saved before the cap) is not asked about with Media, where it
-    // would run out of time on every fold and never update: it gets the local check (withdrawn clears it), is not
-    // sent, and this fold's new memory for that bot replaces it.
+    // An included source that cannot be settled (Media down or slow) keeps its memory stored but out of this fold.
+    // The saved-source budget is shared by the channel and every bot. Fit whole memories, channel first, then bots
+    // with lines, then quiet bots. Never preserve old words with only part of their provenance checked: a memory
+    // that did not fit starts over, even if it is quiet or the fold returns no new words for it.
     const tooMany = pastStreams.tooManySources;
-    // The cap is per memory, but every memory is checked in this one fold. Media is asked first about the memories
-    // this fold sends (the channel's, then each bot with lines), at most MAX_SOURCES sources in all, so a quiet bot's
-    // old sources cannot use up the budget they need. The rest are asked after; a memory to send that did not fit and
-    // could not be settled then starts over (not sent, replaced) rather than waiting for a check that never fits.
-    const firstIds = new Set();
-    const laterIds = new Set();
-    const localIds = new Set();
-    const deferred = new Set();
-    const plan = (ids, sends) => {
-        if (!ids.length) return;
-        if (tooMany(ids)) { for (const id of ids) localIds.add(id); return; }
-        const extra = ids.filter((id) => !firstIds.has(id));
-        if (sends && firstIds.size + extra.length <= pastStreams.MAX_SOURCES) { for (const id of extra) firstIds.add(id); return; }
-        if (sends) deferred.add(ids);
-        for (const id of extra) laterIds.add(id);
+    const selected = new Set();
+    const savedIds = new Set();
+    const plan = (ids) => {
+        for (const id of ids) savedIds.add(id);
+        const extra = ids.filter((id) => !selected.has(id));
+        if (selected.size + extra.length <= pastStreams.MAX_SOURCES) {
+            for (const id of extra) selected.add(id);
+        }
     };
     const talking = new Set(candidates.map((e) => e.state));
-    plan(channelProvenance, true);
-    for (const state of talking) plan(state.priorIds, true);
-    for (const state of botStates.values()) if (!talking.has(state)) plan(state.priorIds, false);
+    plan(channelProvenance);
+    for (const state of talking) plan(state.priorIds);
+    for (const state of botStates.values()) if (!talking.has(state)) plan(state.priorIds);
     const none = () => ({ eligible: new Set(), withdrawn: new Set(), unknown: new Set() });
-    let first = none();
-    let later = none();
-    if (firstIds.size) first = await pastStreams.sourceStatus(worker.userId, [...firstIds]);
-    const laterList = [...laterIds].filter((id) => !firstIds.has(id));
-    if (laterList.length) later = await pastStreams.sourceStatus(worker.userId, laterList);
+    const checked = selected.size ? await pastStreams.sourceStatus(worker.userId, [...selected]) : none();
     // Each Media check reads the database before it waits for Media, so a stream deleted, hidden or made private while
     // Media was answering "public" is not in its answer. One last local read, after every Media answer, covers every
     // source any memory cites and every stream in this fold's past-stream line (the over-cap memories' own check is
     // this read too). Whatever it finds withdrawn is withdrawn for every memory, before any prompt is built.
-    const finalIds = uniqueIds([...firstIds], [...laterIds], [...localIds], currentIds);
+    const finalIds = uniqueIds([...savedIds], currentIds);
     const local = finalIds.length
         ? await pastStreams.sourceStatus(worker.userId, finalIds, { localOnly: true })
         : none();
     if (!await allowed()) return null;
     // One answer per source across the checks. A withdrawal any of them confirmed wins over an earlier "public", and
     // every memory citing it is cleared, not only the one that check was for.
-    const withdrawn = new Set([...first.withdrawn, ...later.withdrawn, ...local.withdrawn]);
+    const withdrawn = new Set([...checked.withdrawn, ...local.withdrawn]);
     // When that last read failed, nothing proves a source still stands after Media answered: every source not
-    // withdrawn is unknown (its memory is kept but not sent), and the past-stream line is left out of this fold.
+    // withdrawn is unknown (an included memory is kept but not sent), and the past-stream line is left out.
     const recheckFailed = Boolean(local.failed);
     const settled = (key) => {
-        const ids = recheckFailed ? (key === 'unknown' ? finalIds : []) : [...first[key], ...later[key]];
+        const ids = recheckFailed ? (key === 'unknown' ? finalIds : []) : [...checked[key]];
         return new Set(ids.filter((id) => !withdrawn.has(id)));
     };
     const status = { eligible: settled('eligible'), withdrawn, unknown: settled('unknown') };
@@ -143,9 +131,9 @@ async function foldAll(worker, { provider = null, guard = null, admit = null, on
     }
     const verdictOf = (ids) => {
         if (!ids.length) return 'eligible';
-        if (tooMany(ids)) return ids.some((id) => status.withdrawn.has(id)) ? 'withdrawn' : 'over';
-        const verdict = pastStreams.memoryStatus(ids, status);
-        return verdict === 'unknown' && deferred.has(ids) ? 'over' : verdict;
+        if (ids.some((id) => status.withdrawn.has(id))) return 'withdrawn';
+        if (ids.some((id) => !selected.has(id))) return 'over';
+        return pastStreams.memoryStatus(ids, status);
     };
     // Kept, a memory cites its old sources plus the current ones. When that would pass MAX_SOURCES, it starts over
     // from the current ones instead (it is not sent): no source is ever dropped while words from it remain.
@@ -153,7 +141,8 @@ async function foldAll(worker, { provider = null, guard = null, admit = null, on
     for (const state of botStates.values()) {
         state.verdict = verdictOf(state.priorIds);
         if (state.verdict === 'eligible' && !overflows(state.priorIds)) state.trustedMemory = state.memory;
-        if (state.verdict !== 'withdrawn') continue;
+        if (state.verdict !== 'withdrawn' && state.verdict !== 'over') continue;
+        if (!await allowed()) return null;
         try {
             await db.updateChannelAiBot(state.bot.id, { brain_json: { ...state.brain, memory: '', past_stream_ids: [] } });
             state.brain = { ...state.brain, memory: '', past_stream_ids: [] };
@@ -164,10 +153,11 @@ async function foldAll(worker, { provider = null, guard = null, admit = null, on
     }
     // An unsettled bot memory is not sent and no fold output overwrites it; that bot's lines wait for the next fold.
     const entries = candidates.filter((e) => e.state.verdict !== 'unknown');
-    // The channel memory follows the same rules; when it cannot be settled, it is left out and left alone.
+    // The channel memory follows the same rules: reset omitted sources, keep an included unsettled memory out.
     let writeChannel = channelKnown;
     const channelVerdict = verdictOf(channelProvenance);
-    if (channelVerdict === 'withdrawn') {
+    if (channelVerdict === 'withdrawn' || channelVerdict === 'over') {
+        if (!await allowed()) return null;
         try {
             await db.mergeChannelAiConfigSettings(worker.userId, (current) => ({
                 ...current, channel_memory: '', past_stream_ids: [],
@@ -179,7 +169,7 @@ async function foldAll(worker, { provider = null, guard = null, admit = null, on
     } else if (channelVerdict === 'unknown') {
         channelMemory = '';
         writeChannel = false;
-    } else if (channelVerdict === 'over' || (channelMemory && overflows(channelProvenance))) {
+    } else if (channelMemory && overflows(channelProvenance)) {
         // Not sent; a new channel memory from this fold replaces it and cites only the current sources.
         channelMemory = '';
     }
