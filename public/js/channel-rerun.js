@@ -11,7 +11,7 @@
     'use strict';
     const RETRY_MS = 60 * 1000;
     const failedAt = new Map(); // username → when its feed last failed
-    let now = null; // { username, player, video, box }
+    let now = null; // { username, key, player, video, box, tags }
 
     /** "Recorded 20 December 2026" in the viewer's own words for a date, or '' when the day is not known. */
     function recordedLine(at) {
@@ -40,9 +40,16 @@
     /** Whether a rerun of this channel may be tried now (its feed did not fail in the last minute). */
     const mayPlay = (username) => Date.now() - (failedAt.get(username) || 0) >= RETRY_MS;
 
-    /** A newer answer about the rerun that plays: the next recording's day, the viewers now. The picture goes on. */
+    /** Which rerun an answer names: its slot and when it began (one OpenRestream session; never the session's id). */
+    const rerunKey = (rerun) => `${Number(rerun && rerun.managed_stream_id) || ''}|${(rerun && rerun.started_at) || ''}`;
+
+    /**
+     * A newer answer about the rerun that plays: the next recording's day, the viewers now. The picture goes on. → false
+     * when nothing plays or the answer names another rerun (another slot, or a newer start): its feed is not this one,
+     * so the caller starts it again (show) rather than put its lines under this picture.
+     */
     function update(username, rerun) {
-        if (!playing(username) || !rerun || rerun.rerun !== true) return false;
+        if (!playing(username) || !rerun || rerun.rerun !== true || rerunKey(rerun) !== now.key) return false;
         fillTags(now.tags, rerun);
         return true;
     }
@@ -76,7 +83,7 @@
         fillTags(tags, rerun);
         box.append(video, tags);
         host.replaceChildren(box);
-        const mine = { username, player: null, video, box, tags };
+        const mine = { username, key: rerunKey(rerun), player: null, video, box, tags };
         now = mine;
         let gone = false;
         const began = Date.now();

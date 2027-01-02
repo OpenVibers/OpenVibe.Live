@@ -139,6 +139,153 @@ function page(html) {
     console.log('  ✓ an over rerun is dropped in place; an ended feed draws the offline screen, no reload and no loop');
 }
 
+// The offline page's status check and the rerun, run as written (startOfflineStatusPoll, stopStreamStatusPoll and
+// _followRerun from app-channel.js) with a hand-driven timer and answers that come back when the test says.
+function channelPoll() {
+    const { ctx, window, document } = page('<div id="ch-offline-screen"></div>');
+    const players = [];
+    ctx.flvjs = {
+        isSupported: () => true,
+        Events: { ERROR: 'error', LOADING_COMPLETE: 'complete' },
+        createPlayer(source) {
+            const handlers = {};
+            const p = { source, handlers, destroyed: false, on: (e, fn) => { handlers[e] = fn; }, attachMediaElement() {}, load() {}, play: () => Promise.resolve(),
+                pause() {}, unload() {}, detachMediaElement() {}, destroy() { p.destroyed = true; } };
+            players.push(p);
+            return p;
+        },
+    };
+    vm.runInContext(read('js/channel-rerun.js'), ctx);
+    const R = ctx.ChannelRerun = window.ChannelRerun;
+    const channel = read('js/app-channel.js');
+    const cut = (from, to) => {
+        const a = channel.indexOf(from);
+        const b = channel.indexOf(to, a + 1);
+        assert.ok(a >= 0 && b > a, `${from} is in app-channel.js`);
+        return channel.slice(a, b);
+    };
+    const timers = [];
+    const asks = [];
+    Object.assign(ctx, {
+        currentChannelUsername: 'rewinder', currentPage: 'channel', esc: (v) => String(v), _stopOfflineCycler() {}, loadChannelPage() {},
+        _accelerateStreamStatusPoll() {}, toast() {}, _profileSubject: () => false, _channelRecordKey: (u) => u, _slotAsk: () => '',
+        _streamPollTimer: null, _streamPollFast: false, _streamPollFastUntil: 0, _streamPollRearm: null, _streamPollInterval: () => 15000,
+        setInterval(fn) { timers.push(fn); return timers.length; }, clearInterval() {},
+        api: (url) => new Promise((resolve) => asks.push({ url, resolve })),
+    });
+    vm.runInContext([
+        cut('const STREAM_POLL_FAST_INTERVAL', '\n/**\n * Currently-desired poll cadence'),
+        cut('// Always on: what the offline screen was drawn from', '// Compact "top content" cycler'),
+        cut('function startOfflineStatusPoll(', 'async function toggleChannelFollow'),
+    ].join('\n'), ctx);
+    const host = document.getElementById('ch-offline-screen');
+    const ch = { username: 'rewinder', offline_screen_type: 'video', offline_screen_url: '/data/offline/loop.mp4' };
+    // The page opens offline and its check starts; beat() is the timer's next beat (the newest poll's).
+    const open = () => { ctx._renderOfflineScreen(ch, { last_session: null }); ctx.startOfflineStatusPoll('rewinder'); };
+    const beat = () => timers[timers.length - 1]();
+    const answer = (i, body) => { asks[i].resolve(body); return new Promise((r) => setTimeout(r, 0)); };
+    const lines = () => [...host.querySelectorAll('.ch-rerun-line')].map((e) => e.textContent);
+    return { ctx, window, document, R, host, players, asks, open, beat, answer, lines };
+}
+const slot1Dec20 = { rerun: true, managed_stream_id: 100001, started_at: '2027-01-01T10:00:00Z', recorded_at: '2026-12-20T18:00:00Z', viewers: 2 };
+const slot1Dec12 = { ...slot1Dec20, recorded_at: '2026-12-12T18:00:00Z', viewers: 3 };
+const slot3Dec12 = { rerun: true, managed_stream_id: 100003, started_at: '2027-01-01T11:00:00Z', recorded_at: '2026-12-12T18:00:00Z', viewers: 0 };
+
+const pollChecks = (async () => {
+    // leave-during-poll: a check is out when the viewer goes Home (the route's teardown stops the poll, the page
+    // event stops the picture, the channel's name stays set). Its answer says a rerun plays: nothing starts.
+    const leave = (t) => {
+        t.ctx.stopStreamStatusPoll();
+        t.ctx.currentPage = 'home';
+        t.document.dispatchEvent(new t.window.CustomEvent('ov:page', { detail: { page: 'home' } }));
+    };
+    {
+        const t = channelPoll();
+        t.open();
+        t.beat();
+        leave(t);
+        await t.answer(0, { streams: [], rerun: slot1Dec20 });
+        assert.strictEqual(t.players.length, 0, 'an answer that comes after the viewer left starts no player');
+        assert.ok(!t.R.playing('rewinder'));
+    }
+    {
+        // Home, then back on the channel before the old answer comes: the page is drawn again with its own check.
+        const t = channelPoll();
+        t.open();
+        t.beat();
+        leave(t);
+        t.ctx.currentPage = 'channel';
+        t.open();
+        t.beat();
+        await t.answer(0, { streams: [], rerun: slot1Dec20 });
+        assert.strictEqual(t.players.length, 0, 'the answer of a poll that was stopped starts nothing, back on the page too');
+        await t.answer(1, { streams: [], rerun: slot1Dec20 });
+        assert.strictEqual(t.players.length, 1, 'the poll that runs now starts the one player');
+        assert.ok(t.R.playing('rewinder'));
+    }
+    {
+        const t = channelPoll(); // stay: the same answer on the page that asked starts one player
+        t.open();
+        t.beat();
+        await t.answer(0, { streams: [], rerun: slot1Dec20 });
+        assert.strictEqual(t.players.length, 1, 'stay: one player');
+        console.log('  ✓ an answer that comes after the viewer left the channel starts no player (leave-during-poll)');
+    }
+
+    // new-slot: slot 100001 plays Dec 20 with 2 viewers; a newer rerun on slot 100003 starts (Dec 12, nobody yet). Its
+    // lines never go under the old feed: the picture starts again from the channel's feed, which is the newer one.
+    {
+        const t = channelPoll();
+        t.open();
+        t.beat();
+        await t.answer(0, { streams: [], rerun: slot1Dec20 });
+        assert.deepStrictEqual(t.lines(), [t.R.recordedLine(slot1Dec20.recorded_at), '2 watching the rerun']);
+        t.beat();
+        await t.answer(1, { streams: [], rerun: slot3Dec12 });
+        assert.strictEqual(t.players.length, 2, 'another slot\'s rerun: a new feed');
+        assert.ok(t.players[0].destroyed, 'the old feed is let go');
+        assert.deepStrictEqual(t.lines(), [t.R.recordedLine(slot3Dec12.recorded_at)], 'the lines are the new feed\'s');
+        t.beat();
+        await t.answer(2, { streams: [], rerun: { ...slot3Dec12, started_at: '2027-01-01T12:00:00Z' } });
+        assert.strictEqual(t.players.length, 3, 'a newer session on the same slot: a new feed too');
+        t.beat();
+        await t.answer(3, { streams: [], rerun: { ...slot3Dec12, started_at: '2027-01-01T12:00:00Z', recorded_at: slot1Dec20.recorded_at, viewers: 1 } });
+        assert.strictEqual(t.players.length, 3, 'the same session: updated in place');
+        assert.ok(!t.players[2].destroyed);
+        assert.deepStrictEqual(t.lines(), [t.R.recordedLine(slot1Dec20.recorded_at), '1 watching the rerun']);
+        console.log('  ✓ a rerun on another slot, or a newer one, starts its own feed; the same one updates in place (new-slot)');
+    }
+
+    // reverse-polls: two checks are out on the same rerun; the newer (Dec 12) comes back first, the older (Dec 20) last.
+    {
+        const t = channelPoll();
+        t.open();
+        t.beat();
+        await t.answer(0, { streams: [], rerun: slot1Dec20 });
+        t.beat();
+        t.beat();
+        await t.answer(2, { streams: [], rerun: slot1Dec12 });
+        await t.answer(1, { streams: [], rerun: slot1Dec20 });
+        assert.strictEqual(t.players.length, 1);
+        assert.deepStrictEqual(t.lines(), [t.R.recordedLine(slot1Dec12.recorded_at), '3 watching the rerun'], 'a late older answer is dropped');
+        t.beat();
+        await t.answer(3, { streams: [] });
+        assert.ok(!t.R.playing('rewinder'), 'a newer answer still counts');
+    }
+    {
+        const t = channelPoll(); // ordered: Dec 20, then Dec 12
+        t.open();
+        t.beat();
+        await t.answer(0, { streams: [], rerun: slot1Dec20 });
+        t.beat();
+        t.beat();
+        await t.answer(1, { streams: [], rerun: slot1Dec20 });
+        await t.answer(2, { streams: [], rerun: slot1Dec12 });
+        assert.deepStrictEqual(t.lines(), [t.R.recordedLine(slot1Dec12.recorded_at), '3 watching the rerun'], 'ordered: Dec 12');
+        console.log('  ✓ a status answer that comes back after a newer one changes nothing (reverse-polls)');
+    }
+})();
+
 // The home's row.
 {
     const { ctx, window, document } = page('<div class="container"><div id="stream-grid-live"></div><div class="home-agents" id="home-agents" hidden></div><div id="after"></div></div>');
@@ -215,4 +362,4 @@ const loaderCheck = (async () => {
     console.log('  ✓ the home and the channel page are wired to them');
 }
 
-loaderCheck.then(() => console.log('rerun pages: all checks passed'), (err) => { console.error(err); process.exit(1); });
+Promise.all([loaderCheck, pollChecks]).then(() => console.log('rerun pages: all checks passed'), (err) => { console.error(err); process.exit(1); });

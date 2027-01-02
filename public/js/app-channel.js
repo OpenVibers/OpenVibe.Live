@@ -2500,7 +2500,12 @@ const STREAM_POLL_INTERVAL = 15000; // 15 seconds
 // poll to notice it came back.
 const STREAM_POLL_FAST_INTERVAL = 2000;
 
+// Bumped by every stop: a check whose answer comes after its poll was stopped (the viewer went Home, or the page was
+// drawn again) changes nothing.
+let _streamPollGen = 0;
+
 function stopStreamStatusPoll() {
+    _streamPollGen++;
     if (_streamPollTimer) { clearInterval(_streamPollTimer); _streamPollTimer = null; }
     _streamPollFast = false;
 }
@@ -5086,10 +5091,13 @@ let _offlineView = null;
 function _followRerun(username, answer) {
     const view = _offlineView;
     if (!window.ChannelRerun || !view || !view.ch || view.ch.username !== username || currentChannelUsername !== username) return;
+    if (typeof currentPage === 'string' && currentPage !== 'channel') return; // the channel page is not shown: no picture behind another
     const rerun = answer && answer.rerun && answer.rerun.rerun === true ? answer.rerun : null;
     if (ChannelRerun.playing(username)) {
-        if (rerun) ChannelRerun.update(username, rerun);
-        else _renderOfflineScreen(view.ch, { ...view.data, rerun: null });
+        // The same rerun goes on: its lines follow it in place. Another one (a newer session, or one on another slot) is
+        // another feed: the picture starts again, so the lines always say what plays. None: the ordinary offline screen.
+        if (rerun && ChannelRerun.update(username, rerun)) return;
+        _renderOfflineScreen(view.ch, { ...view.data, rerun });
     } else if (rerun && ChannelRerun.mayPlay(username)) {
         _renderOfflineScreen(view.ch, { ...view.data, rerun });
     }
@@ -5390,10 +5398,12 @@ function startStreamStatusPoll(stream) {
         if (currentChannelUsername !== username) { stopStreamStatusPoll(); return; }
         // Drop back to the lazy cadence once the burst window has expired.
         if (_streamPollFast && Date.now() >= _streamPollFastUntil) arm();
+        const gen = _streamPollGen;
         try {
             // pollOnly=1 skips the heavy VOD/clip listing queries — the poll only needs
             // live status + viewer counts + restream info.
             const data = await api(`/streams/channel/${_channelRecordKey(username)}?pollOnly=1${_slotAsk('&')}`);
+            if (gen !== _streamPollGen || currentChannelUsername !== username) return; // this poll was stopped meanwhile
             const streams = data.streams || (data.stream ? [data.stream] : []);
             const liveStreams = streams.filter(s => s && s.is_live);
 
@@ -5460,15 +5470,23 @@ function startStreamStatusPoll(stream) {
 
 function startOfflineStatusPoll(username) {
     stopStreamStatusPoll();
+    // Checks can overlap (a slow answer and the next beat): only the newest answer in counts, a late older one is dropped.
+    let asked = 0;
+    let answered = 0;
 
     const tick = async () => {
         if (currentChannelUsername !== username) { stopStreamStatusPoll(); return; }
         // Drop back to the lazy cadence once the burst window has expired.
         if (_streamPollFast && Date.now() >= _streamPollFastUntil) arm();
+        const gen = _streamPollGen;
+        const seq = ++asked;
         try {
             // Lightweight live-only endpoint — offline viewers only need to detect go-live,
             // not refetch VODs/clips/counts every 15s (the heavy channel endpoint).
             const data = await api(_profileSubject(username) ? `/streams/channel/${_channelRecordKey(username)}?pollOnly=1${_slotAsk('&')}` : `/streams/channel/${username}/live${_slotAsk('?')}`);
+            // Stopped meanwhile (the viewer left, or the page was drawn again), or a newer answer is already in: nothing.
+            if (gen !== _streamPollGen || currentChannelUsername !== username || seq <= answered) return;
+            answered = seq;
             const liveStreams = (data.streams || []).filter(s => s && s.is_live);
             if (liveStreams.length > 0) {
                 stopStreamStatusPoll();
