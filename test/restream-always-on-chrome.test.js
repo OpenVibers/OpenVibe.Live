@@ -33,6 +33,8 @@ window.readFail = null;   // a GET throws this, as api() does ({ status, message
 window.holdNext = null;   // 'GET' or 'PUT': that next call waits for release()
 window.release = null;
 window.lastPut = null;
+window.lose = false;      // a PUT is written, then its reply is lost (fetch throws, no status)
+window.refuse = null;     // a PUT is refused before anything is written (thrown as api() does)
 window.api = (p, o) => {
     const method = (o && o.method) || 'GET';
     calls.push(method + ' ' + p + (o && o.body ? ' ' + JSON.stringify(o.body) : ''));
@@ -44,8 +46,10 @@ window.api = (p, o) => {
         if (p.includes('managed_stream_id=3')) return { always_on: null };
         if (method === 'PUT') {
             if (fail) throw new Error(fail);
+            if (refuse) throw refuse;
             const b = o.body;
             view = { ...view, on: b.on, recordings: b.recordings, hours: b.hours, time_zone: b.time_zone, now: b.on ? { plays: true, why: 'Up next: the first one on one place.' } : { plays: false, why: 'Always on is off.' } };
+            if (lose) throw new TypeError('Failed to fetch');
         }
         return { always_on: JSON.parse(JSON.stringify(view)) };
     })();
@@ -60,8 +64,8 @@ window.until = (fn, ms) => new Promise((resolve) => {
     mo.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
     setTimeout(() => { mo.disconnect(); resolve(fn()); }, ms);
 });
-window.look = () => {
-    const card = document.querySelector('#a .rs-ao');
+window.look = (sel = '#a') => {
+    const card = document.querySelector(sel + ' .rs-ao');
     const targets = [...card.querySelectorAll('button, input')].filter((e) => e.offsetParent);
     const rects = [card, ...targets].map((e) => e.getBoundingClientRect());
     return { sw: document.documentElement.scrollWidth, out: rects.filter((x) => x.right > innerWidth + 0.5 || x.left < -0.5).length,
@@ -205,9 +209,56 @@ const json = async (p, expr) => JSON.parse(await p.evaluate(`JSON.stringify(${ex
             assert.strictEqual(await p.evaluate(`calls.filter((c) => c.startsWith('PUT')).length`), puts, `${at}: nothing sent while it loads`);
             assert.strictEqual(await p.evaluate(`document.querySelectorAll('#a .rs-ao-rec').length`), 3, `${at}: slot 1's card again`);
             await p.close();
+
+            // A page in a time zone of its own: Los Angeles, or Berlin itself, against a plan saved with Berlin hours.
+            const here = w === 390 && theme === 'dark' || w === 1280 && theme === 'dark' ? 'America/Los_Angeles' : 'Europe/Berlin';
+            const q = await harness.openPage(browser, ctx, { width: w, height: 900 });
+            await q.send('Emulation.setTimezoneOverride', { timezoneId: here });
+            if (touch) await q.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+            await q.goto(`${base}/page-${theme}`, { maxMs: 8000 });
+            const berlin = [{ days: [1], from: '18:00', to: '19:00' }];
+            await q.evaluate(`view = { ...view, on: true, recordings: ['rec_1', 'rec_2'], hours: ${JSON.stringify(berlin)}, time_zone: 'Europe/Berlin' }; ovRestreamAlwaysOn.show(document.getElementById('list-a'), 1, {})`);
+            assert.strictEqual(await q.evaluate(`Intl.DateTimeFormat().resolvedOptions().timeZone`), here);
+            assert.deepStrictEqual(await json(q, `[document.querySelector('#a .rs-ao-zone span').textContent, !!document.querySelector('#a [data-k=zone]')]`),
+                ['Times are in Europe/Berlin.', here !== 'Europe/Berlin'], `${at} ${here}: the hours say their zone; another one is offered only when it differs`);
+            fit(await json(q, 'look()'), 'the zone');
+
+            // reorder-away: putting recordings in another order keeps the Berlin hours and their zone.
+            await q.evaluate(`document.querySelector('#a [data-k="down-rec_1"]').click(); document.querySelector('#a [data-k=save]').click()`);
+            assert.ok(await q.evaluate(`until(() => toasts.includes('success: Saved.'), 3000)`), `${at} ${here}: reorder saved`);
+            const order = await q.evaluate(`calls.filter((c) => c.startsWith('PUT')).pop()`);
+            assert.deepStrictEqual(JSON.parse(order.slice(order.indexOf('{'))), { managed_stream_id: 1, on: true, recordings: ['rec_2', 'rec_1'], hours: berlin, time_zone: 'Europe/Berlin' },
+                `${at} ${here}: a reorder keeps the hours and their zone`);
+            assert.strictEqual(await q.evaluate(`!!document.querySelector('#a .rs-ao-save')`), false, `${at}: no edit after Save: clean`);
+
+            // edit-during-save: Tuesday ticked while the removal of rec_1 is on its way stays ticked, with Save.
+            await q.evaluate(`holdNext = 'PUT'; document.querySelector('#a [data-k="tick-rec_1"]').click(); document.querySelector('#a [data-k=save]').click();
+                document.querySelector('#a [data-k="day-0-1"]').click(); true`);
+            await q.evaluate(`(async () => { release(); await lastPut; })()`);
+            assert.ok(await q.evaluate(`until(() => toasts.filter((t) => t === 'success: Saved.').length === 2, 3000)`), `${at}: the removal saved`);
+            assert.deepStrictEqual(await json(q, `[view.recordings, view.hours[0].days, document.querySelector('#a [data-k="day-0-1"]').getAttribute('aria-pressed'), !!document.querySelector('#a [data-k=save]'), document.querySelectorAll('#a .rs-ao-rec.is-on').length]`),
+                [['rec_2'], [1], 'true', true, 1], `${at}: the newer edit stays, with Save`);
+            await q.evaluate(`document.querySelector('#a [data-k=undo]').click()`);
+
+            // A refusal before anything is written: said, nothing read again, the switch as it was.
+            const gets = () => q.evaluate(`calls.filter((c) => c.startsWith('GET')).length`);
+            let before = await gets();
+            await q.evaluate(`refuse = { status: 400, message: 'Check the hours.', data: { error: 'Check the hours.', code: 'always_on.invalid' } }; document.querySelector('#a [role=switch]').click()`);
+            assert.ok(await q.evaluate(`until(() => toasts.includes('error: Check the hours.'), 3000)`), `${at}: the refusal in its words`);
+            assert.deepStrictEqual([await gets() - before, await q.evaluate(`document.querySelector('#a [role=switch]').getAttribute('aria-checked')`)], [0, 'true'], `${at}: refused: not read again, still on`);
+
+            // lost-reply: the switch turned off is written but the reply is lost: the plan is read again and the switch
+            // shows what is stored, not the old state.
+            before = await gets();
+            await q.evaluate(`refuse = null; lose = true; document.querySelector('#a [role=switch]').click()`);
+            assert.ok(await q.evaluate(`until(() => document.querySelector('#a [role=switch]').getAttribute('aria-checked') === 'false' && !document.querySelector('#a [role=switch]').disabled, 3000)`),
+                `${at}: a lost reply is read again: the switch shows it is off, as stored`);
+            assert.strictEqual(await gets() - before, 1, `${at}: one read after the lost reply`);
+            assert.strictEqual(await q.evaluate(`document.querySelector('#a .rs-ao-now').textContent`), 'Always on is off.');
+            await q.close();
             await ctx.dispose();
         }
-        console.log('restream-always-on-chrome: switch, sentence, now, recordings (picture, title or day, length, why not) to tick and order, hours on days, places with reasons, empty state; saves in order; the switch saves only the switch and edits stay through it and a reload; a failed read says why with Try again; each slot keeps its own answers; errors in plain words; 390/1280 dark/light inside the screen, own controls, 44 px on touch');
+        console.log('restream-always-on-chrome: switch, sentence, now, recordings (picture, title or day, length, why not) to tick and order, hours on days, places with reasons, empty state; saves in order; the switch saves only the switch and edits stay through it and a reload; a failed read says why with Try again; each slot keeps its own answers; errors in plain words; a reorder keeps the zone of the hours; an edit during Save stays; a lost reply is read again, a refusal is not; 390/1280 dark/light inside the screen, own controls, 44 px on touch');
     } finally {
         await browser.close().catch(() => {});
         server.close();

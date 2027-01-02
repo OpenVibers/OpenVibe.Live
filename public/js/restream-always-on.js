@@ -3,13 +3,15 @@
  * own words), the stream's finished recordings to tick and put in order, Any time or hours on days, and which places
  * carry it and which do not, with the reason. Nothing is drawn while the server answers null (switch off, the slot not
  * on OpenRe.Stream). The switch saves at once, the saved plan with only the switch turned; the other choices save with Save,
- * and stay while the places reload or the switch is turned. A read that fails says why, with Try again. Built with DOM
+ * and stay while the places reload, the switch is turned or a Save is on its way. A change with no plain answer is read
+ * again before anything else is sent. The hours keep their time zone unless the person changes it. A read that fails
+ * says why, with Try again. Built with DOM
  * nodes only, our own controls (no native checkbox or select) and icons (data-ov-icon).
  */
 (function () {
     'use strict';
     const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-    const state = new WeakMap();   // container → { shown (the slot drawn), saved, draft, error, isCurrent, asked, busy }
+    const state = new WeakMap();   // container → { shown (the slot drawn), saved, draft, error, isCurrent, asked, busy, rev (edits made) }
     const el = (tag, attrs, ...kids) => {
         const n = document.createElement(tag);
         for (const [k, v] of Object.entries(attrs || {})) {
@@ -38,7 +40,7 @@
 
     async function show(container, slotId, { isCurrent = () => true } = {}) {
         if (!container || !container.parentElement) return;
-        const s = state.get(container) || { asked: 0, shown: null, busy: 0 };
+        const s = state.get(container) || { asked: 0, shown: null, busy: 0, rev: 0 };
         state.set(container, s);
         s.isCurrent = isCurrent;
         const mine = ++s.asked;
@@ -57,11 +59,13 @@
         took(container, slotId, a, { error });
     }
 
-    // fresh: the answer to Save, the draft starts again from it. Otherwise edits not yet saved on this slot's card are kept
+    // fresh: the answer to Save, the draft starts again from it, unless the person edited again while it was on its way
+    // (rev moved past `sent`): that newer draft stays, with Save. Otherwise edits not yet saved on this slot's card are kept
     // (places reloading, the switch), with the switch as it now is. An error keeps the last plan and edits and says why.
-    function took(container, slotId, a, { fresh = false, error = null } = {}) {
+    function took(container, slotId, a, { fresh = false, sent = null, error = null } = {}) {
         const s = state.get(container);
-        const keep = !fresh && s.shown === slotId && edited(s) ? s.draft : null;
+        const newer = fresh && sent !== s.rev;
+        const keep = s.shown === slotId && s.draft && (newer || (!fresh && edited(s))) ? s.draft : null;
         s.shown = slotId;
         if (error) { s.error = error; draw(container); return; }
         s.error = null;
@@ -74,7 +78,7 @@
         const s = state.get(container);
         if (s.busy || !s.saved) return;
         const slot = s.shown, isCurrent = s.isCurrent;   // the slot of the card that was clicked, never one still loading
-        const mine = ++s.asked;
+        const mine = ++s.asked, sent = s.rev;
         s.busy = mine;
         draw(container);
         const here = () => s.shown === slot && isCurrent() && container.isConnected;
@@ -83,13 +87,19 @@
             if (s.busy === mine) s.busy = 0;
             if (!here()) return;
             ++s.asked;   // the plan as saved is the newest: a read still on its way is older
-            took(container, slot, r.always_on, { fresh });
+            took(container, slot, r.always_on, { fresh, sent });
             say(done, 'success');
         } catch (e) {
+            const words = (e && e.message) || 'That was not saved. Try again soon.';
+            // No plain refusal (no answer, or the server could not tell): the change may have been saved. The plan is read
+            // again, with the switch and Save still held, so nothing is sent until the card shows what is stored, or says
+            // it could not be read.
+            const unsure = !e || !(e.status >= 400 && e.status < 500);
+            if (unsure && here()) { say(words, 'error'); await show(container, slot, { isCurrent }); }
             if (s.busy === mine) s.busy = 0;
             if (!here()) return;   // another slot is drawn now: the old one's error is not said over it
             draw(container);
-            say((e && e.message) || 'That was not saved. Try again soon.', 'error');
+            if (!unsure) say(words, 'error');
         }
     }
 
@@ -111,7 +121,7 @@
         } else {
             const a = s.saved, d = s.draft;
             const dirty = edited(s);
-            const redraw = () => draw(container);
+            const redraw = () => { s.rev += 1; draw(container); };   // every edit goes through here
             // The switch sends the saved plan with only the switch turned: edits not yet saved stay edits, with Save and Undo.
             const sw = el('button', { type: 'button', class: 'rs-ao-switch', role: 'switch', 'aria-checked': String(a.on), 'aria-labelledby': 'rs-ao-title', 'data-k': 'switch', disabled: Boolean(s.busy),
                 on: () => save(container, { ...plan(a), on: !a.on }, a.on ? 'Always on is off.' : 'Always on is on.') }, el('span', { class: 'rs-ao-knob' }));
@@ -121,12 +131,12 @@
                 s.error ? trouble(container, s) : null,
                 a.now.why ? el('p', { class: 'rs-ao-now', role: 'status' }, icon(a.now.plays ? 'check-circle' : 'info'), el('span', { text: a.now.why })) : null,
                 el('h4', { text: 'What plays' }), recordings(a, d, redraw),
-                el('h4', { text: 'When' }), hours(d, redraw),
+                el('h4', { text: 'When' }), hours(d, redraw, a),
                 a.places.length ? el('h4', { text: 'Where it plays' }) : null, a.places.length ? places(a.places) : null,
                 dirty ? el('div', { class: 'rs-ao-save' },
                     el('button', { type: 'button', class: 'btn btn-small btn-outline', 'data-k': 'undo', on: () => { s.draft = plan(a); redraw(); } }, 'Undo'),
                     el('button', { type: 'button', class: 'btn btn-small btn-primary', 'data-k': 'save', disabled: Boolean(s.busy),
-                        on: () => save(container, { ...d, time_zone: d.hours.length ? zone() : d.time_zone }, 'Saved.', { fresh: true }) }, 'Save')) : null);
+                        on: () => save(container, plan(d), 'Saved.', { fresh: true }) }, 'Save')) : null);
         }
         if (old) old.replaceWith(card); else parent.append(card);
         const back = focus && card.querySelector(`[data-k="${CSS.escape(focus)}"]`);
@@ -158,13 +168,18 @@
             ...d.recordings.map((id, i) => row(byId.get(id) || { id, title: 'An older recording' }, i)), ...rest.map((c) => row(c, -1)));
     }
 
-    function hours(d, redraw) {
+    // The hours are in the plan's time zone. It changes only when the person says so: choosing hours where there were none
+    // takes this browser's zone (the times are typed here), and Use my time zone does; any other edit keeps the saved one.
+    function hours(d, redraw, a) {
         const some = d.hours.length > 0;
         const opt = (label, on, pick) => el('button', { type: 'button', class: 'rs-ao-opt', 'aria-pressed': String(on), 'data-k': `when-${label}`, on: pick }, label);
         const box = el('div', { class: 'rs-ao-when' }, el('div', { class: 'rs-ao-opts', role: 'group', 'aria-label': 'When' },
-            opt('Any time', !some, () => { d.hours = []; redraw(); }),
-            opt('At these hours', some, () => { if (!some) { d.hours = [{ days: [1, 2, 3, 4, 5, 6, 7], from: '18:00', to: '23:00' }]; redraw(); } })));
+            opt('Any time', !some, () => { d.hours = []; d.time_zone = a.time_zone; redraw(); }),
+            opt('At these hours', some, () => { if (!some) { d.hours = [{ days: [1, 2, 3, 4, 5, 6, 7], from: '18:00', to: '23:00' }]; d.time_zone = zone(); redraw(); } })));
         if (!some) return box;
+        const here = zone();
+        box.append(el('p', { class: 'rs-ao-zone' }, el('span', { text: `Times are in ${d.time_zone}.` }),
+            d.time_zone !== here ? el('button', { type: 'button', class: 'btn btn-small btn-outline', 'data-k': 'zone', on: () => { d.time_zone = here; redraw(); } }, `Use my time zone (${here})`) : null));
         d.hours.forEach((h, n) => {
             const time = (k, label) => {
                 const t = el('input', { type: 'time', class: 'form-input rs-ao-time', 'aria-label': label, value: h[k], 'data-k': `${k}-${n}` });

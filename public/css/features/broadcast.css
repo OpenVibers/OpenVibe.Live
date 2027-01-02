@@ -3815,6 +3815,8 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .rs-ao-places .is-on > [data-ov-icon] { color: var(--success-text, var(--accent)); }
 .rs-ao-places .is-off > [data-ov-icon] { color: var(--text-muted); }
 .rs-ao-add { justify-self: start; }
+.rs-ao-zone { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
+.rs-ao-zone .btn { white-space: normal; max-width: 100%; }
 .rs-ao-save { justify-content: flex-end; }
 .rs-ao-trouble { flex-wrap: wrap; align-items: center; }
 .rs-ao-trouble > span { flex: 1 1 12em; min-width: 0; }

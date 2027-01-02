@@ -6,7 +6,9 @@
  * Only a slot OpenRestream takes in (ingest_authority 'openre'): the ones whose reruns Live shows (server/openre/reruns.js).
  *
  *   read(userId, slotId)         null while there is nothing to show (switch off, no stream there, off there), else view
- *   save(userId, slotId, body)   { on, recordings, hours, time_zone } → view
+ *   save(userId, slotId, body)   { on, recordings, hours, time_zone } → view. When OpenRestream does not answer the PUT,
+ *                                the plan is read back: saved (the view), not saved (always_on.away, nothing changed), or
+ *                                not known (always_on.unknown).
  * view: { on, recordings (the chosen ids, in order), hours, time_zone, choices, places, now, playing }. Whatever list
  * OpenRestream gives is drawn: each choice keeps only the fields below, and anything else it says is left out.
  * A refusal is an AlwaysOnError with a status and plain words.
@@ -122,7 +124,27 @@ async function save(userId, slotId, b = {}) {
     const s = await streamOf(userId, slotId);
     if (!s) throw new AlwaysOnError(409, 'Always on needs this stream to go through OpenRe.Stream.', 'always_on.not_here');
     const body = { on: b.on, recordings, hours: hours.map((h) => ({ days: h.days, from: h.from, to: h.to })), time_zone: text(b.time_zone, 64) || 'UTC' };
-    return await view(await ask('PUT', s, body), s);
+    try {
+        return await view(await ask('PUT', s, body), s);
+    } catch (err) {
+        if (err.code !== 'always_on.away') throw err;   // a refusal: OpenRestream said no before it wrote anything
+        // No answer: the plan may have been written and only the reply lost. Read it back before saying anything: the
+        // plan as sent is there (saved), another one is (nothing changed), or no answer again (not known).
+        let back;
+        try { back = await ask('GET', s); } catch { throw UNKNOWN(); }
+        if (samePlan(back && back.always_on, body)) return await view(back, s);
+        throw err;
+    }
+}
+
+const UNKNOWN = () => new AlwaysOnError(502, 'Always on did not answer, so it is not known whether that was saved. Reload the page to see what is saved.', 'always_on.unknown');
+/** The stored plan is the one sent: OpenRestream keeps each hour's days sorted, each once. */
+function samePlan(stored, sent) {
+    if (!stored || typeof stored !== 'object') return false;
+    const norm = (p) => JSON.stringify({ on: p.on === true, recordings: Array.isArray(p.recordings) ? p.recordings : [],
+        hours: (Array.isArray(p.hours) ? p.hours : []).map((h) => ({ days: [...new Set(h && Array.isArray(h.days) ? h.days : [])].sort((x, y) => x - y), from: h && h.from, to: h && h.to })),
+        time_zone: p.time_zone || 'UTC' });
+    return norm(stored) === norm(sent);
 }
 
 module.exports = { read, save, AlwaysOnError };

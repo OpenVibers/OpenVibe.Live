@@ -141,13 +141,53 @@ let server;
         [problem(409, 'openre.record_only', 'a record-only stream never goes out, so it has no reruns'), 409, 'This stream only records and never goes out, so it has no reruns.'],
         [problem(404, 'openre.always_on_off', 'always on is not switched on here'), 404, 'Always on is not on here right now.'],
         [problem(404, 'openre.stream_not_found', 'no such stream'), 404, 'This stream is not on OpenRe.Stream any more. Reload the page.'],
-        [problem(0, null, 'connect ECONNREFUSED'), 502, 'Always on could not be reached right now. Nothing changed. Try again soon.'],
+        [problem(0, null, 'connect ECONNREFUSED'), 502, 'Always on did not answer, so it is not known whether that was saved. Reload the page to see what is saved.'],
     ];
     for (const [err, status, words] of refusals) {
         there = err;
         r = await call('PUT', '/always-on', { managed_stream_id: slot, ...plan });
         assert.deepStrictEqual([r.status, r.body.error], [status, words], `${err.code}: ${err.message}`);
     }
+    // A refusal is said as it came: OpenRestream wrote nothing, so the plan is not read again.
+    asked.length = 0;
+    there = problem(400, 'openre.invalid_field', 'hours: from and to are two different times, as 18:00');
+    r = await call('PUT', '/always-on', { managed_stream_id: slot, ...plan });
+    assert.deepStrictEqual([r.status, asked.map((a) => a.method)], [400, ['PUT']], 'pre-write refusal: not read again, stays refused');
+
+    // ── lost-reply: the PUT is written but its answer never comes back. The plan is read back before anything is said ──
+    let stored = { on: false, recordings: [], hours: [], time_zone: 'UTC', updated_at: null };
+    const answer = () => ({ recordings: [], places: [], always_on: { ...stored }, now: stored.on ? { plays: true, why: 'Up next: “Studio” on one place.' } : { plays: false, why: 'Always on is off.' } });
+    let lose = 'after';   // 'after': written, reply lost; 'before': never reached; 'all': the read back is lost too
+    there = null;
+    const realRequest = client.request;
+    client.request = async (method, p, opts = {}) => {
+        asked.push({ method, path: p, subject: opts.subject, body: opts.body });
+        if (method === 'PUT') {
+            // OpenRestream sorts each hour's days, as checkPlan does.
+            if (lose !== 'before') stored = { ...opts.body, hours: opts.body.hours.map((h) => ({ ...h, days: [...h.days].sort((x, y) => x - y) })), updated_at: 1 };
+            throw problem(0, null, 'The operation was aborted due to timeout');
+        }
+        if (lose === 'all') throw problem(0, null, 'connect ECONNREFUSED');
+        return answer();
+    };
+    asked.length = 0;
+    const lost = { on: true, recordings: ['rec_1'], hours: [{ days: [7, 1], from: '18:00', to: '19:00' }], time_zone: 'Europe/Berlin' };
+    r = await call('PUT', '/always-on', { managed_stream_id: slot, ...lost });
+    assert.deepStrictEqual(asked.map((a) => [a.method, a.subject]), [['PUT', SUBJECT], ['GET', SUBJECT]], 'lost-reply: read back in the person\'s name');
+    assert.strictEqual(r.status, 200, 'lost-reply: the plan is stored, so the answer is the stored plan');
+    assert.deepStrictEqual([r.body.always_on.on, r.body.always_on.recordings, r.body.always_on.time_zone, r.body.always_on.now.plays], [true, ['rec_1'], 'Europe/Berlin', true],
+        'lost-reply: the card is told it is on, never "off" and "Nothing changed"');
+    lose = 'before';
+    r = await call('PUT', '/always-on', { managed_stream_id: slot, ...lost, on: false });
+    assert.deepStrictEqual([r.status, r.body.error, r.body.code], [502, 'Always on could not be reached right now. Nothing changed. Try again soon.', 'always_on.away'],
+        'never reached: read back, another plan is there, so nothing changed');
+    assert.strictEqual(stored.on, true);
+    lose = 'all';
+    r = await call('PUT', '/always-on', { managed_stream_id: slot, ...lost, on: false });
+    assert.deepStrictEqual([r.status, r.body.code], [502, 'always_on.unknown'], 'no answer to the read back either: not known, never "Nothing changed"');
+    assert.doesNotMatch(r.body.error, /Nothing changed/);
+    client.request = realRequest;
+
     asked.length = 0;
     for (const bad of [{ on: 'yes' }, { on: true, hours: [{ days: [], from: '18:00', to: '20:00' }] }, { on: true, recordings: Array.from({ length: 51 }, (_, i) => `rec_${i}`) }]) {
         r = await call('PUT', '/always-on', { managed_stream_id: slot, ...bad });
