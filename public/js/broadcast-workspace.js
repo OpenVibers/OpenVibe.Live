@@ -73,6 +73,7 @@ async function _wsLoadManagedStreams() {
         _wsState.managedStreams = data.managed_streams || [];
         _wsState.chatMomentsOffered = !!data.chat_moments_offered;   // the server's switch for "Clip when chats jump"
         _wsState.pollsOffered = !!data.everybody_plays_offered;   // the server's switch for "Ask everybody" (LIVE_POLLS)
+        _wsState.captionsOffered = !!data.encoder_captions_offered;   // LIVE_CAPTIONS and the live transcript: Captions for an encoder
         _wsState.raidOffered = !!data.raid_offered;   // the server's switch for Raid (LIVE_RAID): beside Stop Stream and End
         { const raid = document.getElementById('bc-btn-raid'); if (raid) raid.style.display = _wsState.raidOffered ? '' : 'none'; }
         // The account's recording visibility (Dashboard, Recordings), which a slot with none of its own follows.
@@ -554,6 +555,7 @@ function _wsRenderPanel() {
                         : 'FFmpeg or your tool sends to the address below'}. Nothing to press here.</small>
                 </div>
             </div>
+            ${_glCaptionsHTML(ms)}
             ${endpoint}
             `}
         </section>
@@ -1949,6 +1951,28 @@ function _glSourceHTML(method, mode) {
             return `<label${off ? ' class="is-off" title="This browser cannot share a screen"' : ''}><input type="radio" name="gl-source" value="${id}"${now === id ? ' checked' : ''}${off ? ' disabled' : ''} onchange="_glSource(this.value)"><span><i class="fa-solid ${icon}" aria-hidden="true"></i> ${label}</span></label>`;
         }).join('')}</div>
     </div>`;
+}
+/** Captions for a stream from OBS or another encoder (server/ai/encoder-captions.js): one switch, the slot's, in its card
+ *  while it waits and while it is live. Saved at once; a running stream hears it at its next line. Off to begin with. */
+function _glCaptionsHTML(ms) {
+    if (!_wsState.captionsOffered || !ms) return '';
+    return `<label class="ovk-set-row ovk-set-switch gl-captions"><span class="ovk-set-text"><b>Captions</b><small>Your words are transcribed on OpenVibe servers and shown to viewers 5 to 15 seconds later.</small></span>
+        <input type="checkbox" class="ovk-switch" role="switch" id="gl-encoder-captions" data-ms="${Number(ms.id)}"${ms.encoder_captions ? ' checked' : ''} onchange="_glCaptionsToggle(this)"></label>`;
+}
+async function _glCaptionsToggle(input) {
+    const id = Number(input.dataset.ms), on = input.checked;
+    input.disabled = true;
+    try {
+        const r = await api(`/streams/managed/${id}`, { method: 'PUT', body: { encoder_captions: on } });
+        const saved = !!(r && r.managed_stream && r.managed_stream.encoder_captions);
+        input.checked = saved;
+        for (const ms of [_wsState.selectedMs, ...(_wsState.managedStreams || [])]) if (ms && ms.id === id) ms.encoder_captions = saved;
+        toast(saved ? 'Captions on' : 'Captions off', 'success');
+    } catch (e) {
+        input.checked = !on;
+        toast((e && e.message) || 'Could not change captions', 'error');
+    }
+    input.disabled = false;
 }
 function _glAppPickHTML(method) {
     const now = ['rtmp', 'whip', 'cli'].includes(method) ? method : 'rtmp';

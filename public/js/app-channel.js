@@ -5476,6 +5476,8 @@ function startStreamStatusPoll(stream) {
             // Check if current stream is still live
             const current = liveStreams.find(s => s.id === currentStreamId);
             if (current) _renderChStreamAi(current.ai_overview, current.ai_overview_short);
+            // Captions switched on or off while it plays (an OBS stream's, encoder-captions.js): the player's captions socket follows.
+            if (current && typeof syncLiveCaptions === 'function') syncLiveCaptions(current);
             if (current && data.raids && data.raids[current.id] && typeof raidWatch === 'function') raidWatch(current.id);   // LIVE_RAID: loads its bar
             const restreamLinks = data.restream_links || null;
             const extViewers = data.external_viewers || null;

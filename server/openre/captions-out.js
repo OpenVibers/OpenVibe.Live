@@ -5,13 +5,14 @@
  * session, PUT /api/v1/sessions/:id/captions (grant openre.session.captions), so the places there that take captions
  * (Twitch, YouTube…) show them too. OpenRestream keeps them a minute and its restream worker puts them on the places.
  *
- *   take(streamId, cue, { owner })  one cue as relayed to viewers; only a final line with words is kept
+ *   take(streamId, cue, { owner, saidAtMs })  one cue as relayed to viewers; only a final line with words is kept
  *   stop(streamId)                  captions off, a new broadcaster or the stream's end: what waits is dropped
  *
  * A line is { at, text, lang }. `at` is when it was said, in wall-clock ms: a cue's t0_ms/t1_ms count from its
  * engine's start, so the stream keeps that start's time (the earliest now − t1_ms of its cues: a cue never arrives
  * before its end was said) and a line is that start + t0_ms, later than the one before it. `lang` is the cue's own
- * language, or the channel's language when the engine does not say (browser voices never do).
+ * language, or the channel's language when the engine does not say (browser voices never do). A stream from an encoder
+ * (ai/encoder-captions.js) gives `saidAtMs`, the wall-clock time its transcript says the line was said: that is `at`.
  *
  * Lines wait up to BATCH_MS and go BATCH_MAX at a time, one request per stream at a time, each line once: a batch that
  * fails or is too slow (DEADLINE_MS) is not sent again, and after a failure the stream waits PAUSE_MS. At most
@@ -57,8 +58,12 @@ const languageOf = (owner) => (hooks && hooks.languageOf ? hooks.languageOf(owne
 const put = (sessionId, lines, subject) => (hooks && hooks.put ? hooks.put(sessionId, lines, subject)
     : client().putCaptions(sessionId, lines, { subject, deadlineMs: DEADLINE_MS }));
 
-/** When a cue was said, in wall-clock ms (see the header). */
-function timeOf(s, cue, t) {
+/** When a cue was said, in wall-clock ms (see the header). A stream from an encoder says it (`saidAtMs`). */
+function timeOf(s, cue, t, saidAtMs) {
+    if (Number.isSafeInteger(saidAtMs) && saidAtMs > 0) {
+        s.last = Math.max(Math.min(saidAtMs, t), s.last + 1);
+        return s.last;
+    }
     const t0 = Math.max(0, Number(cue.t0_ms) || 0);
     const t1 = Math.max(t0, Number(cue.t1_ms) || t0);
     const start = t - t1;
@@ -68,7 +73,7 @@ function timeOf(s, cue, t) {
     return at;
 }
 
-function take(streamId, cue, { owner } = {}) {
+function take(streamId, cue, { owner, saidAtMs } = {}) {
     try {
         if (!enabled() || !cue || cue.final === false || typeof cue.text !== 'string' || !cue.text.trim()) return false;
         const id = String(streamId);
@@ -79,7 +84,7 @@ function take(streamId, cue, { owner } = {}) {
             streams.set(id, s);
         }
         const lang = typeof cue.lang === 'string' && CUE_LANG.test(cue.lang) ? cue.lang : null;
-        s.waiting.push({ at: timeOf(s, cue, now()), text: cue.text, lang });
+        s.waiting.push({ at: timeOf(s, cue, now(), saidAtMs), text: cue.text, lang });
         if (s.waiting.length > MAX_WAITING) s.waiting.splice(0, s.waiting.length - MAX_WAITING);
         schedule(id, s, s.waiting.length >= BATCH_MAX ? 0 : BATCH_MS);
         return true;

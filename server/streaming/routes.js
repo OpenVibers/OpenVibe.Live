@@ -355,6 +355,8 @@ async function channelPage(req, res) {
             delete liveStream.managed_stream_key;
         }
         await attachPlaybackOffers(liveStreams, { baseUrl: config.baseUrl });
+        // captions: true while the stream's words are captioned: an HLS, FLV or JSMPEG player opens its captions socket.
+        await require('../ai/encoder-captions').markShown(liveStreams);
         // The one view store's numbers for the live cards (Media, GET /api/v1/views/counts); a watcher sees a
         // card even when Media is down, so a failure is an absent count, never an error.
         try {
@@ -934,6 +936,8 @@ router.get('/channel/:username/live', optionalAuth, async (req, res) => {
             delete liveStream.managed_stream_key;
         }
         await attachPlaybackOffers(liveStreams, { baseUrl: config.baseUrl });
+        // captions: true while the stream's words are captioned: an HLS, FLV or JSMPEG player opens its captions socket.
+        await require('../ai/encoder-captions').markShown(liveStreams);
         if (liveStreams.some(stream => stream.playback)) res.set('Cache-Control', 'private, no-store');
 
         let chatLimits;
@@ -2219,7 +2223,8 @@ router.get('/managed', requireAuth, async (req, res) => {
         // An account with no limit answers limit null and unlimited true (JSON has no Infinity).
         // chat_moments_offered: the server's LIVE_CHAT_MOMENTS switch; Go live shows the slot's own switch only with it on.
         res.json({ managed_streams: managed.map(openreAuthority.serializeSlot), limit: Number.isFinite(limit) ? limit : null, unlimited: !Number.isFinite(limit), chat_moments_offered: require('../ai/chat-moments').serverOn(),
-            everybody_plays_offered: require('../polls/routes').on(), raid_offered: require('../raid/routes').on() });
+            everybody_plays_offered: require('../polls/routes').on(), raid_offered: require('../raid/routes').on(),
+            encoder_captions_offered: await require('../ai/encoder-captions').offered() });
     } catch (err) {
         console.error('[ManagedStreams] List error:', err.message);
         res.status(500).json({ error: 'Failed to list managed streams' });
@@ -2437,6 +2442,11 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
         if (hasOwn(req.body, 'chat_moments')) fields.chat_moments = !!cleanBooleanFlag(req.body.chat_moments);
         // Everybody plays (migration 0116): "Ask everybody" in the live controls; off to begin with.
         if (hasOwn(req.body, 'everybody_plays')) fields.everybody_plays = !!cleanBooleanFlag(req.body.everybody_plays);
+        // Captions for OBS and other encoders (migration 0121): the streamer's own words, so only the streamer switches it.
+        if (hasOwn(req.body, 'encoder_captions')) {
+            if (ms.user_id !== req.user.id) return res.status(403).json({ error: 'Only the streamer can change captions' });
+            fields.encoder_captions = !!cleanBooleanFlag(req.body.encoder_captions);
+        }
         // An unlisted slot keeps its name, and one with none is named, in the write itself (db.updateManagedStream): a
         // check here would read the slot as it was before a save running beside this one named it.
         if (hasOwn(req.body, 'default_vod_visibility')) fields.default_vod_visibility = slotVisibility(req.body.default_vod_visibility);
@@ -2495,6 +2505,7 @@ router.put('/managed/:id', requireAuth, async (req, res) => {
         }
         // A relayed !word on this slot's streams plays the robot it shows now, not the one cached before the save.
         if (hasOwn(fields, 'bot_attach')) chatRelayService.forgetStageRobots({ managedStreamId: msId });
+        if (fields.encoder_captions === false) await require('../ai/encoder-captions').switchedOff(msId);
         // The one PIP an older page sets (pip_source_msid, pip_defaults) becomes the slot's whole PIP list (stream_pips).
         if (hasOwn(req.body, 'pip_source_msid')) {
             let d = {};
@@ -2879,6 +2890,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
             await require('./jsmpeg-view-ticket').attach(stream, req, res);
             await attachPlaybackOffers([stream], { baseUrl: config.baseUrl });
             if (stream.playback) res.set('Cache-Control', 'private, no-store');
+            await require('../ai/encoder-captions').markShown([stream]);
         }
 
         stream.cameras = await db.all('SELECT * FROM cameras WHERE stream_id = ?', [stream.id]);

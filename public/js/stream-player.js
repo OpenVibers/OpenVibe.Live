@@ -1352,6 +1352,7 @@ function initPlayer(stream) {
 
     // The timeline decides whether the selected stream actually offers DVR.
     initDVR(stream);
+    syncLiveCaptions(stream);
     return true;
 }
 
@@ -5414,7 +5415,74 @@ function _renderLiveCaption(msg) {
     } catch { /* captions never break playback */ }
 }
 
+/* ── Captions socket ───────────────────────────────────────────
+ * A stream from OBS or another encoder with captions on (its answer says `captions: true`, server/ai/encoder-captions.js)
+ * is watched through HLS, FLV or the JSMPEG canvas, none of which has a viewer socket. So the page opens one light
+ * socket, /ws/broadcast?role=captions, that hears only its caption-cue lines: never counted as a viewer, no media. One
+ * per page, opened only while the stream's answer (initPlayer, the channel's poll) says captions, closed with the
+ * player. Refused (captions off, 4006; the stream gone) it waits for the answer to say captions again, no sooner than
+ * its back-off; dropped, it tries again after the back-off, 3 s doubling to 5 min. */
+const _capSock = { ws: null, streamId: null, slot: '', timer: null, tries: 0, notBefore: 0 };
+const _CAPS_OFF_CODES = [4003, 4004, 4006, 4020];
+function _liveCaptionsWanted(stream) {
+    return !!(stream && stream.captions === true && stream.is_live !== false && stream.is_live !== 0
+        && (stream.protocol === 'rtmp' || stream.protocol === 'jsmpeg')
+        && streamRef && Number(streamRef.id) === Number(stream.id));   // the player itself may still be loading
+}
+function syncLiveCaptions(stream) {
+    if (!_liveCaptionsWanted(stream)) { _stopLiveCaptions(); return; }
+    const id = Number(stream.id);
+    if (_capSock.streamId === id && (_capSock.ws || _capSock.timer)) return;   // open, or waiting to try again
+    if (_capSock.streamId !== id) { _stopLiveCaptions(); _capSock.tries = 0; _capSock.notBefore = 0; }
+    if (Date.now() < _capSock.notBefore) return;
+    _capSock.streamId = id;
+    _capSock.slot = stream.unlisted && stream.managed_stream_slug ? String(stream.managed_stream_slug) : '';
+    _openLiveCaptions();
+}
+function _openLiveCaptions() {
+    const id = _capSock.streamId, gen = _playerGen;
+    const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+    const token = localStorage.getItem('token') || '';
+    const url = `${proto}://${window.location.host}/ws/broadcast?streamId=${id}&role=captions`
+        + (_capSock.slot ? `&slot=${encodeURIComponent(_capSock.slot)}` : '') + (token ? `&token=${encodeURIComponent(token)}` : '');
+    let ws;
+    try { ws = new WebSocket(url); } catch { _capSock.ws = null; _liveCaptionsLater(true); return; }
+    _capSock.ws = ws;
+    ws.onmessage = (e) => {
+        if (_capSock.ws !== ws || gen !== _playerGen) return;
+        let msg = null;
+        try { msg = JSON.parse(e.data); } catch { return; }
+        if (msg && msg.type === 'welcome') _capSock.tries = 0;
+        else if (msg && msg.type === 'caption-cue') _pushLiveCaption(msg);
+    };
+    ws.onclose = (e) => {
+        if (_capSock.ws !== ws) return;
+        _capSock.ws = null;
+        _liveCaptionsLater(!_CAPS_OFF_CODES.includes(e && e.code));
+    };
+}
+/** Back off: `retry` tries again by itself (a dropped socket); else only the stream's next answer may (refused). */
+function _liveCaptionsLater(retry) {
+    const delay = Math.min(300000, 3000 * Math.pow(2, Math.min(_capSock.tries, 7)));
+    _capSock.tries++;
+    _capSock.notBefore = Date.now() + delay;
+    if (!retry) return;
+    const id = _capSock.streamId, gen = _playerGen;
+    _capSock.timer = setTimeout(() => {
+        _capSock.timer = null;
+        if (gen === _playerGen && _capSock.streamId === id && streamRef && Number(streamRef.id) === id) _openLiveCaptions();
+    }, delay);
+}
+function _stopLiveCaptions() {
+    if (_capSock.timer) { clearTimeout(_capSock.timer); _capSock.timer = null; }
+    const ws = _capSock.ws;
+    _capSock.ws = null;
+    _capSock.streamId = null;
+    if (ws) { try { ws.onclose = null; ws.onmessage = null; ws.close(1000); } catch { /* gone */ } }
+}
+
 function destroyPlayer() {
+    _stopLiveCaptions();
     try { window.OVLiveStreamOffers?.stop(); } catch {}
     if (player && player._ovCaptions) { try { player._ovCaptions.destroy(); } catch { /* already gone */ } if (player) player._ovCaptions = null; }
     _ovViewsStop();
