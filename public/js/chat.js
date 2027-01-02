@@ -1024,12 +1024,7 @@ function renderFullscreenChatRecent() {
     if (!messages) return;
     messages.innerHTML = '';
     _fullscreenChatRecent.slice(-(_fsPortrait() ? FULLSCREEN_CHAT_MAX_MESSAGES * 6 : FULLSCREEN_CHAT_MAX_MESSAGES)).forEach(entry => {
-        const el = document.createElement('div');
-        el.className = `fullscreen-chat-msg ${entry.kind || 'chat'}`.trim();
-        if (entry.id != null) el.dataset.lineId = String(entry.id);
-        el.innerHTML = entry.html;
-        _applyKnownDecor(el);
-        if (typeof _chatLinkTerms === 'function') _chatLinkTerms(el);
+        const el = _fsEntryEl(entry);
         messages.appendChild(el);
         scheduleFullscreenChatFade(el);
     });
@@ -1115,6 +1110,20 @@ function scheduleFullscreenChatFade(el) {
     }, FULLSCREEN_CHAT_FADE_MS + 550);
 }
 
+// One fullscreen line from its kept entry: drawn again from it (renderFullscreenChatRecent) it looks the same, a relayed
+// line's paid chip and linked person included (_fsRelayLine).
+function _fsEntryEl(entry) {
+    const el = document.createElement('div');
+    el.className = `fullscreen-chat-msg ${entry.kind || 'chat'}`.trim();
+    if (entry.id != null) el.dataset.lineId = String(entry.id);
+    el.innerHTML = entry.html;
+    _applyKnownDecor(el);
+    if (typeof _chatLinkTerms === 'function') _chatLinkTerms(el);
+    el._ovEntry = entry;
+    _fsRelayLine(el, entry);
+    return el;
+}
+
 function queueFullscreenChatEntry(entry) {
     { const { container } = getFullscreenChatEls(); if (container && container.classList.contains('fs-chat-hidden') && isFullscreenChatActive()) _fsChatNewCount(_fsChatNew + 1); }
     if (!entry?.html) return;
@@ -1127,12 +1136,7 @@ function queueFullscreenChatEntry(entry) {
 
     const { messages } = getFullscreenChatEls();
     if (!messages) return;
-    const el = document.createElement('div');
-    el.className = `fullscreen-chat-msg ${entry.kind || 'chat'}`.trim();
-    if (entry.id != null) el.dataset.lineId = String(entry.id);
-    el.innerHTML = entry.html;
-    _applyKnownDecor(el);
-    if (typeof _chatLinkTerms === 'function') _chatLinkTerms(el);
+    const el = _fsEntryEl(entry);
     // Upright: follow the newest unless the viewer scrolled up to read.
     const upright = _fsPortrait();
     const atEnd = !upright || messages.scrollHeight - messages.scrollTop - messages.clientHeight < 40;
@@ -1160,8 +1164,12 @@ function buildFullscreenChatEntry(msg) {
     const text = (typeof parseEmotes === 'function') ? parseEmotes(rawText) : esc(rawText);
     const replyLine = msg.reply_to ? `<div style="font-size:0.72em;opacity:0.5;margin-bottom:1px"><i class="fa-solid fa-reply fa-flip-horizontal" style="font-size:0.65em"></i> @${esc(msg.reply_to.display_name || msg.reply_to.displayName || msg.reply_to.username || 'unknown')}</div>` : '';
     const nameAttrs = chatNameAttrs(msg);
+    // A relayed line (as buildChatMessageEl tells one) keeps what ov-relay-lines draws on it: what was paid, and the person.
+    const relay = msg.role === 'external' || isRelayPlatform(_relayPlatform) ? { platform: _relayPlatform, metadata: msg.metadata,
+        colour: relayColorFor(msg) || '', line: msg.line_person && typeof msg.line_person === 'object' ? msg.line_person : null } : undefined;
     return {
         kind: 'chat',
+        relay,
         html: `${replyLine}<div class="fullscreen-chat-meta"><span class="fullscreen-chat-user"${nameAttrs} data-user-id="${esc(String(msg.user_id || ''))}" style="color:${esc(nameColor)}">${badge}${_relayBadge}${window.ovChatAiMark.html(msg)}${_visibleName}</span></div><div class="fullscreen-chat-text">${text}</div>`,
     };
 }
@@ -3620,15 +3628,17 @@ function _relayPeople(box) {
     return p;
 }
 // A linked name keeps what the platform's name carried: its classes, colour and the relay identity the menu acts on.
+function _relayNameKeep(row) {
+    const was = row._ovName, link = row.querySelector(':scope a.ovln-person:not([data-ov-wired])');
+    if (!was || !link) return null;
+    was.classList.forEach((c) => link.classList.add(c));
+    for (const a of ['style', 'data-username', 'data-core-username', 'data-user-id', 'data-anon']) if (was.hasAttribute(a)) link.setAttribute(a, was.getAttribute(a));
+    link.setAttribute('data-ov-wired', '1');
+    return link;
+}
 function _relayPersonWire(scope) {
     const rows = scope.matches && scope.matches('.chat-msg') ? [scope] : scope.querySelectorAll('.chat-msg');
-    rows.forEach((row) => {
-        const was = row._ovName, link = row.querySelector(':scope a.ovln-person:not([data-ov-wired])');
-        if (!was || !link) return;
-        was.classList.forEach((c) => link.classList.add(c));
-        for (const a of ['style', 'data-username', 'data-core-username', 'data-user-id', 'data-anon']) if (was.hasAttribute(a)) link.setAttribute(a, was.getAttribute(a));
-        link.setAttribute('data-ov-wired', '1');
-    });
+    rows.forEach(_relayNameKeep);
 }
 function _chatRelayLine(el, msg) {
     const R = window.OVRelayLines;
@@ -3639,8 +3649,43 @@ function _chatRelayLine(el, msg) {
     const lp = msg.line_person;
     if (lp && typeof lp === 'object' && R.person(el, lp.person, lp.as, _RELAY_ROWS)) _relayPersonWire(el);
 }
+// The chat over a fullscreen picture (buildFullscreenChatEntry): its lines are drawn again from their kept entries, so what
+// was paid and the person live on the entry, and a line on the screen is drawn from it. Its name opens their profile in
+// a new tab: the picture keeps playing.
+const _FS_RELAY_ROWS = { name: '.fullscreen-chat-user', mark: '.chat-relay-badge' };
+function _fsRelayPerson(el, r) {
+    const lp = r.line;
+    if (!window.OVRelayLines.person(el, lp && lp.person, lp && lp.as, _FS_RELAY_ROWS)) return;
+    const link = _relayNameKeep(el);
+    if (link) { link.target = '_blank'; link.rel = 'noopener'; }
+}
+function _fsRelayLine(el, entry) {
+    const r = entry && entry.relay;
+    if (!window.OVRelayLines || !r) return;
+    if (isRelayPlatform(r.platform)) el.dataset.sourcePlatform = r.platform;
+    window.OVRelayLines.decorate(el, el.querySelector('.fullscreen-chat-text'), r.metadata, r.colour);
+    el._ovName = el.querySelector(_FS_RELAY_ROWS.name);
+    if (r.line) _fsRelayPerson(el, r);
+}
+// A `line-person` frame reaches the kept entries (its ids; with `every`, each entry of that account) and the lines shown.
+function _fsLinePerson(frame) {
+    const ids = new Set(frame.ids.slice(0, 500).map(String));
+    const account = /^[0-9a-f]{16,64}$/.test(String(frame.account || '')) ? String(frame.account) : null;
+    const line = { person: frame.person, as: frame.as }, changed = new Set();
+    for (const e of _fullscreenChatRecent) {
+        if (!e.relay || e.id == null) continue;
+        const own = ids.has(String(e.id));
+        if (own && account) e.relay.account = account;
+        if (own || (frame.every && account && e.relay.account === account)) { e.relay.line = line; changed.add(e); }
+    }
+    if (!changed.size) return;
+    getFullscreenChatEls().messages?.querySelectorAll(':scope > .fullscreen-chat-msg').forEach((el) => {
+        if (changed.has(el._ovEntry)) _fsRelayPerson(el, el._ovEntry.relay);
+    });
+}
 function _applyLinePerson(frame) {
     if (!window.OVRelayLines || !frame || !Array.isArray(frame.ids)) return;
+    _fsLinePerson(frame);
     const sel = frame.ids.slice(0, 500).map(String).filter((id) => /^[A-Za-z0-9_-]{1,80}$/.test(id)).map((id) => `.chat-msg[data-msg-id="${id}"]`);
     if (/^[0-9a-f]{16,64}$/.test(String(frame.account || ''))) sel.push(`.chat-msg[data-linked-account="${frame.account}"]`);
     const boxes = new Set();

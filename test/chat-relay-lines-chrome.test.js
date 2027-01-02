@@ -2,10 +2,10 @@
 // A line from Twitch, Kick, YouTube … in the stream room's chat, drawn by openvibe-shared's ov-relay-lines as OpenVibe.Chat
 // draws it: what was paid stands out (the exact amount, a gifted sub, a membership's months), and a linked person shows as
 // themselves (Chat's `line-person` frame and a history row's `line_person`); a rename reaches their older rows, an unlink
-// gives the platform's name back. A staff member sees a line held because its linked writer is banned here. Real Chromium
-// runs Live's chat.js on the channel page at 390 and 1280 px, with fake frames from a fake Chat.
+// gives the platform's name back. The chat over a fullscreen picture draws the same, drawn again from what it keeps. A staff
+// member sees a line held because its linked writer is banned here. Real Chromium runs Live's chat.js on the channel page at
+// 390 and 1280 px, with fake frames from a fake Chat, and the pinned openvibe-shared's own ov-relay-lines (v4.604.0 on).
 //   node test/chat-relay-lines-chrome.test.js
-// Until openvibe-shared ships ov-relay-lines (OpenVibe.Shared #1564), point OV_RELAY_LINES_DIR at that branch's files.
 const assert = require('assert');
 const fs = require('fs');
 const http = require('http');
@@ -30,14 +30,13 @@ const popout = read('popout-chat.html');
 assert.ok(popout.includes('src="/shared/ov-relay-lines.js"') && popout.includes('href="/shared/ov-relay-lines.css"'), 'the pop-out loads ov-relay-lines');
 assert.ok(popout.indexOf('src="/shared/ov-relay-lines.js"') < popout.indexOf('src="/js/chat.js"'), 'before chat.js');
 
+// The pinned release's files, as /shared/* serves them: a feature's dependency that 404s stops chat.js on a channel page.
 function sharedFile(name) {
-    const dir = process.env.OV_RELAY_LINES_DIR;
-    if (dir && fs.existsSync(path.join(dir, name))) return path.join(dir, name);
     let file = null;
     try { file = require('openvibe-shared/files').path(name); } catch { file = null; }
     return file && fs.existsSync(file) ? file : path.join(__dirname, '../node_modules/openvibe-shared', name);
 }
-assert.ok(fs.existsSync(sharedFile('ov-relay-lines.js')), 'openvibe-shared has ov-relay-lines.js (OpenVibe.Shared #1564: pin its release)');
+for (const url of [...feature.relayLines.js, ...feature.relayLines.css]) assert.ok(fs.existsSync(sharedFile(path.basename(url))), `the pinned openvibe-shared has ${url}`);
 
 const asset = (src) => src.endsWith('.css') ? `<link rel="stylesheet" href="${src}">` : `<script src="${src}"></script>`;
 const NOW = Date.now();
@@ -116,6 +115,17 @@ const rowRead = (id) => `(() => { const el = ${row(id)}; if (!el) return null; c
         colour: name && name.style.color, pic: (el.querySelector('img.chat-avatar') || {}).src || null, marks: el.querySelectorAll('.chat-relay-badge').length,
         held: (el.querySelector('.chat-held-bar span') || {}).textContent || null }; })()`;
 
+const fsRow = (id) => `document.querySelector('#fullscreen-chat-messages .fullscreen-chat-msg[data-line-id="${id}"]')`;
+const fsRead = `Object.fromEntries([...document.querySelectorAll('#fullscreen-chat-messages .fullscreen-chat-msg[data-line-id]')].map((el) => {
+    const chip = el.querySelector('.fullscreen-chat-text .ovln-chip'), note = el.querySelector('.fullscreen-chat-text .ovln-note');
+    const link = el.querySelector('a.ovln-person'), name = el.querySelector('.fullscreen-chat-user'), css = getComputedStyle(el);
+    return [el.dataset.lineId, { paid: el.classList.contains('ovln-paid'), chip: chip && chip.textContent, kind: chip && chip.title, note: note && note.textContent,
+        noteColour: note && getComputedStyle(note).color, ground: css.backgroundImage, edge: css.boxShadow,
+        person: link && link.querySelector('.ovln-name').textContent, href: link && link.getAttribute('href'), writesAs: link && link.dataset.writesAs,
+        tab: link && link.target, colour: name && name.style.color, marks: el.querySelectorAll('.chat-relay-badge').length,
+        name: name && !link ? name.textContent.trim() : null }];
+}))`;
+
 let browser;
 (async () => {
     await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
@@ -186,9 +196,39 @@ let browser;
             r = await p.evaluate(rowRead(501));
             assert.deepStrictEqual([r.paid, r.chip, r.words], [true, '500 bits', '500 bitscheer500 edited words'], `${at}: an edited paid line keeps its chip`);
 
+            // The chat over a fullscreen picture, drawn again from the lines it kept while it was not up: the same chips,
+            // notes and person (renamed since), on its own dark ground; the name opens their profile in a new tab.
+            await p.evaluate('renderFullscreenChatRecent(), true');
+            let fsRows = await p.evaluate(fsRead);
+            assert.deepStrictEqual(Object.keys(fsRows), ['490', '491', '501', '502', '503', '504', '505'], `${at}: the fullscreen lines`);
+            assert.deepStrictEqual([fsRows[490].paid, fsRows[490].chip, fsRows[490].kind], [true, '$25.00', 'Super Chat'], `${at}: a fullscreen history Super Chat`);
+            assert.deepStrictEqual([fsRows[491].person, fsRows[491].writesAs, fsRows[491].tab], ['Kim K', 'Writes on Twitch as kim_tv', '_blank'], `${at}: a fullscreen history row as its person`);
+            assert.deepStrictEqual([fsRows[501].paid, fsRows[501].chip, fsRows[501].kind], [true, '500 bits', 'Bits'], `${at}: fullscreen bits`);
+            assert.ok(/linear-gradient/.test(fsRows[501].ground) && /rgb\(145, 70, 255\)/.test(fsRows[501].edge), `${at}: a paid fullscreen line keeps the dark ground, with Twitch's edge (${fsRows[501].ground} | ${fsRows[501].edge})`);
+            assert.deepStrictEqual([fsRows[502].paid, fsRows[502].chip, fsRows[502].note, fsRows[502].noteColour], [false, null, 'gifted 10 subs · member for 14 months', 'rgba(255, 255, 255, 0.72)'], `${at}: a fullscreen note, readable on the dark`);
+            assert.deepStrictEqual([fsRows[505].paid, fsRows[505].chip, fsRows[505].note], [false, null, null], `${at}: a fullscreen plain line`);
+            for (const id of [503, 504]) {
+                assert.deepStrictEqual([fsRows[id].person, fsRows[id].href, fsRows[id].writesAs, fsRows[id].tab, fsRows[id].marks], ['Kay Renamed', 'https://openvibe.network/@kay', 'Writes on Kick as kay', '_blank', 1], `${at}: fullscreen ${id} as the person`);
+                assert.ok(fsRows[id].colour, `${at}: fullscreen ${id}: the name keeps its colour`);
+            }
+            // Up over the picture: a new paid line is drawn as it comes, and a frame reaches the line on the screen.
+            await p.evaluate('window.__fsWas = isFullscreenChatActive; isFullscreenChatActive = () => true; true');
+            send(relay(507, 'kick', 'kay', 'third from kick', { metadata: { paid: { kind: 'tip', amount_minor: 500, currency: 'EUR' } } }));
+            await waitFor(p, `!!${fsRow(507)}`, `${at}: the fullscreen line as it comes`);
+            send({ type: 'line-person', ids: [507], account: ACCOUNT, person: { subject: KAY, username: 'Kay', display_name: 'Kay Renamed', avatar_url: null }, as: { platform: 'kick', name: 'kay' } });
+            await waitFor(p, `!!${fsRow(507)}.querySelector('a.ovln-person')`, `${at}: the person reaches the fullscreen line`);
+            fsRows = await p.evaluate(fsRead);
+            assert.deepStrictEqual([fsRows[507].paid, fsRows[507].chip, fsRows[507].kind, fsRows[507].person, fsRows[507].tab], [true, '€5.00', 'Tip', 'Kay Renamed', '_blank'], `${at}: a fullscreen tip from a linked person`);
+
             // The person unlinks: every line of theirs has the platform's name (and picture) back, and its own menu.
             send({ type: 'line-person', ids: [504], account: ACCOUNT, every: true, person: null, as: null });
             await waitFor(p, `!${row(503)}.querySelector('a.ovln-person') && !${row(504)}.querySelector('a.ovln-person')`, `${at}: the unlink`);
+            await waitFor(p, `[503, 504, 507].every((id) => { const el = ${fsRow('${id}')}; return !el || !el.querySelector('a.ovln-person'); })`, `${at}: the unlink on the fullscreen lines`);
+            await p.evaluate('isFullscreenChatActive = window.__fsWas; renderFullscreenChatRecent(), true');
+            fsRows = await p.evaluate(fsRead);
+            assert.deepStrictEqual(['503', '504', '507'].map((id) => [fsRows[id].person, fsRows[id].name]), [[null, 'kay'], [null, 'kay'], [null, 'kay']], `${at}: drawn again, the fullscreen lines have the platform's name back`);
+            assert.strictEqual(fsRows[491].person, 'Kim K', `${at}: another account's line keeps its person`);
+            assert.strictEqual(fsRows[507].chip, '€5.00', `${at}: and keep what was paid`);
             r = await p.evaluate(rowRead(503));
             assert.deepStrictEqual([r.name, r.nameIsLink, r.username, r.pic, r.marks], ['kay', false, '[Kick] kay', 'https://kick.example/k.png', 1], `${at}: the platform's name is back`);
             assert.ok(await p.evaluate(`${row(503)}.querySelector('.chat-user').getAttribute('onclick') === 'showChatContextMenu(event)'`), `${at}: with its own menu`);

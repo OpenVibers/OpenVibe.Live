@@ -563,3 +563,15 @@ html.chat-hide-held .chat-msg.chat-msg-held { display: none; }
 /* A linked person's name (openvibe-shared ov-relay-lines): its 44 px touch target stays above the next line, which is
    positioned too (.chat-msg). */
 .chat-msg a.ovln-person { z-index: 1; }
+/* Over the fullscreen picture, dark in every theme (.fullscreen-chat-msg): a paid line keeps the overlay's ground under its
+   platform's tint and edge, and a gift's note stays readable; the phone's one-line layout (channel.css) keeps them too. */
+.fullscreen-chat-msg.ovln-paid {
+    background: linear-gradient(color-mix(in srgb, var(--pc, var(--accent, #3b82f6)) 16%, transparent), color-mix(in srgb, var(--pc, var(--accent, #3b82f6)) 16%, transparent)),
+        linear-gradient(135deg, rgba(12, 15, 24, 0.88), rgba(12, 15, 24, 0.62));
+    box-shadow: inset 3px 0 0 var(--pc, var(--accent, #3b82f6)), 0 14px 34px rgba(0, 0, 0, 0.34);
+}
+#page-channel .video-container:fullscreen.fs-chat-enabled .fullscreen-chat-msg.ovln-paid {
+    background: color-mix(in srgb, var(--pc, var(--accent, #3b82f6)) 16%, transparent);
+    box-shadow: inset 3px 0 0 var(--pc, var(--accent, #3b82f6));
+}
+.fullscreen-chat-msg .ovln-note { color: rgba(255, 255, 255, 0.72); }
