@@ -4415,15 +4415,23 @@ function _chatEvLiveNewsList(rows) {
 }
 // A Global reconnect that does not redraw history (e.g. a reader scrolled up) needs only the existing
 // public delta's card states. No rows are added, no other history is touched, and a replaced page ignores it.
+// The socket is either standalone Global's (chatWs, no channel open) or the cross-feed beside a channel
+// (_globalFeedWs): its Global cards missed the same updates while it was away. A reply that comes after its
+// socket was replaced, or after the page moved to another room, is dropped.
+function _chatEvCardFeedCurrent(ws) {
+    if (!ws) return false;
+    if (ws === chatWs) return !chatStreamId && !chatChannelUserId;
+    return ws === _globalFeedWs && !!(chatStreamId || chatChannelUserId);
+}
 async function _chatEvRefreshGlobalCards(ws) {
     const container = getChatEl().messages, gen = _chatHydrateGen;
-    if (chatWs !== ws || chatStreamId || chatChannelUserId || !container) return;
+    if (!_chatEvCardFeedCurrent(ws) || !container) return;
     const rows = [...container.querySelectorAll(_CHAT_EV_GLOBAL_CARD)];
     const after = Math.max(0, ...rows.map(el => /^\d+$/.test(el.dataset.evId || '') ? Number(el.dataset.evId) : 0));
     if (!after) return;
     try {
         const data = await api(`/chat/global/history?after_id=${after}&limit=200`);
-        if (chatWs !== ws || gen !== _chatHydrateGen || chatStreamId || chatChannelUserId || getChatEl().messages !== container) return;
+        if (!_chatEvCardFeedCurrent(ws) || gen !== _chatHydrateGen || getChatEl().messages !== container) return;
         _chatEvLiveNewsList(data?.live_cards);
     } catch { /* an unknown answer leaves the existing public state */ }
 }
@@ -7454,6 +7462,8 @@ function _openGlobalFeed() {
         _globalFeedReconnectDelay = 3000; // back to the first step only once a socket opened
         ws.send(JSON.stringify({ type: 'join', token: token || undefined }));
         console.log('[CrossFeed] Global feed connected');
+        // Global cards already beside the channel missed any live-card update while this feed was away.
+        _chatEvRefreshGlobalCards(ws);
     };
 
     ws.onmessage = (e) => {

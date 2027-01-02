@@ -11,7 +11,8 @@ if (!h.findChrome() || process.env.OV_SKIP_BROWSER === '1') {
 }
 const src = fs.readFileSync(path.join(__dirname,'../public/js/chat.js'),'utf8');
 const cut = (a,b) => { const x=src.indexOf(a),y=src.indexOf(b,x+a.length);assert.ok(x>=0&&y>x,a);return src.slice(x,y); };
-const code = cut('const _CHAT_EV_LIVE_RE','function _chatEvAsk(wait)') + cut('function renderChatEventCard(', '/* ── Broadcast timeline cards');
+const code = cut('const _CHAT_EV_LIVE_RE','function _chatEvAsk(wait)') + cut('function renderChatEventCard(', '/* ── Broadcast timeline cards')
+    + cut('function _openGlobalFeed()', 'function _handleGlobalFeedMessage(msg)');
 const setup = `
 const chatSettings={showTimestamps:true,timestampFormat:'24h'},_chatStaging=null,_loadingHistory=true,currentUser=null;
 let chatWs={}, chatStreamId=null,chatChannelUserId=null,_chatHydrateGen=1;
@@ -26,8 +27,13 @@ function _parseMsgTime(s){return new Date(s);} function ovDateText(d){return d.t
 function _chatEvAsk(){throw Error('fixture must not request stream state');}
 function handleLinkClick(e){e.preventDefault();}
 window.clicks=0;document.addEventListener('click',e=>{e.preventDefault();if(e.target.closest('.chat-ev-cta'))window.clicks++;});
-let calls=0,delta=null, beforeReply=null;
-async function api(){calls++;if(beforeReply)await beforeReply();return delta;}
+let calls=0,delta=null, beforeReply=null, lastApi=null;
+function api(){calls++;return lastApi=(async()=>{if(beforeReply)await beforeReply();return delta;})();}
+// The cross-feed beside a channel: a fake socket, the real open path, and the feed's live-card dispatch.
+const localStorage={getItem(){return null;}};
+const sockets=[];const WebSocket=class{constructor(u){this.url=u;this.sent=[];sockets.push(this);}send(x){this.sent.push(x);}close(){}};
+let _globalFeedWs=null,_globalFeedReconnectTimer=null,_globalFeedReconnectDelay=3000;const _GLOBAL_FEED_RECONNECT_MAX=20000;
+function _handleGlobalFeedMessage(msg){if(msg.type==='live-card')_chatEvLiveNews(msg.message);}
 `;
 const fixture = `
 const at=Date.parse('2026-12-15T12:00:00Z');
@@ -55,7 +61,24 @@ window.run=async()=>{
     if(typeof _chatEvRefreshGlobalCards==='function')await _chatEvRefreshGlobalCards(chatWs);
     const expired=state(b);beforeReply=null;
     const visible=show(row(5,true,100));
-    return {ended,other,stale,malformed,reopened,future,finite,folded,foldedEnded,otherScope,caught,refreshCalls,expired,visible:state(visible),overflow:document.documentElement.scrollWidth>innerWidth};
+    // crossfeed-reconnect: the Global feed shown beside a live channel drops and comes back. Its cards
+    // missed the ended update while it was away; the reconnect reads it, as standalone Global does.
+    chatStreamId=7;const crossCalls=calls;
+    const settle=async()=>{if(lastApi)await lastApi;await null;await null;};
+    const reconnect=async(id,reply,wait)=>{
+        const card=show(row(id,true,100));delta={live_cards:[reply]};beforeReply=wait||null;lastApi=null;
+        _openGlobalFeed();const feed=sockets[sockets.length-1];feed.onopen();await settle();beforeReply=null;
+        return {card:state(card),feed};
+    };
+    const cross=await reconnect(20,row(20,false,300));
+    const crossEnded=cross.card,crossAsked=calls-crossCalls;
+    // A newer live frame that arrives on the feed during the wait outranks the older ended reply.
+    const newer=await reconnect(21,row(21,false,300),()=>{_globalFeedWs.onmessage({data:JSON.stringify({type:'live-card',message:row(21,true,500)})});});
+    // A reply that lands after the feed was replaced, or after the channel was left, is dropped.
+    const replaced=await reconnect(22,row(22,false,300),()=>{_openGlobalFeed();});
+    const left=await reconnect(23,row(23,false,300),()=>{chatStreamId=null;});
+    chatStreamId=null;
+    return {crossEnded,crossAsked,crossNewer:newer.card,crossReplaced:replaced.card,crossLeft:left.card,ended,other,stale,malformed,reopened,future,finite,folded,foldedEnded,otherScope,caught,refreshCalls,expired,visible:state(visible),overflow:document.documentElement.scrollWidth>innerWidth};
 };`;
 (async()=>{
     const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'ov-card-refresh-'));const browser=await h.launch({tmpDir:tmp,args:['--no-proxy-server','--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND']});
@@ -68,9 +91,9 @@ window.run=async()=>{
                 await p.goto('data:text/html;base64,'+Buffer.from(html).toString('base64'));
                 const out=await p.evaluate('run()'), where=width+' '+theme;
                 const ended={text:'stream ended',watch:false,sid:null,over:true},live={text:'is live',watch:true,sid:null,over:false};
-                for(const k of ['ended','stale','malformed','future','finite','foldedEnded','caught','expired'])assert.deepEqual(out[k],ended,where+' '+k);
-                for(const k of ['other','reopened','folded','otherScope','visible'])assert.deepEqual(out[k],live,where+' '+k);
-                assert.equal(out.refreshCalls,1,where+' one display refresh');assert.equal(out.overflow,false);
+                for(const k of ['ended','stale','malformed','future','finite','foldedEnded','caught','expired','crossEnded'])assert.deepEqual(out[k],ended,where+' '+k);
+                for(const k of ['other','reopened','folded','otherScope','visible','crossNewer','crossReplaced','crossLeft'])assert.deepEqual(out[k],live,where+' '+k);
+                assert.equal(out.refreshCalls,1,where+' one display refresh');assert.equal(out.crossAsked,1,where+' cross-feed reconnect asks once');assert.equal(out.overflow,false);
                 const button="document.querySelector('[data-ev-id=\"5\"] .chat-ev-cta')";
                 await p.evaluate(`${button}.focus()`);
                 assert.equal(await p.evaluate(`document.activeElement===${button}`),true);
