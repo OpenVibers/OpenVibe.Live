@@ -184,6 +184,15 @@
         "/js/viewer-places.js"
       ]
     },
+    "audienceRecap": {
+      "css": [
+        "/css/features/audience-recap.css"
+      ],
+      "js": [
+        "/js/audience-recap.js",
+        "/js/audience-days.js"
+      ]
+    },
     "channel": {
       "fragment": "channel",
       "css": [
@@ -399,7 +408,8 @@
         "guide",
         "aiViewers",
         "clipJobs",
-        "viewerPlaces"
+        "viewerPlaces",
+        "audienceRecap"
       ],
       "js": [
         "/shared/kit-web.js",
@@ -407,7 +417,7 @@
         "/js/broadcast-media-setup.js",
         "/shared/ov-capture.js",
         "/js/broadcast-devices.js",
-        "/js/call.js", "/js/restream-issue.js", "/js/restream-where.js", "/js/restream-hold.js", "/js/broadcast-workspace.js", "/js/page-there.js", "/js/broadcast-events.js",
+        "/js/call.js", "/js/restream-issue.js", "/js/restream-where.js", "/js/restream-hold.js", "/js/obs-refused.js", "/js/broadcast-workspace.js", "/js/page-there.js", "/js/broadcast-events.js",
         "/js/stream-health-events.js",
         "/js/broadcast.js",
         "/js/broadcast-cam-pip.js",
@@ -457,7 +467,8 @@
       "deps": [
         "money",
         "pastes",
-        "aiViewers"
+        "aiViewers",
+        "audienceRecap"
       ],
       "js": [
         "/js/watched-cards.js",
@@ -467,6 +478,7 @@
         "/js/dashboard-where-from.js",
         "/js/dashboard-help-notices.js",
         "/js/powerchat.js",
+        "/js/obs-refused.js",
         "/js/dashboard.js",
         "/js/bench-stream-dashboard.js"
       ],

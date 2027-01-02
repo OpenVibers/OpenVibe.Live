@@ -20,6 +20,8 @@
                     <h1><i class="fa-solid fa-tower-broadcast"></i> <span class="gl-head-t">Go Live</span> <button type="button" class="glw-open-btn" onclick="openSetupHub()" title="Everything you can set up, step by step"><i class="fa-solid fa-list-check" aria-hidden="true"></i><span>Streamer setup</span></button></h1>
                     <p class="bc-page-subtitle" id="bc-page-subtitle">Check the card and press Go live. Everything else is in the rows under it.</p>
                     <div class="bc-health-section" id="bc-stream-health" hidden></div>
+                    <!-- Who came from where on the last stream, from OpenRestream (public/js/audience-recap.js, LIVE_AUDIENCE_RECAP) -->
+                    <div class="ar-section" id="bc-stream-audience" hidden></div>
 
                     <!-- Guests: going live needs an account. broadcast.js shows this in place of the slot
                          workspace and loads nothing else (_broadcastSignInGate). -->
@@ -125,7 +127,7 @@
                     </div>
 
                     <!-- RTMP Feed Status Indicator -->
-                    <div id="bc-rtmp-status" class="bc-rtmp-status waiting">
+                    <div id="bc-rtmp-status" class="bc-rtmp-status waiting" aria-live="polite">
                         <div class="bc-rtmp-status-icon">
                             <span class="ov-mark" data-state="busy" data-size="18" id="bc-rtmp-status-spinner" aria-hidden="true"></span>
                             <i class="fa-solid fa-check-circle" id="bc-rtmp-status-ok" style="display:none"></i>
