@@ -7407,12 +7407,12 @@ function _openGlobalFeed() {
         _globalFeedWs = null;
         if (e && e.code === 4029) _globalFeedReconnectDelay = _GLOBAL_FEED_RECONNECT_MAX; // per-address cap: back off
         // Auto-reconnect if still desired, spread like the main socket so viewers do not all retry at once
-        const wantFeed = chatStreamId && (chatSettings.showGlobalInStream || chatSettings.showAllStreamsInStream);
+        const wantFeed = (chatStreamId || chatChannelUserId) && (chatSettings.showGlobalInStream || chatSettings.showAllStreamsInStream);
         if (wantFeed) {
             const delay = _globalFeedReconnectDelay * (0.75 + Math.random() * 0.5);
             _globalFeedReconnectTimer = setTimeout(() => {
                 _globalFeedReconnectTimer = null;
-                if (chatStreamId && (chatSettings.showGlobalInStream || chatSettings.showAllStreamsInStream)) {
+                if ((chatStreamId || chatChannelUserId) && (chatSettings.showGlobalInStream || chatSettings.showAllStreamsInStream)) {
                     _openGlobalFeed();
                 }
             }, delay);
