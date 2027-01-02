@@ -4,7 +4,7 @@
    A slot lists up to three other slots (stream_pips, migration 0021): the streamer's own (their camera while the main
    stream is a screen share) or anyone's on the site. Each is an ordinary stream in its own right, with its own VOD,
    clips, transcript and restreams, so each PIP here is a second, self-contained viewer session: its own websocket,
-   mediasoup recv transport and consumers (an RTMP source plays its FLV through the same proxy as the main player). It
+   mediasoup recv transport and consumers (ov-webrtc-viewer.js; an RTMP source plays its FLV through the same proxy as the main player). It
    deliberately does not reuse stream-player.js's machinery, which is written around module-level singletons.
 
    The server sends every PIP with the stream (`pip_overlays`: source slot, its live stream or null, the streamer's
@@ -459,70 +459,17 @@
 
     /* ── viewer sessions ──────────────────────────────────────── */
 
-    function waitFor(ws, type, timeoutMs = 15000) {
-        return new Promise((resolve, reject) => {
-            const timer = setTimeout(() => { ws.removeEventListener('message', on); reject(new Error(`pip: timeout ${type}`)); }, timeoutMs);
-            function on(ev) {
-                let m; try { m = JSON.parse(ev.data); } catch { return; }
-                if (m.type === type) { clearTimeout(timer); ws.removeEventListener('message', on); resolve(m); }
-                else if (m.type === 'sfu-error' || m.type === 'sfu-viewer-error' || m.type === 'sfu-source-unavailable') {
-                    clearTimeout(timer); ws.removeEventListener('message', on); reject(new Error(m.error || 'pip: source unavailable'));
-                }
-            }
-            ws.addEventListener('message', on);
-        });
-    }
-
     const alive = (o, session) => host && host.overlays.get(o.pip.source_msid) === o && o.gen === host.gen && !o.closed && (session == null || session === o.session);
 
-    /** A WebRTC source: a viewer of its mediasoup room, like the main player. */
+    /** A WebRTC source: a viewer of its mediasoup room, like the main player (ov-webrtc-viewer.js, shared with the home card). */
     async function connectWebrtc(o, videoEl, session) {
-        const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-        const ws = new WebSocket(`${proto}://${window.location.host}/ws/broadcast?streamId=${o.pip.stream_id}&role=viewer${o.pip.slug ? `&slot=${encodeURIComponent(o.pip.slug)}` : ''}`);
-        o.ws = ws;
-        await new Promise((res, rej) => {
-            ws.addEventListener('open', res, { once: true });
-            ws.addEventListener('error', () => rej(new Error('pip: websocket failed')), { once: true });
+        if (!window.ovWebrtcViewer) throw new Error('pip: the viewer is unavailable');
+        const viewer = o.viewer = window.ovWebrtcViewer.open({
+            streamId: o.pip.stream_id, slot: o.pip.slug, alive: () => alive(o, session),
+            onDrop: () => dropped(o), onTrackEnded: () => setState(o, 'waiting'),
         });
-        if (!alive(o, session)) return;
-        ws.addEventListener('close', () => { if (alive(o, session)) dropped(o); });
-        ws.send(JSON.stringify({ type: 'watch' }));
-        const ready = await waitFor(ws, 'sfu-viewer-ready', 20000);
-        if (!alive(o, session)) return;
-
-        const mod = await (window.loadMediasoupClient ? window.loadMediasoupClient() : Promise.reject(new Error('pip: mediasoup-client unavailable')));
-        const Device = mod.Device || mod.default?.Device;
-        const device = new Device();
-        await device.load({ routerRtpCapabilities: ready.rtpCapabilities });
-        if (!alive(o, session)) return;
-
-        ws.send(JSON.stringify({ type: 'sfu-viewer-create-transport' }));
-        const tp = await waitFor(ws, 'sfu-viewer-transport-created');
-        if (!alive(o, session)) return;
-        const iceServers = (typeof sanitizeIceServers === 'function' ? sanitizeIceServers(tp.iceServers) : tp.iceServers) || [];
-        const transport = device.createRecvTransport({
-            id: tp.id, iceParameters: tp.iceParameters, iceCandidates: tp.iceCandidates, dtlsParameters: tp.dtlsParameters,
-            iceServers,   // no public STUN fallback (12-18)
-        });
-        o.transport = transport;
-        transport.on('connect', ({ dtlsParameters }, cb, errb) => {
-            ws.send(JSON.stringify({ type: 'sfu-viewer-connect-transport', transportId: transport.id, dtlsParameters }));
-            waitFor(ws, 'sfu-viewer-transport-connected').then(() => cb()).catch(errb);
-        });
-        transport.on('connectionstatechange', (st) => { if ((st === 'failed' || st === 'closed') && alive(o, session)) dropped(o); });
-
-        const media = new MediaStream();
-        for (const prod of (ready.producers || [])) {
-            ws.send(JSON.stringify({ type: 'sfu-viewer-consume', transportId: transport.id, producerId: prod.id, rtpCapabilities: device.rtpCapabilities }));
-            const cp = await waitFor(ws, 'sfu-viewer-consumed');
-            if (!alive(o, session)) return;
-            const consumer = await transport.consume({ id: cp.id, producerId: cp.producerId, kind: cp.kind, rtpParameters: cp.rtpParameters });
-            o.consumers.push(consumer);
-            consumer.track.addEventListener('ended', () => { if (alive(o, session)) setState(o, 'waiting'); });
-            media.addTrack(consumer.track);
-            ws.send(JSON.stringify({ type: 'sfu-viewer-resume', consumerId: cp.id }));
-        }
-        videoEl.srcObject = media;
+        const media = await viewer.ready;
+        if (media) videoEl.srcObject = media;
     }
 
     /** An RTMP source: its FLV through Live's proxy (flv.js, loaded by the main player when it needed it), by its slot's name
@@ -534,18 +481,16 @@
         o.flv = player;
         player.attachMediaElement(videoEl);
         player.on(flvjs.Events.ERROR, () => { if (alive(o, session)) dropped(o); });
+        // The server closed the feed properly (an update of Live): a live picture is never "complete", so connect again.
+        player.on(flvjs.Events.LOADING_COMPLETE, () => { if (alive(o, session)) dropped(o); });
         player.load();
     }
 
     /** End this PIP's viewer session, keeping its element and its last picture. */
     function teardown(o) {
         o.session = (o.session || 0) + 1;
-        try { o.consumers.forEach((c) => { try { c.close(); } catch { /* */ } }); } catch { /* */ }
-        o.consumers = [];
-        try { o.transport?.close(); } catch { /* */ }
-        o.transport = null;
-        try { o.ws?.close(); } catch { /* */ }
-        o.ws = null;
+        try { o.viewer?.close(); } catch { /* */ }
+        o.viewer = null;
         try { o.flv?.destroy(); } catch { /* */ }
         o.flv = null;
     }
@@ -721,7 +666,7 @@
                 else if (cur.state === 'offline' && !cur.retryTimer && !cur.retryLater) connect(cur);
                 return;
             }
-            const o = { pip, slot: host.slot, hostId: host.streamId, gen: host.gen, geom: null, aspect: BASE, consumers: [], el: null, started: performance.now() };
+            const o = { pip, slot: host.slot, hostId: host.streamId, gen: host.gen, geom: null, aspect: BASE, viewer: null, el: null, started: performance.now() };
             host.overlays.set(pip.source_msid, o);
             build(o, host.container);
             watchFrames(o);

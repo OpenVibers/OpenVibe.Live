@@ -16,9 +16,10 @@
  * Playback by protocol, without the channel page's player (which is bound to that page's DOM):
  *   rtmp    → HTTP-FLV through flv.js, the same relay the channel uses as its backup
  *   jsmpeg  → the JSMPEG relay socket into a canvas
- *   webrtc  → the recording's live-edge HLS playlist from Media (preview_url, hls.js or the
- *             phone's own HLS), a few seconds behind; live frames only when there is none
- *             (a private or WebM recording). A mediasoup viewer session is the channel page's job.
+ *   webrtc  → the stream's own room on Live's SFU, through the picture-in-picture's viewer
+ *             (ov-webrtc-viewer.js, loaded only when the picture is asked for); else the
+ *             recording's live-edge HLS playlist from Media (preview_url: an MP4 recording
+ *             only), a few seconds behind; live frames when neither works.
  * Sound is never on by itself; the Unmute button asks the browser for it. Playback pauses when
  * the tab is hidden or the box scrolls away, and stops when the reader leaves the home page.
  *
@@ -200,6 +201,8 @@
                     media.appendChild(video);
                     player = flvjs.createPlayer({ type: 'flv', url, isLive: true }, { enableStashBuffer: false, stashInitialSize: 128, lazyLoad: false, autoCleanupSourceBuffer: true, autoCleanupMaxBackwardDuration: 20, autoCleanupMinBackwardDuration: 8 });
                     player.on('error', (errType, errDetail) => fail(`${errType} ${errDetail || ''}`.trim()));
+                    // Closed properly by the server (an update of Live): a live feed is never complete, so the card tries again.
+                    player.on('loading_complete', () => fail('the server closed the feed'));
                     video.addEventListener('error', () => fail(), { signal });
                     video.addEventListener('loadeddata', frameReady, { signal });
                     video.addEventListener('canplay', frameReady, { signal });
@@ -267,6 +270,81 @@
         st.gateObs.observe(card, { attributes: true, attributeFilter: ['data-ov-labels', 'data-ov-labels-state', 'data-ov-gate', 'data-ov-gate-state'] });
     }
     const playableHls = (s) => !!(s && typeof s.preview_url === 'string' && /^https:\/\/[^\s"'<>]+\.m3u8(\?[^\s"'<>]*)?$/.test(s.preview_url));
+    // 2027-01-01 (bhavv, a browser stream in VP8: the button went to pressed and no picture came): Media has a DVR
+    // playlist only for an MP4 recording, and a browser that sends VP8/VP9 is recorded as WebM. The live picture is the
+    // stream's room on Live's SFU (the server says when a producer sends there: endpoint.webrtc), watched by the
+    // viewer the picture-in-picture has, loaded only now. Muted; its socket is one viewer while the picture is on and
+    // is closed the moment the card lets it go (destroyPlayer), out of view too. The playlist is the second choice.
+    const VIEWER_SRC = '/js/ov-webrtc-viewer.js';
+    const webrtcReady = (s) => !!(s && s.protocol === 'webrtc' && s.endpoint?.webrtc === true && typeof RTCPeerConnection === 'function');
+    async function playWebrtc(s, media, signal) {
+        const video = document.createElement('video');
+        video.muted = true;
+        video.autoplay = true;
+        video.playsInline = true;
+        video.className = 'hf-pending';
+        let viewer = null;
+        function destroy() {
+            viewer?.close();
+            viewer = null;
+            video.srcObject = null;
+            video.remove();
+        }
+        let deadline;
+        const scope = startScope(signal);
+        try {
+            await new Promise((resolve, reject) => {
+                const gate = startGate(resolve);
+                const fail = () => {
+                    if (signal.aborted) return;
+                    if (gate.started) scheduleRetry();
+                    else reject(new Error('webrtc: the picture went'));
+                };
+                deadline = setTimeout(() => {
+                    const err = new Error('webrtc: no first frame');
+                    reject(err);
+                    scope.abort(err);
+                }, 10000);
+                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+                const frameReady = () => { if (video.readyState >= 2 && video.videoWidth && video.videoHeight) gate.framed(); };
+                for (const type of ['loadeddata', 'canplay', 'resize']) video.addEventListener(type, frameReady, { signal });
+                video.addEventListener('playing', () => gate.played(), { signal });
+                (async () => {
+                    const src = window.ov && typeof ov.url === 'function' ? ov.url(VIEWER_SRC) : VIEWER_SRC;
+                    if (!window.ovWebrtcViewer) await loadScript(src, scope.signal);
+                    if (scope.signal.aborted) return;
+                    viewer = window.ovWebrtcViewer.open({ streamId: s.id, alive: () => !signal.aborted && (gate.started || !scope.signal.aborted), onDrop: fail, onTrackEnded: fail });
+                    const stream = await viewer.ready;
+                    if (!stream) return;
+                    media.appendChild(video);
+                    video.srcObject = stream;
+                    video.play().then(() => gate.played(), fail);
+                })().catch(reject);
+            });
+        } catch (err) {
+            destroy();
+            throw err;
+        } finally {
+            clearTimeout(deadline);
+            scope.abort();
+        }
+        video.classList.remove('hf-pending');
+        return {
+            video,
+            holdsViewer: true,
+            pause() { video.pause(); },
+            resume() { video.play().catch(() => {}); },
+            setMuted(m) { video.muted = m; if (!m) video.play().catch(() => {}); },
+            destroy,
+        };
+    }
+    /** A browser stream: its room first, then Media's playlist when there is one. */
+    async function playBrowserStream(s, media, signal) {
+        if (webrtcReady(s)) {
+            try { return await playWebrtc(s, media, signal); } catch (err) { if (signal.aborted || !playableHls(s)) throw err; }
+        }
+        return playHls(s.preview_url, media, signal);
+    }
     // 12-21 review: hls.js goes first and the browser's own HLS is the fallback, so a device that has both (Safari, iOS
     // 17.1+) still plays when hls.js stalls or fails before its first frame. A failure that is not "this browser cannot play
     // HLS at all" goes to startPlayer as a retryable one.
@@ -1079,7 +1157,7 @@
     }
 
     /** Whether this card has a live picture to show at all (labels, saving data and the kind of stream can say no). */
-    const canPeek = (s) => !!s && !constrained() && !gated() && !!(relayEndpoint(s) || playableHls(s));
+    const canPeek = (s) => !!s && !constrained() && !gated() && !!(relayEndpoint(s) || webrtcReady(s) || playableHls(s));
     /** The live picture on ('hover' while the mouse is there, 'held' until turned off) or off (''). */
     function peek(how) {
         clearTimeout(st.peekTimer); st.peekTimer = 0;
@@ -1152,7 +1230,7 @@
             if (!st.peek || constrained() || gated()) p = playFrames(s, media);
             else if (relay && s.protocol === 'rtmp') p = await playFlv(relay, media, signal);
             else if (relay) p = await playJsmpeg(relay, media, signal);
-            else if (playableHls(s)) p = await playHls(s.preview_url, media, signal);
+            else if (webrtcReady(s) || playableHls(s)) p = await playBrowserStream(s, media, signal);
             else p = playFrames(s, media);
         } catch (err) {
             if (signal.aborted) return;
@@ -1209,7 +1287,12 @@
         let moved = relayMoved;
         if (s.preview_url !== st.current.preview_url) {
             st.current.preview_url = s.preview_url;
-            if (!relayEndpoint(s) && !relayMoved) moved = true;
+            if (!relayEndpoint(s) && !relayMoved && !webrtcReady(s)) moved = true;
+        }
+        // The room's picture came (or went): a card not already watching it moves, the button learns of it.
+        if (webrtcReady(s) !== webrtcReady(st.current)) {
+            st.current.endpoint = s.endpoint;
+            if (!st.player?.holdsViewer) moved = true;
         }
         // Only a live picture that is on moves to the new address; the thumbnail stays as it is, and the button learns of it.
         if (moved && st.peek) { st.retries = 0; startPlayer(st.current); }
@@ -1281,7 +1364,7 @@
                 st.rotLast = Date.now();
                 if (document.hidden || !st.visible) {
                     if (st.peek === 'hover') { st.peek = ''; syncPeek(); destroyPlayer(); }
-                    else if (st.player) st.player.pause();
+                    else if (st.player && !st.player.holdsViewer) st.player.pause();
                     else destroyPlayer(true);
                 } else if (st.current && canStart()) {
                     if ((!st.player && !st.playback) || (st.broken && !st.retryTimer && st.retries < 4)) startPlayer(st.current);

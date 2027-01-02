@@ -737,6 +737,7 @@ async function loadDashboard() {
     loadDashChannel();
     loadDashSchedule();
     _call('dashHelpNoticesStart');   // somebody in the chat may need help: a notice at the very top (dashboard-help-notices.js)
+    if (window.ObsRefused) ObsRefused.dashboard(document.getElementById('dash-obs-refused'));   // why OBS was refused (obs-refused.js)
     _dashRelocateCards();
     _dashLoadedTabs.clear();
     const fromUrl = (location.pathname.match(/^\/dashboard\/([a-z]+)/) || [])[1];

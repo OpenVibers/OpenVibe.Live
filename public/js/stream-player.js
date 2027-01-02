@@ -3043,9 +3043,44 @@ function _startHlsJs(hlsUrl, flvUrl, video) {
 }
 
 /**
- * HTTP-FLV through flv.js, the backup feed. An error rebuilds it with a growing wait (2 s to 30 s) and never gives up
- * while the viewer is looking (12-10: an error used to end on "HTTP-FLV playback failed" for good); behind another app
- * it waits for the return.
+ * The last picture stays over the video until the next one is there: a feed that is built again never shows black.
+ * Gone with the first new picture, with another stream, or after a minute.
+ */
+function _holdLastPicture(video) {
+    const box = video.offsetParent;
+    if (!box || !video.videoWidth || !video.offsetWidth || video._ovHeld) return;
+    const c = document.createElement('canvas');
+    c.width = video.videoWidth;
+    c.height = video.videoHeight;
+    try { c.getContext('2d').drawImage(video, 0, 0); } catch { return; }
+    const look = getComputedStyle(video);
+    const pct = (n, of) => `${(n / (of || 1)) * 100}%`;
+    c.className = 'ov-held-picture';
+    c.setAttribute('aria-hidden', 'true');
+    Object.assign(c.style, {
+        position: 'absolute', pointerEvents: 'none', maxWidth: 'none',
+        left: pct(video.offsetLeft, box.clientWidth), top: pct(video.offsetTop, box.clientHeight),
+        width: pct(video.offsetWidth, box.clientWidth), height: pct(video.offsetHeight, box.clientHeight),
+        objectFit: look.objectFit, objectPosition: look.objectPosition, transform: look.transform,
+    });
+    const gen = _playerGen;
+    const until = Date.now() + 60000;
+    const drop = () => { clearInterval(watch); video.removeEventListener('loadeddata', drop); video._ovHeld = null; c.remove(); };
+    const watch = setInterval(() => { if (gen !== _playerGen || !video.isConnected || Date.now() > until) drop(); }, 500);
+    video.addEventListener('loadeddata', drop);
+    video._ovHeld = drop;
+    video.after(c);
+}
+
+// How long a dropped FLV feed waits before each new try: an update of Live is over in about three seconds, so the first
+// tries come quickly; then it grows to 30 s. Each a little different, so a full room does not come back in one moment.
+const FLV_WAITS = [400, 1000, 1500, 2000, 4000, 8000, 16000, 30000];
+
+/**
+ * HTTP-FLV through flv.js, the backup feed. An error, or an end the server closed properly (an update of Live: flv.js
+ * says LOADING_COMPLETE, the browser calls the video ended and pauses it, and nothing else would ever start it again),
+ * rebuilds it with a growing wait (FLV_WAITS) and never gives up while the viewer is looking (12-10: an error used to
+ * end on "HTTP-FLV playback failed" for good); behind another app it waits for the return. A viewer's own pause stays.
  */
 function tryFlvPlayer(flvUrl, video, attempt = 0) {
     _setPlayerStatus({
@@ -3072,11 +3107,11 @@ function tryFlvPlayer(flvUrl, video, attempt = 0) {
         );
         flvPlayer.attachMediaElement(video);
         let failed = false;
-        flvPlayer.on?.(flvjs.Events.ERROR, (type, detail, info) => {
+        const dropped = (type, detail, info) => {
             if (failed || gen !== _playerGen) return;
             failed = true;
             _pushPlayerDiagnostic('flv.error', `${type || 'unknown'}:${detail || 'unknown'}:${info ? JSON.stringify(info) : ''}`);
-            const wait = Math.min(30000, 2000 * Math.pow(2, Math.min(attempt, 4)));
+            const wait = Math.round(FLV_WAITS[Math.min(attempt, FLV_WAITS.length - 1)] * (0.85 + Math.random() * 0.3));
             console.warn(`[FLV] ${type || 'error'} (${detail || ''}); rebuilding in ${wait} ms`);
             _setPlayerStatus({
                 protocol: 'flv',
@@ -3088,11 +3123,14 @@ function tryFlvPlayer(flvUrl, video, attempt = 0) {
             const again = () => {
                 if (gen !== _playerGen) return;
                 if (window.OVPlaybackLife && window.OVPlaybackLife.hidden) { player._flvRetryOnShow = again; return; }
+                _holdLastPicture(video);
                 _destroyFlv(flvPlayer);
                 tryFlvPlayer(flvUrl, video, attempt + 1);
             };
             setTimeout(again, wait);
-        });
+        };
+        flvPlayer.on?.(flvjs.Events.ERROR, dropped);
+        flvPlayer.on?.(flvjs.Events.LOADING_COMPLETE, () => dropped('ended', 'the server closed the feed'));
         flvPlayer.on?.(flvjs.Events.STATISTICS_INFO, () => { if (attempt) attempt = 0; });
         flvPlayer.load();
         _setPlayerStatus({
@@ -3104,12 +3142,14 @@ function tryFlvPlayer(flvUrl, video, attempt = 0) {
             showDiagnostics: true,
         });
         video.playsInline = true;
-        playThenSound(video, () => flvPlayer.play());
+        if (viewerWantsPaused()) video.autoplay = false;   // a feed that came back does not play over their pause
+        else playThenSound(video, () => flvPlayer.play());
         if (player && player._ovLife && window.OVPlaybackLife) window.OVPlaybackLife.detach(player._ovLife);
         player = { flv: flvPlayer, video };
         const restartFlv = () => {
             if (gen !== _playerGen || failed) return;
             failed = true;
+            _holdLastPicture(video);
             _destroyFlv(flvPlayer);
             tryFlvPlayer(flvUrl, video, attempt + 1);
         };

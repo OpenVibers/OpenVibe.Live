@@ -5,8 +5,13 @@
       "css": ["/shared/chat-ai-mark.css"],
       "js": ["/shared/chat-ai-mark-client.js"]
     },
+    "relayLines": {
+      "_comment": "A line from Twitch, Kick, YouTube and the others, drawn as OpenVibe.Chat draws it: what was paid and a linked person (openvibe-shared ov-relay-lines; chat.js reads it when it is there).",
+      "css": ["/shared/ov-relay-lines.css"],
+      "js": ["/shared/ov-relay-lines.js"]
+    },
     "chatUI": {
-      "deps": ["chatAiMark"],
+      "deps": ["chatAiMark", "relayLines"],
       "_comment": "The chat UI: the socket, the messages, the panels. Only the pages that have chat ask for it (the routes below name it); the part of chat every page needs is public/js/chat-core.js. A channel page (/@, /stream/) loads it on the channel's first initChat (a stub), after the channel has drawn: 673 KB of chat compiled before the first picture made a phone's largest paint wait (12-15); its stylesheets are the channel's, so the panel is styled from the first paint. The shared box's look (/shared/ov-composer.css) is here too: the runtime runs the scripts only once their stylesheets have loaded, so the box is styled when composer.js mounts it (Ask 23, 12-23: added by ov-composer.js itself, it came after the mount and the box showed bare native buttons, twice its height, for about a second). A channel page, which runs chat later (soon), prefetches it with chat's scripts, so it is in the cache when chat starts.",
       "css": [
         "/css/chat-shared.css",
@@ -137,6 +142,7 @@
         "/js/clip-editor.js",
         "/js/dvr-markers.js",
         "/shared/ov-float.js",
+        "/js/ov-webrtc-viewer.js",
         "/js/stream-pip.js"
       ]
     },
@@ -177,6 +183,15 @@
       ],
       "js": [
         "/js/viewer-places.js"
+      ]
+    },
+    "audienceRecap": {
+      "css": [
+        "/css/features/audience-recap.css"
+      ],
+      "js": [
+        "/js/audience-recap.js",
+        "/js/audience-days.js"
       ]
     },
     "channel": {
@@ -394,7 +409,8 @@
         "guide",
         "aiViewers",
         "clipJobs",
-        "viewerPlaces"
+        "viewerPlaces",
+        "audienceRecap"
       ],
       "js": [
         "/shared/kit-web.js",
@@ -402,7 +418,7 @@
         "/js/broadcast-media-setup.js",
         "/shared/ov-capture.js",
         "/js/broadcast-devices.js",
-        "/js/call.js", "/js/restream-issue.js", "/js/restream-where.js", "/js/restream-hold.js", "/js/broadcast-workspace.js", "/js/page-there.js", "/js/broadcast-events.js",
+        "/js/call.js", "/js/restream-issue.js", "/js/restream-where.js", "/js/restream-hold.js", "/js/obs-refused.js", "/js/broadcast-workspace.js", "/js/page-there.js", "/js/broadcast-events.js",
         "/js/stream-health-events.js",
         "/js/broadcast.js",
         "/js/broadcast-cam-pip.js",
@@ -452,7 +468,8 @@
       "deps": [
         "money",
         "pastes",
-        "aiViewers"
+        "aiViewers",
+        "audienceRecap"
       ],
       "js": [
         "/js/watched-cards.js",
@@ -462,6 +479,7 @@
         "/js/dashboard-where-from.js",
         "/js/dashboard-help-notices.js",
         "/js/powerchat.js",
+        "/js/obs-refused.js",
         "/js/dashboard.js",
         "/js/bench-stream-dashboard.js"
       ],

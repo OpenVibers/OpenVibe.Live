@@ -1471,7 +1471,7 @@ function startRtmpStatusPoll(streamId) {
     const poll = async () => {
         try {
             const data = await api(`/streams/${streamId}/rtmp-status`);
-            setRtmpStatusUI(data.receiving, data.connected_at);
+            setRtmpStatusUI(data.receiving, data.connected_at, data.refused);
         } catch { /* ignore */ }
     };
     poll();
@@ -1484,7 +1484,7 @@ function stopRtmpStatusPoll() {
     if (_rtmpFeedLost) { _rtmpFeedLost = false; dismissDisconnectAlert(); }
 }
 
-function setRtmpStatusUI(receiving, connectedAt) {
+function setRtmpStatusUI(receiving, connectedAt, refused = null) {
     // The encoder's feed stopping after it was received is a disconnect: the same banner and the same
     // opt-in sound as a browser broadcast. Only browser connection states raised it before, so the
     // encoder settings' "Disconnect Audio" toggle never sounded.
@@ -1514,11 +1514,12 @@ function setRtmpStatusUI(receiving, connectedAt) {
         const ss = getActiveStreamState();
         if (ss?.streamData?.id) startRtmpPreview(ss.streamData.id);
     } else {
-        wrap.className = 'bc-rtmp-status waiting';
+        // OBS was refused for its video (obs-refused.js): the card says why, and how to fix it, as plain text.
+        wrap.className = `bc-rtmp-status waiting${refused ? ' refused' : ''}`;
         spinner.style.display = '';
         ok.style.display = 'none';
-        label.textContent = 'Waiting for stream...';
-        detail.textContent = 'Start streaming in OBS or your app to connect';
+        label.textContent = refused ? (window.ObsRefused ? ObsRefused.LEAD : 'OBS was refused') : 'Waiting for stream...';
+        detail.textContent = refused || 'Start streaming in OBS or your app to connect';
         stopRtmpPreview();
     }
 }
@@ -2836,6 +2837,10 @@ function _bcHealthObserve(ss) {
 function _bcHealthDrop(ss) { try { const tr = _bcHealthTracker(ss); if (tr && tr.snapshot()) tr.dropped(); } catch { /* optional */ } }
 function _bcHealthReconnect(ss, gapMs) { try { const tr = _bcHealthTracker(ss); if (tr && tr.snapshot()) tr.reconnect(gapMs); } catch { /* optional */ } }
 async function _bcLoadHealthSummary(streamId) {
+    // Under it, who came from where on that stream (public/js/audience-recap.js): hidden with nothing to compare.
+    const au = document.getElementById('bc-stream-audience');
+    if (au && !streamId) { au.hidden = true; au.replaceChildren(); }
+    else if (au && window.OVAudienceRecap) window.OVAudienceRecap.load(au, streamId).catch(() => {});
     const el = document.getElementById('bc-stream-health');
     if (!el) return;
     if (!streamId) { el.hidden = true; el.replaceChildren(); return; }

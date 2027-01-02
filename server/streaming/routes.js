@@ -1645,6 +1645,17 @@ router.get('/mine', requireAuth, async (req, res) => {
     }
 });
 
+// ── Why OBS was refused (obs-refused.js): the signed-in streamer's own, for Go live and the dashboard ──
+router.get('/obs-refused', requireAuth, async (req, res) => {
+    try {
+        res.set('Cache-Control', 'private, no-store');
+        res.json({ refused: await require('./obs-refused').forAccount(req.user.id) });
+    } catch (err) {
+        console.error('[Streams] obs-refused error:', err.message);
+        res.status(500).json({ error: 'Failed to read why OBS was refused' });
+    }
+});
+
 // ── List Recently Ended Streams ──────────────────────────────
 router.get('/recent', async (req, res) => {
     try {
@@ -3511,6 +3522,12 @@ router.get('/:id/rtmp-status', requireAuth, async (req, res) => {
         const rtmpKey = stream.managed_stream_key || (await db.getUserById(stream.user_id))?.stream_key;
         const rtmpServer = require('./rtmp-server');
         const status = rtmpServer.getStatus(rtmpKey);
+        // Waiting, and OBS was refused for its video (obs-refused.js): the owner's card says why, nobody else's.
+        if (!status.receiving && stream.user_id === req.user.id) {
+            const mine = await require('./obs-refused').forAccount(req.user.id);
+            const slot = stream.managed_stream_id == null ? null : Number(stream.managed_stream_id);
+            status.refused = (mine.find((r) => r.managed_stream_id === slot) || {}).words || null;
+        }
         res.json(status);
     } catch (err) {
         console.error('[Streaming]', err.message);
