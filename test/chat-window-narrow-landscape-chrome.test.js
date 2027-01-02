@@ -18,7 +18,7 @@ const near=(got,want,label)=>assert.ok(Math.abs(got-want)<=1,`${label}: ${got} e
     if(!h.findChrome()||process.env.OV_SKIP_BROWSER==='1'){if(process.env.OV_REQUIRE_BROWSER==='1')throw Error('Chrome required');console.log('chat-window-narrow-landscape: skipped');return;}
     const browser=await h.launch({args:['--no-proxy-server','--disable-background-networking','--disable-component-update','--disable-sync','--host-resolver-rules=MAP * ~NOTFOUND']});
     try{
-        for(const theme of ['paper','vibe']) for(const [w,ht,side] of [[568,320,true],[320,240,true],[599,320,true],[600,320,true],[601,320,true],[568,499,true],[568,500,true],[568,501,false],[390,844,false],[390,450,false],[1280,800,false],[1280,500,true]]){
+        for(const theme of ['paper','vibe']) for(const [w,ht,side] of [[568,320,true],[320,240,true],[260,240,true],[256,192,true],[599,320,true],[600,320,true],[601,320,true],[568,499,true],[568,500,true],[568,501,false],[390,844,false],[390,450,false],[1280,800,false],[1280,500,true]]){
             const ctx=await browser.newContext(),p=await h.openPage(browser,ctx,{width:w,height:ht,block:['http://*/*','https://*/*']});
             try{
                 const motion=w===1280&&ht===800?'full':'off';
@@ -30,11 +30,11 @@ const near=(got,want,label)=>assert.ok(Math.abs(got-want)<=1,`${label}: ${got} e
                 assert.equal(m.overflow,false,label+' no sideways scroll');
                 if(side){
                     near(m.win.t,0,label+' top');near(m.win.b,ht,label+' full height');near(m.win.r,m.vw,label+' right');
-                    near(m.win.w,Math.max(260,Math.min(440,w*.54)),label+' alongside width');
+                    near(m.win.w,Math.min(440,Math.max(260,w*.54),w-47),label+' alongside width');
                     assert.ok(m.app.h>=ht-2&&m.appTop,label+' chat keeps full height over navbar');
                     assert.ok(m.closeHit&&m.close.w>=44&&m.close.h>=44&&m.close.l>=0&&m.close.r<=m.win.l+1,label+' reachable close');
                     assert.deepEqual([m.buttons,m.grip,m.border],[1,'none','1px'],label+' single edge close and one border');
-                    if(w===568&&ht===320){
+                    if((w===568&&ht===320)||(w===260&&ht===240)){
                         if(theme==='paper'){await p.send('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});await p.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:(m.close.l+m.close.r)/2,y:(m.close.t+m.close.b)/2}]});await p.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});}
                         else await closeKey(p);
                         await h.eventually(async()=>assert.equal(await p.evaluate('window.closes'),1,label+' inert close action'));
