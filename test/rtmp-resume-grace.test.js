@@ -40,7 +40,10 @@ const { createResumeGrace } = require('../server/streaming/resume-grace');
     const src = fs.readFileSync(path.join(__dirname, '..', 'server', 'streaming', 'rtmp-server.js'), 'utf8');
     const done = src.slice(src.indexOf("this.nms.on('donePublish'"), src.indexOf("this.nms.on('prePlay'"));
     assert.ok(/this\.resumeGrace\.hold\(streamKey, \{ streamId: info\.streamId/.test(done), 'donePublish holds the stream for a reconnect');
-    assert.ok(!/db\.endStream\(/.test(done), 'and no longer ends it on the spot');
+    // Only video Live cannot take (obs-refused.js) ends at once: OBS comes back with the same video and is refused again.
+    const refusedOnly = /if \(videoGone\) \{[\s\S]*?await db\.endStream\(info\.streamId, 'ingest_ended'\);\s*return;\s*\}/;
+    assert.ok(refusedOnly.test(done) && /const videoGone = !!this\.nms\.getSession\(id\)\?\.ovVideoRefused;/.test(done), 'a publish refused for its video is not held');
+    assert.ok(!/db\.endStream\(/.test(done.replace(refusedOnly, '')), 'and no longer ends any other on the spot');
     const pre = src.slice(src.indexOf("this.nms.on('prePublish'"), src.indexOf("this.nms.on('donePublish'"));
     assert.ok(/const held = this\.resumeGrace\.held\(streamKey\)/.test(pre), 'prePublish checks the hold before consuming it');
     assert.ok(/if \(isHeld\) this\.resumeGrace\.take\(streamKey\)/.test(pre), 'only a successfully reused held stream consumes its hold');
