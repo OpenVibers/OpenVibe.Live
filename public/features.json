@@ -179,6 +179,14 @@
         "/js/viewer-places.js"
       ]
     },
+    "audienceRecap": {
+      "css": [
+        "/css/features/audience-recap.css"
+      ],
+      "js": [
+        "/js/audience-recap.js"
+      ]
+    },
     "channel": {
       "fragment": "channel",
       "css": [
@@ -388,7 +396,8 @@
         "guide",
         "aiViewers",
         "clipJobs",
-        "viewerPlaces"
+        "viewerPlaces",
+        "audienceRecap"
       ],
       "js": [
         "/shared/kit-web.js",
@@ -446,7 +455,8 @@
       "deps": [
         "money",
         "pastes",
-        "aiViewers"
+        "aiViewers",
+        "audienceRecap"
       ],
       "js": [
         "/js/watched-cards.js",
