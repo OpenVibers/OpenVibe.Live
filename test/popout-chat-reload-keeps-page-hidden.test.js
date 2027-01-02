@@ -16,8 +16,11 @@ const openerSource = slice(read('public/js/chat.js'), 'let _popoutChatWindows = 
 const popupSource = slice(read('public/popout-chat.html'), '    window.requestUserList = function()', '    function initPopoutChat()');
 const selectors = ['.global-chat-main', 'chat-sidebar', 'bc-chat-sidebar', 'offline-global-chat'];
 for (const mode of ['global', 'stream']) {
-    const rows = Object.fromEntries(selectors.map(name => [name, { classList: new Set() }]));
-    for (const row of Object.values(rows)) row.classList.remove = row.classList.delete.bind(row.classList);
+    const rows = Object.fromEntries(selectors.map(name => [name, { classList: new Set(), closest: () => null }]));
+    for (const row of Object.values(rows)) {
+        row.classList.remove = row.classList.delete.bind(row.classList);
+        row.classList.toggle = (name, on) => { if (on) row.classList.add(name); else row.classList.delete(name); return on; };
+    }
     const document = {
         getElementById: id => rows[id] || null,
         querySelector: sel => rows[sel] || null,
