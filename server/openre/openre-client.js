@@ -68,11 +68,12 @@ async function wrap(what, fn) {
     }
 }
 
-/** A raw call, for anything the SDK client does not name yet. */
-async function request(method, path, { body, subject, timeoutMs = TIMEOUT_MS } = {}) {
+/** A raw call, for anything the SDK client does not name yet. `deadlineMs` bounds the whole call (the token, each try
+ *  and the wait between them), for a read a page waits on. */
+async function request(method, path, { body, subject, timeoutMs = TIMEOUT_MS, deadlineMs } = {}) {
     openre();
     return await wrap(`${method} ${path}`, () => sdk.client.json({ service: 'openre', audience: 'openvibe.openre', method, path, json: body, timeoutMs,
-        headers: subject ? { 'X-OV-Subject': subject } : {} }));
+        ...(deadlineMs ? { deadlineMs } : {}), headers: subject ? { 'X-OV-Subject': subject } : {} }));
 }
 
 /** The OpenRestream stream definition serving a Live slot, or null. */

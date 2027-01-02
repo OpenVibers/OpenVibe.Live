@@ -27,6 +27,10 @@
             <div class="ch-tab-panel dash-tab-panel" id="dash-panel-wherefrom" role="tabpanel"><div class="dash-grid">
                 <section class="dash-card wf-card" id="dash-card-wherefrom" aria-labelledby="dash-wf-h">
                     <h3 id="dash-wf-h"><i class="fa-solid fa-chart-line" aria-hidden="true"></i> Who came from where</h3>
+                    <!-- The stream's totals on each place from OpenRestream (public/js/audience-recap.js, LIVE_AUDIENCE_RECAP) -->
+                    <div class="ar-section" id="dash-wf-recap" hidden></div>
+                    <!-- The last 30 days of the stream's slot, asked of OpenRestream by Live's server (public/js/audience-days.js) -->
+                    <div class="ar-section" id="dash-wf-days" hidden></div>
                     <div id="dash-wf-body"><p class="muted">Loading&hellip;</p></div>
                 </section>
             </div></div>

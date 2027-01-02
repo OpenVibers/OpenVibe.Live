@@ -2836,6 +2836,10 @@ function _bcHealthObserve(ss) {
 function _bcHealthDrop(ss) { try { const tr = _bcHealthTracker(ss); if (tr && tr.snapshot()) tr.dropped(); } catch { /* optional */ } }
 function _bcHealthReconnect(ss, gapMs) { try { const tr = _bcHealthTracker(ss); if (tr && tr.snapshot()) tr.reconnect(gapMs); } catch { /* optional */ } }
 async function _bcLoadHealthSummary(streamId) {
+    // Under it, who came from where on that stream (public/js/audience-recap.js): hidden with nothing to compare.
+    const au = document.getElementById('bc-stream-audience');
+    if (au && !streamId) { au.hidden = true; au.replaceChildren(); }
+    else if (au && window.OVAudienceRecap) window.OVAudienceRecap.load(au, streamId).catch(() => {});
     const el = document.getElementById('bc-stream-health');
     if (!el) return;
     if (!streamId) { el.hidden = true; el.replaceChildren(); return; }
