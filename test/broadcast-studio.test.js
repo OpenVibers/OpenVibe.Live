@@ -100,7 +100,7 @@ function loadStudio({ stream, cameras = [], screenShare = false }) {
  * The studio mounted with its captions panel, the real caption engines (live-captions.js) and a fake browser
  * recogniser: elements are found by id and their listeners can be fired, so the Captions button is pressed for real.
  */
-function loadStudioWithCaptions() {
+function loadStudioWithCaptions({ phone = true } = {}) {
     const els = {};
     const vm = require('vm');
     function node(tag) {
@@ -111,7 +111,7 @@ function loadStudioWithCaptions() {
             tagName: String(tag).toUpperCase(), style: { setProperty() {}, removeProperty() {} }, dataset: {}, hidden: false, children: kids,
             className: '', textContent: '', value: '', disabled: false, offsetHeight: 0,
             classList: { _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); }, toggle(c, on) { if (on === undefined ? !this._s.has(c) : on) this._s.add(c); else this._s.delete(c); }, contains(c) { return this._s.has(c); } },
-            setAttribute(k, v) { attrs[k] = String(v); if (k === 'id') els[v] = n; }, getAttribute(k) { return attrs[k]; }, removeAttribute(k) { delete attrs[k]; },
+            setAttribute(k, v) { attrs[k] = String(v); if (k === 'id') els[v] = n; if (k === 'hidden') n.hidden = true; }, getAttribute(k) { return attrs[k]; }, removeAttribute(k) { delete attrs[k]; },
             addEventListener(t, f) { (listeners[t] = listeners[t] || []).push(f); }, removeEventListener() {},
             press(t = 'click') { return Promise.all((listeners[t] || []).map((f) => f({ target: n, currentTarget: n, preventDefault() {}, stopPropagation() {} }))); },
             append(...x) { kids.push(...x); }, prepend(...x) { kids.unshift(...x); }, replaceChildren(...x) { kids.splice(0, kids.length, ...x); },
@@ -125,6 +125,7 @@ function loadStudioWithCaptions() {
     page.classList.add('active');
     els['page-broadcast'] = page;
     els['bc-browser-broadcast'] = node('div');
+    for (const id of ['bc-captions-host', 'bc-btn-captions', 'bc-btn-mic-mute']) { els[id] = node('div'); els[id].classList.contains = (c) => els[id].classList._s.has(c); }
     const audio = track('audio');
     const stream = { getAudioTracks: () => [audio], getVideoTracks: () => [], getTracks: () => [audio] };
     const sent = [];
@@ -132,7 +133,7 @@ function loadStudioWithCaptions() {
     function FakeRecognition() { this.stopped = false; this.start = () => {}; this.stop = () => { this.stopped = true; }; recognisers.push(this); }
     const ticks = [];
     const win = {
-        matchMedia: () => ({ matches: true, addEventListener() {} }), addEventListener() {}, removeEventListener() {}, innerHeight: 900,
+        matchMedia: () => ({ matches: phone, addEventListener() {} }), addEventListener() {}, removeEventListener() {}, innerHeight: 900,
         __bcCaptionsEnabled: true, webkitSpeechRecognition: FakeRecognition,
         OVLiveCaptionsSendCue: (id, cue) => { sent.push(cue.text); return true; },
     };
@@ -394,6 +395,29 @@ function loadStudioWithCaptions() {
         // Wiring: each painted line sets its own language next to its words, behind the same session guard.
         const toggle = extract(studioSrc, 'toggleCaptions');
         assert.ok(toggle.includes('{ pv.textContent = cue.text; pv.lang = captionPreviewLang(cue); }'), 'the preview sets lang with every line it paints');
+    });
+
+    await check('a computer has Captions too: a button in its row, the same panel under it, and muted ends them at once', async () => {
+        const s = loadStudioWithCaptions({ phone: false });
+        assert.ok(!s.els['bcs-captions'], 'no studio on a computer, so no panel yet');
+        const cc = s.els['bc-btn-captions'], words = () => cc.children.map((k) => (typeof k === 'string' ? k : '')).join('').trim();
+        assert.deepStrictEqual([cc.style.display, words()], ['', 'Captions'], 'the button shows while live');
+        s.api.captions();
+        const panel = s.els['bcs-captions'];
+        assert.ok(panel && s.els['bc-captions-host'].children.includes(panel) && panel.classList._s.has('is-page') && !panel.hidden, 'the panel opens under the row');
+        assert.strictEqual(cc.getAttribute('aria-expanded'), 'true');
+        assert.strictEqual(s.els['bcs-cap-where'].textContent, 'Viewers see your words on the picture.', 'restreams are named only when they can carry captions');
+        s.els['bcs-cap-engine'].value = 'webspeech';
+        await s.els['bcs-cap-toggle'].press();
+        assert.deepStrictEqual([words(), s.els['bcs-cap-toggle'].textContent], ['Captions on', 'Turn captions off']);
+        s.say(s.recognisers[0], 'said on a computer');
+        s.api.toggleMic();
+        assert.strictEqual(s.api._state.captionsSession, null, 'Mute ends them without waiting for the next tick');
+        assert.strictEqual(s.recognisers[0].stopped, true);
+        s.say(s.recognisers[0], 'muted words');
+        assert.deepStrictEqual([s.sent, words()], [['said on a computer'], 'Captions']);
+        s.api.captions();
+        assert.strictEqual(panel.hidden, true, 'the same button closes it');
     });
 
     await check('muted means no captions: browser voices stop and nothing muted reaches viewers (12-23)', async () => {

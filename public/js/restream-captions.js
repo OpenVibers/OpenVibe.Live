@@ -4,6 +4,7 @@
  * are on there, so nothing here is drawn until it does:
  *
  *   took(answer)          GET /api/restream/destinations' answer: its `captions` { lang, langs } (the languages)
+ *   offered()             true once it has answered so: the studio's captions panel says restreams get the words too
  *   mark(list, dests)     each place's card says whether your words go there: "Captions: on, in English" or off
  *   part(existing)        the form's Captions part (a node, or null): the shared switch (role="switch", ov-forms.css),
  *                         one line on what it does, the language, and for YouTube the optional caption address,
@@ -89,5 +90,5 @@
         return f;
     }
 
-    window.ovRestreamCaptions = { took, mark, part, sync, fields };
+    window.ovRestreamCaptions = { offered: () => !!choices, took, mark, part, sync, fields };
 })();

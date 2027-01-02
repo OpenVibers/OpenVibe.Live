@@ -4308,28 +4308,42 @@ button.glvp-ctl { cursor: pointer; } button.glvp-ctl:hover { background: rgba(25
 @media (max-width: 420px) { .glvp-only span { display: none; } .glvp-tab { padding: 0 10px; } }
 html[data-ov-motion=off] .glvp { animation: none; }
 
-/* Live captions panel (M30): engine picker with its honest note, preview and latency stats. */
+/* Live captions panel (M30): who writes them with its honest note, where they go, a preview and the switch. In the studio it
+   stands clear of the message box (above it upright, beside the controls when the chat is a column); on the page (.is-page)
+   it is a card under the row of controls. */
 .bcs-captions {
-    position: absolute; left: 12px; bottom: calc(12px + env(safe-area-inset-bottom, 0px));
-    max-width: min(340px, calc(100vw - 108px)); padding: 10px 12px; border-radius: 14px;
-    background: rgba(10, 12, 18, 0.86); color: #fff; font-size: 13px; line-height: 1.35; z-index: 40;
+    --cc-ink: #fff; --cc-quiet: rgba(255,255,255,0.82); --cc-line: rgba(255,255,255,0.18);
+    position: absolute; left: 12px; bottom: calc(76px + env(safe-area-inset-bottom, 0px));
+    box-sizing: border-box; width: min(340px, calc(100vw - 108px)); padding: 12px; border-radius: 16px; border: 1px solid var(--cc-line);
+    background: rgba(10, 12, 18, 0.95); color: var(--cc-ink); font-size: 13px; line-height: 1.4; z-index: 40;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
 }
 .bcs-captions[hidden] { display: none; }
-.bcs-cap-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+body.bcs-columns .bcs-captions { left: calc(84px + env(safe-area-inset-left, 0px)); bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
+@media (orientation: landscape) and (max-height: 520px) {
+    .bcs-captions, body.bcs-columns .bcs-captions { left: calc(136px + env(safe-area-inset-left, 0px)); bottom: calc(12px + env(safe-area-inset-bottom, 0px)); width: min(340px, calc(64vw - 160px)); max-height: calc(100% - 72px); overflow: auto; }
+}
+.bc-captions-host[hidden] { display: none; }
+.bcs-captions.is-page {
+    --cc-ink: var(--text-primary); --cc-quiet: var(--text-secondary, var(--text-muted)); --cc-line: var(--border);
+    position: static; width: auto; max-width: 560px; margin: 12px 0 16px; padding: 14px 16px; background: var(--bg-tertiary); font-size: 14px; box-shadow: none;
+}
+.bcs-cap-row { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; }
 .bcs-cap-lbl { font-weight: 700; }
-.bcs-cap-sel {
-    flex: 1 1 auto; min-width: 140px; padding: 6px 8px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.35);
-    background: rgba(255,255,255,0.12); color: #fff;
-}
-.bcs-cap-sel option { color: #111; }
-.bcs-cap-note { margin: 6px 0 0; opacity: 0.85; }
-.bcs-cap-preview { margin: 8px 0 0; min-height: 1.2em; font-weight: 700; }
+.bcs-cap-sel { flex: 1 1 auto; min-width: 140px; min-height: 40px; }
+.bcs-cap-note { margin: 8px 0 0; color: var(--cc-quiet); }
+.bcs-cap-note + .bcs-cap-note { margin-top: 4px; }
+.bcs-cap-note:empty { display: none; }
+.bcs-cap-preview { margin: 10px 0 0; min-height: 1.4em; font-weight: 700; }
 .bcs-captions .bcs-cap-btn {
-    margin-top: 8px; padding: 7px 14px; border-radius: 999px; border: 0; cursor: pointer;
-    background: #fff; color: #111; font-weight: 700;
+    margin-top: 10px; min-height: 44px; padding: 0 18px; border-radius: 999px; border: 0; cursor: pointer;
+    background: #fff; color: #111; font: inherit; font-weight: 700;
 }
+.bcs-captions.is-page .bcs-cap-btn { background: var(--accent-strong, var(--accent)); color: var(--on-accent-strong, #fff); }
 .bcs-cap-btn:disabled { opacity: 0.5; cursor: default; }
-.bcs-cap-stats { margin-left: 8px; opacity: 0.8; font-variant-numeric: tabular-nums; }
+.bcs-cap-stats { margin-top: 10px; color: var(--cc-quiet); font-variant-numeric: tabular-nums; }
+.bcs-btn[data-act="captions"][aria-pressed="true"] .bcs-ico { background: #fff; color: #111; border-color: transparent; }
+.bc-ctrl-btn.is-on { border-color: color-mix(in srgb, var(--accent) 60%, var(--border)); background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--text-primary); }
 /* Restream and account-link issues (restream-issue.js; the owner, 12-18: "better and cleaner and smooth and seamless"):
    one plain title, one line, one button; tinted by tone, never a wall of red. */
 .ovri { --ovri-c: var(--accent, #3b82f6); display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 4px 10px; align-items: start;

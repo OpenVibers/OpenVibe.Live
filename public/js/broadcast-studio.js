@@ -232,6 +232,7 @@
             return;
         }
         switches(); setSwitch('micOff', !st.micOff); applyTracks(); refresh();
+        if (!st.root) syncDesktopButtons();   // on the page too, muted ends the captions at once
     }
     function toggleCamera() { switches(); setSwitch('camOff', !st.camOff); applyTracks(); refresh(); }
     /**
@@ -720,12 +721,13 @@
     }
     function captionsEnabled() { return window.__bcCaptionsEnabled === true; }
     function captionsPanel() {
-        const sel = el('select', { id: 'bcs-cap-engine', class: 'bcs-cap-sel', 'aria-label': 'Captions engine' });
+        const sel = el('select', { id: 'bcs-cap-engine', class: 'bcs-cap-sel', 'aria-label': 'Captions from' });
         sel.addEventListener('change', () => refreshCaptionsPanel(true));
         return el('div', { class: 'bcs-captions', id: 'bcs-captions', hidden: true, role: 'group', 'aria-label': 'Live captions' },
             el('div', { class: 'bcs-cap-row' },
-                el('label', { class: 'bcs-cap-lbl', for: 'bcs-cap-engine' }, 'Captions engine'), sel),
+                el('label', { class: 'bcs-cap-lbl', for: 'bcs-cap-engine' }, 'Captions from'), sel),
             el('p', { class: 'bcs-cap-note', id: 'bcs-cap-note' }),
+            el('p', { class: 'bcs-cap-note', id: 'bcs-cap-where' }),
             el('p', { class: 'bcs-cap-preview', id: 'bcs-cap-preview', 'aria-live': 'polite' }, 'Your words will preview here.'),
             el('div', { class: 'bcs-cap-row' },
                 el('button', { type: 'button', class: 'bcs-cap-btn', id: 'bcs-cap-toggle', onclick: toggleCaptions }, 'Turn captions on'),
@@ -751,14 +753,38 @@
         if (hit) sel.value = hit.id;
         const shown = list.find((e) => e.id === sel.value) || list[0];
         if (note) note.textContent = shown ? (shown.available ? shown.note : shown.reason) : '';
+        const where = $('bcs-cap-where');
+        if (where) where.textContent = `Viewers see your words on the picture.${window.ovRestreamCaptions && window.ovRestreamCaptions.offered() ? ' Restreams with captions on get them too.' : ''}`;
         const btn = $('bcs-cap-toggle');
-        if (btn) btn.disabled = !list.some((e) => e.available);
+        if (btn) {
+            btn.disabled = !list.some((e) => e.available);
+            if (!st.captionsBusy) btn.textContent = st.captionsSession ? 'Turn captions off' : 'Turn captions on';
+        }
     }
     function toggleCaptionsPanel() {
         const panel = $('bcs-captions');
         if (!panel) return;
         panel.hidden = !panel.hidden;
         if (!panel.hidden) refreshCaptionsPanel(false);
+    }
+    /** The same panel on the page itself, under its row of controls (a computer, or a phone with the studio closed). */
+    function pageCaptions() {
+        const host = $('bc-captions-host');
+        if (!host || st.root) return;
+        if (!$('bcs-captions')) {
+            const panel = captionsPanel();
+            panel.classList.add('is-page');
+            host.append(panel);
+        }
+        toggleCaptionsPanel();
+        syncDesktopButtons();
+    }
+    /** What ends captions by itself, in the studio and on the page alike. */
+    function captionsGuard() {
+        if (!st.captionsSession) return;
+        if (!captionsEnabled()) stopCaptions('Captions stopped: they are not enabled on this server.');
+        else if (!localStream()) stopCaptions('Captions stopped: the microphone stream ended.');
+        else if (st.micOff) stopCaptions('Captions stopped: your mic is muted. Turn them on again after you unmute.');
     }
     function captionStatsText() {
         const s = st.captionsSession && st.captionsSession.stats();
@@ -775,6 +801,7 @@
         if (stats) stats.textContent = '';
         if (note) { const n = $('bcs-cap-note'); if (n) n.textContent = note; }
         refresh();
+        syncDesktopButtons();
     }
     /** Is this captions session still the visible slot's live one (Review 6)? Delayed cues,
      *  stats and errors from a session whose slot was switched away from — or which a newer
@@ -868,6 +895,7 @@
             if (captionSessionCurrent(session, sessionStreamId)) {
                 if (btn) btn.textContent = 'Turn captions off';
                 refresh();
+                syncDesktopButtons();
             }
         } catch (e) {
             if (activeId() === sessionStreamId) {
@@ -886,6 +914,8 @@
         document.addEventListener('click', onPictureTap, true);
         document.addEventListener('click', onChatPeek, true);
         document.addEventListener('dblclick', onPictureDoubleTap, true);
+        const onPage = $('bcs-captions');
+        if (onPage) onPage.remove();
         st.root = build();
         document.body.append(st.root);
         attachZoom();
@@ -903,7 +933,8 @@
     }
     function unmount() {
         studioMountGen++;
-        stopCaptions();
+        // Closed while the stream goes on here (Full screen left, the phone's full page): captions go on, and the page's button says so.
+        if (!(sessionHere() && localStream())) stopCaptions();
         sideTabsGone();
         if (window.OVViewerPlaces) OVViewerPlaces.close();
         closeHealth();
@@ -1036,10 +1067,8 @@
         set('cam', { on: st.camOff, ico: st.camOff ? 'fa-video-slash' : 'fa-video', label: st.camOff ? 'Camera on' : 'Camera' });
         set('light', { hidden: !torchCapable(), on: st.torch, label: st.torch ? 'Light off' : 'Light' });
         set('chat', { on: !st.chatHidden, ico: st.chatHidden ? 'fa-comment-slash' : 'fa-comment', label: st.chatHidden ? 'Show chat' : 'Chat' });
-        set('captions', { on: !!st.captionsSession, hidden: !captionsEnabled(), label: st.captionsSession ? 'Captions on' : 'Captions' });
-        if (st.captionsSession && !captionsEnabled()) stopCaptions('Captions stopped: they are not enabled on this server.');
-        if (st.captionsSession && !localStream()) stopCaptions('Captions stopped: the microphone stream ended.');
-        if (st.captionsSession && st.micOff) stopCaptions('Captions stopped: your mic is muted. Turn them on again after you unmute.');
+        set('captions', { on: !!st.captionsSession, hidden: !captionsEnabled(), label: 'Captions' });
+        captionsGuard();
 
         const flags = [];
         // No microphone at all (a robot's phone streams without one): said for a few seconds when it starts, then the Mic
@@ -1071,7 +1100,17 @@
 
     // ── Desktop row: the same Mute / Camera off / Flip ──
     function syncDesktopButtons() {
+        captionsGuard();
         const live = !!localStream();
+        const cc = $('bc-btn-captions');
+        if (cc) {
+            const host = $('bc-captions-host'), panel = $('bcs-captions'), on = !!st.captionsSession;
+            cc.style.display = live && captionsEnabled() ? '' : 'none';
+            if (host) host.hidden = !live;
+            cc.classList.toggle('is-on', on);
+            cc.setAttribute('aria-expanded', panel && !st.root && !panel.hidden ? 'true' : 'false');
+            cc.replaceChildren(icon('fa-closed-captioning'), on ? ' Captions on' : ' Captions');
+        }
         const mic = $('bc-btn-mic-mute');
         if (mic) {
             mic.style.display = live && !screenSharing() ? '' : 'none';
@@ -1475,7 +1514,7 @@
     if (NARROW.addEventListener) NARROW.addEventListener('change', tick);
     ensureReturn();
 
-    window.bcStudio = { toggleMic, toggleCamera, carry, pick, keep, retire, flip, showViewer, copyLink, celebrate, streamLink, phone: () => NARROW.matches, open: () => { st.dismissedFor = null; tick(); },
+    window.bcStudio = { toggleMic, toggleCamera, captions: pageCaptions, carry, pick, keep, retire, flip, showViewer, copyLink, celebrate, streamLink, phone: () => NARROW.matches, open: () => { st.dismissedFor = null; tick(); },
         // The full page's Full screen: the studio on any screen, controls hidden (12-13, Maticus).
         fullscreen: () => { st.forced = true; st.dismissedFor = null; tick(); if (st.root) setClean(true); },
         _state: st };
