@@ -2596,6 +2596,7 @@ router.post('/managed/:id/regenerate-key', requireAuth, async (req, res) => {
             // on OpenRestream, a move back makes it usable again, and only a written key takes the slot off the owner's
             // list of keys that may still be the ones exposed until 2026-09-17 (server/admin/stream-key-exposure.js).
             await db.run('UPDATE managed_streams SET stream_key = ?, updated_at = ov_now() WHERE id = ?', [crypto.randomBytes(20).toString('hex'), msId]);
+            require('./rtmp-door').soon((door) => door.renewed({ slotId: msId }));
             try {
                 const subject = await require('../auth/identity-sync').subjectOf(ms.user_id);
                 return res.json(await openreAuthority.rotateFor(ms, subject));
@@ -2606,6 +2607,8 @@ router.post('/managed/:id/regenerate-key', requireAuth, async (req, res) => {
 
         const newKey = crypto.randomBytes(20).toString('hex');
         await db.run('UPDATE managed_streams SET stream_key = ?, updated_at = ov_now() WHERE id = ?', [newKey, msId]);
+        // An OBS on the old key through OpenRestream's door is closed there, and the old key's door names are gone.
+        require('./rtmp-door').soon((door) => door.renewed({ slotId: msId }));
         res.json({ stream_key: newKey });
     } catch (err) {
         console.error('[ManagedStreams] Regenerate key error:', err.message);
@@ -3161,6 +3164,8 @@ router.delete('/:id', requireAuth, async (req, res) => {
         }
 
         await db.endStream(stream.id, stream.user_id === req.user.id ? 'streamer' : 'staff');
+        // OBS through OpenRestream's door: OpenRestream closes it there, or it would push again (not waited for).
+        require('./rtmp-door').soon((door) => door.endStream(stream, 'ended'));
 
         // Stop server-side recording (RTMP is handled in rtmp-server.js, but JSMPEG needs it here)
         if (stream.protocol === 'jsmpeg') {

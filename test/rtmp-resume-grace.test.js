@@ -44,7 +44,7 @@ const { createResumeGrace } = require('../server/streaming/resume-grace');
     const pre = src.slice(src.indexOf("this.nms.on('prePublish'"), src.indexOf("this.nms.on('donePublish'"));
     assert.ok(/const held = this\.resumeGrace\.held\(streamKey\)/.test(pre), 'prePublish checks the hold before consuming it');
     assert.ok(/if \(isHeld\) this\.resumeGrace\.take\(streamKey\)/.test(pre), 'only a successfully reused held stream consumes its hold');
-    assert.ok(/const candidateResuming = isHeld \|\| await wasFed\(candidate\.id\)/.test(pre), 'a resumed candidate keeps its start');
+    assert.ok(/const candidateResuming = isHeld \|\| \(!!doorEntry && doorEntry\.streamId === Number\(candidate\.id\)\) \|\| await wasFed\(candidate\.id\)/.test(pre), 'a resumed candidate keeps its start');
     assert.ok(/db\.reuseRtmpStreamIfActive\(candidate\.id, resolvedUser\.id, candidate\.managed_stream_id, \{ resetStart: !candidateResuming \}\)/.test(pre), 'a resumed candidate keeps its start, only after revalidating its part');
     assert.ok(/candidates\.length\)[\s\S]*?refuse\(\)/.test(pre), 'all stale candidates refuse instead of opening a duplicate');
     assert.ok(!/SET is_live = 1/.test(pre), 'prePublish cannot revive an already-ended stream');

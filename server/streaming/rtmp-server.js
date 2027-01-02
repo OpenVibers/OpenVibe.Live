@@ -11,6 +11,7 @@ const config = require('../config');
 const db = require('../db/database');
 const recorder = require('./recorder');
 const { createResumeGrace, RTMP_RESUME_GRACE_MS } = require('./resume-grace');
+const door = require('./rtmp-door');
 
 /**
  * Whether a live RTMP stream has already been fed (a reconnect after a Live restart carries it on): Media holds a
@@ -69,6 +70,34 @@ function noteGoodbye(session) {
     };
 }
 const saidGoodbye = (session) => !!session && (session.isStarting === true || session.ovSaidGoodbye === true);
+
+/**
+ * A publish on the door's loopback port (LIVE_RTMP_DOOR, rtmp-door.js) names a one-time name, not a key. It is put back
+ * to the key before node-media-server registers the path, so from here on it is that slot's stream like any OBS: the
+ * same checks, the same FLV path for the player, the thumbnails and the recorder. The session's address becomes OBS's
+ * (the key question's), not 127.0.0.1. Anything else on that port is refused.
+ */
+function takeDoorPublishes() {
+    const Session = require('node-media-server/src/node_rtmp_session');
+    Session.prototype.ovDoorTake = door.take;   // this module's names, also when the library was patched before
+    if (Session.prototype.ovDoorPublish) return;
+    const onPublish = Session.prototype.onPublish;
+    Session.prototype.ovDoorPublish = true;
+    Session.prototype.onPublish = function (message) {
+        if (this.socket && this.socket.ovDoor === true && message && typeof message.streamName === 'string') {
+            const entry = this.ovDoorTake(message.streamName.split('?')[0], this.socket.remoteAddress);
+            if (!entry) {
+                console.log('[RTMP] Rejected a publish on the door port: not a name Live gave');
+                this.reject();
+                return;
+            }
+            this.ovDoor = entry;
+            this.ip = entry.address;
+            message.streamName = entry.streamKey;
+        }
+        return onPublish.call(this, message);
+    };
+}
 
 let NodeMediaServer;
 try {
@@ -179,6 +208,7 @@ class RTMPServer extends EventEmitter {
             // stream that had media (first-media.js keeps what it sent until the stream is known).
             const publisher = require('./first-media').watchRtmpSession(this.nms, id, { trackPicture: true });
             noteGoodbye(this.nms.getSession(id));
+            const doorEntry = this.nms.getSession(id)?.ovDoor || null;   // came through OpenRestream's door
             const refuse = () => {
                 publisher.forget();
                 const session = this.nms.getSession(id);
@@ -215,6 +245,11 @@ class RTMPServer extends EventEmitter {
 
             if (resolvedUser.is_banned) {
                 console.log(`[RTMP] Rejected: banned user ${resolvedUser.username}`);
+                refuse();
+                return;
+            }
+            if (doorEntry && await db.isIpBanned(doorEntry.address, null)) {
+                console.log(`[RTMP] Rejected: the door's publisher address is banned (${resolvedUser.username})`);
                 refuse();
                 return;
             }
@@ -270,7 +305,8 @@ class RTMPServer extends EventEmitter {
                     const isHeld = held && held.streamId === candidate.id;
                     // Carrying on a broadcast (held for this key, or already recorded before a Live restart) keeps its start;
                     // a stream the Go Live page made for this encoder starts now.
-                    const candidateResuming = isHeld || await wasFed(candidate.id);
+                    // A door push that carried this stream before a restart of Live: the same broadcast, whatever Media says.
+                    const candidateResuming = isHeld || (!!doorEntry && doorEntry.streamId === Number(candidate.id)) || await wasFed(candidate.id);
                     // Dead air may have begun ending it while wasFed waited: never take over a stream being ended.
                     if (this.endingStreams.has(Number(candidate.id))) continue;
                     // wasFed can wait on Media. Recheck the row under the lifecycle lock before binding this publisher;
@@ -330,6 +366,7 @@ class RTMPServer extends EventEmitter {
             const heartbeatTimer = setInterval(async () => {
                 try {
                     await db.run('UPDATE streams SET last_heartbeat = ov_now() WHERE id = ?', [streamId]);
+                    if (doorEntry) await door.carry(doorEntry, streamId);
                 } catch (e) { console.warn(`[RTMP] heartbeat for stream ${streamId} failed: ${e.message}`); }
             }, RTMP_HEARTBEAT_INTERVAL_MS);
 
@@ -344,7 +381,9 @@ class RTMPServer extends EventEmitter {
                 publicationCurrent: publisher.isCurrent,
                 publicationId: randomUUID(),
                 streamPath,
+                door: doorEntry,
             });
+            if (doorEntry) await door.carry(doorEntry, streamId).catch((e) => console.warn(`[RTMP] door name for stream ${streamId}: ${e.message}`));
             console.log(`[RTMP] Stream started: ${resolvedUser.username} (stream ${streamId})`);
 
             // Emit event for restream auto-start
@@ -434,6 +473,31 @@ class RTMPServer extends EventEmitter {
             else delete http.Server.prototype.listen;
         }
         console.log(`[RTMP] Server started on port ${config.rtmp.port} (HTTP-FLV on 127.0.0.1:${flvPort})`);
+        this.doorStopped = false;
+        this.doorReady = door.enabled() ? this.openDoor() : Promise.resolve(false);
+    }
+
+    /** The loopback port OpenRestream pushes to (rtmp-door.js). Opened once the names kept over a restart are loaded. */
+    async openDoor() {
+        takeDoorPublishes();
+        const kept = await door.load().catch((e) => { console.warn(`[RTMP] door names not loaded: ${e.message}`); return 0; });
+        if (this.doorStopped) return false;   // stopped while the names were read
+        const server = require('net').createServer((socket) => {
+            socket.ovDoor = true;
+            const rtmp = this.nms?.nrs?.tcpServer;
+            if (rtmp) rtmp.emit('connection', socket); else socket.destroy();
+        });
+        this.doorServer = server;
+        await new Promise((resolve, reject) => { server.once('error', reject); server.listen(door.port(), '127.0.0.1', resolve); })
+            .catch((e) => { console.warn(`[RTMP] door port ${door.port()} not open: ${e.message}`); this.doorServer = null; });
+        if (this.doorServer) console.log(`[RTMP] Door open on 127.0.0.1:${door.port()} for OpenRestream (${kept} name(s) kept)`);
+        return !!this.doorServer;
+    }
+
+    /** A stream OpenRestream pushes through the door: a restart of Live does not cut it (restart-cuts.js). */
+    carriedThroughRestart(streamId) {
+        const found = this.publisherOf(streamId);
+        return !!(found && found.info.door);
     }
 
     // Used only by Live's loopback OCR sampler. Standard FLV players remain unchanged.
@@ -470,6 +534,8 @@ class RTMPServer extends EventEmitter {
      * the stream over (a reconnect is refused; after close() it gets a new stream). `measured(info)` false: the publisher
      * is not the one that was measured, nothing is marked. → { info, close() } or null (no measured publisher connected).
      * close() closes only the measured publication's connection (OBS shows it is no longer connected), then unmarks.
+     * A publication through OpenRestream's door: OpenRestream is asked to close OBS first (rtmp-door.js, at most 2 s),
+     * or it would push again 500 ms later onto a new stream; until then the mark stays and a push back is refused.
      */
     beginEnding(streamId, measured = () => true) {
         const found = this.publisherOf(streamId);
@@ -482,20 +548,25 @@ class RTMPServer extends EventEmitter {
         return {
             info,
             close: () => {
-                if (closed) return;
+                if (closed) return undefined;
                 closed = true;
-                try {
-                    this.nms?.getSession?.(info.sessionId)?.stop();   // donePublish, then the socket is destroyed
-                } finally {
-                    if (this.endingStreams.get(id) === streamKey) this.endingStreams.delete(id);
-                }
+                const done = () => {
+                    try {
+                        this.nms?.getSession?.(info.sessionId)?.stop();   // donePublish, then the socket is destroyed
+                    } finally {
+                        if (this.endingStreams.get(id) === streamKey) this.endingStreams.delete(id);
+                    }
+                };
+                if (!info.door) return done();
+                return door.endRef(door.refOf(info.door), 'dead air').then(done)
+                    .catch((e) => console.warn(`[RTMP] closing stream ${id}'s publisher: ${e.message}`));
             },
         };
     }
 
     getActiveStreams() {
         return Array.from(this.activeStreams.entries()).map(([key, info]) => {
-            const { publicationId, publicationCurrent, streamPath, mediaFlow, closedByLive, ...visible } = info;
+            const { publicationId, publicationCurrent, streamPath, mediaFlow, closedByLive, door: fromDoor, ...visible } = info;
             return { streamKey: key, ...visible, heartbeatActive: !!info.heartbeatTimer };
         });
     }
@@ -528,6 +599,8 @@ class RTMPServer extends EventEmitter {
     stop() {
         // Stop all active recordings before shutting down RTMP server
         recorder.stopAll();
+        this.doorStopped = true;
+        if (this.doorServer) { this.doorServer.close(); this.doorServer = null; }
         if (this.nms) {
             this.nms.stop();
         }

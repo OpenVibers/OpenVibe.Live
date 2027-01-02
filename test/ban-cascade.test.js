@@ -52,6 +52,8 @@ const ROOT = path.join(__dirname, '..');
     const permissions = { roleRank: (r) => RANK[r] ?? 0, isStaff: (u) => (RANK[u && u.role] ?? 0) >= 2 };
     const run = async (actorId, targetId) => {
         await freshDb();
+        const closed = { users: [], addresses: [] };   // what OpenRestream's RTMP door is asked to close
+        const rtmpDoor = { soon: (start) => start({ endForUser: (id) => closed.users.push(Number(id)), endForAddress: (ip) => closed.addresses.push(ip) }) };
         const db = {
             ...wrap,
             getUserById: (id) => database.get('SELECT * FROM users WHERE id = ?', [id]),
@@ -62,12 +64,12 @@ const ROOT = path.join(__dirname, '..');
             logModerationAction: async () => {},
         };
         const delivery = { getConnectedUserIp: () => '203.0.113.7', disconnect: async () => {}, logModeration: async () => {} };
-        const perform = new Function('db', 'delivery', 'permissions', 'console', `${modFn[0]}; return performGlobalBan;`)(db, delivery, permissions, { log() {} });
+        const perform = new Function('db', 'delivery', 'permissions', 'rtmpDoor', 'console', `${modFn[0]}; return performGlobalBan;`)(db, delivery, permissions, rtmpDoor, { log() {} });
         let status = 200, body = null;
         const res = { status(c) { status = c; return this; }, json(b) { body = b; return this; } };
         const actor = await db.getUserById(actorId);
         await perform({ user: actor }, res, { userId: targetId, reason: 'test' });
-        return { status, body, flag };
+        return { status, body, flag, closed };
     };
     const r1 = await run(2, 3);
     assert.strictEqual(r1.status, 200);
@@ -75,9 +77,14 @@ const ROOT = path.join(__dirname, '..');
     assert.strictEqual(await r1.flag(4), 1, 'alt on the shared IP banned');
     assert.strictEqual(await r1.flag(1), 0, 'admin on shared IP untouched');
     assert.strictEqual(await r1.flag(2), 0, 'moderator untouched');
+    const bannedNow = (await database.all('SELECT id FROM users WHERE is_banned = 1 AND id IN (1, 2, 3, 4, 5)')).map((u) => Number(u.id)).sort();
+    assert.deepStrictEqual(bannedNow, [3, 4, 5], 'everyone on the shared IP who is not staff');
+    assert.deepStrictEqual(r1.closed.users.sort(), bannedNow, 'the OBS of exactly those is closed at the door, never of staff');
+    assert.deepStrictEqual(r1.closed.addresses, ['203.0.113.7'], 'and whatever OBS sends from the banned address');
     console.log('  ok - global ban cascade bans alts but never staff');
     const r2 = await run(2, 1);
     assert.strictEqual(r2.status, 403, 'a moderator cannot ban higher-ranked staff');
+    assert.deepStrictEqual(r2.closed, { users: [], addresses: [] }, 'a refused ban closes nothing');
     assert.strictEqual(await r2.flag(1), 0);
     const r3 = await run(2, 2);
     assert.strictEqual(r3.status, 400, 'nobody can ban themselves');

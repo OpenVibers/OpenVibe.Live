@@ -162,4 +162,22 @@ router.put('/openre/feeds/:id', guard('live.openre.feed.write', OPENRE_ONLY), (r
     return res.status(202).json({ live_stream_id: req.params.id, moving: true });
 });
 
+// ── The RTMP door (live.openre.feed.write, OpenRestream only; LIVE_RTMP_DOOR, off: 404) ─────────
+// OpenRestream holds an OBS connection and asks whether its key is Live's (server/streaming/rtmp-door.js). The answer
+// is not logged: a yes carries the one-time name the push uses.
+router.post('/openre/rtmp-key', guard('live.openre.feed.write', OPENRE_ONLY), async (req, res) => {
+    const ctx = http.requestContext(req.headers);
+    const door = require('../streaming/rtmp-door');
+    if (!door.enabled()) return http.sendProblem(res, 404, 'request.not_found', { detail: 'the RTMP door is off', ctx });
+    try {
+        const b = req.body || {};
+        const out = await door.ask({ key: b.key, address: b.address });
+        res.set('Cache-Control', 'no-store');
+        return res.status(out.status).json(out.body);
+    } catch (err) {
+        console.error('[Internal] openre/rtmp-key error:', err.message);
+        return res.status(500).json({ error: 'rtmp-key failed' });
+    }
+});
+
 module.exports = router;

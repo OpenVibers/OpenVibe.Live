@@ -250,6 +250,8 @@ router.post('/users/:id/ban', async (req, res) => {
             `INSERT INTO bans (user_id, reason, banned_by, expires_at) VALUES (?, ?, ?, ?)`,
             [req.params.id, reason || 'Banned by admin', req.user.id, expires]
         );
+        // Their OBS through OpenRestream's door is closed there; its reconnect is asked of Live again and refused.
+        require('../streaming/rtmp-door').soon((door) => door.endForUser(req.params.id, 'ban'));
 
         await delivery.logModeration({
             scope_type: 'site',
@@ -338,6 +340,8 @@ router.delete('/streams/:id', async (req, res) => {
         try { require('../streaming/broadcast-server').endStream(stream.id); } catch { /* no room */ }
         try { require('../streaming/webrtc-sfu').closeRoom(`stream-${stream.id}`); } catch { /* no room */ }
         try { await require('../streaming/calls-authority').removeStreamChannel(stream.id); } catch { /* no channel */ }
+        // OBS through OpenRestream's door is closed there too (not waited for).
+        require('../streaming/rtmp-door').soon((door) => door.endStream(stream, 'force end'));
 
         // Accountability: force-ending someone's live stream is a moderation action
         // and MUST be logged (previously it left no trace at all).
