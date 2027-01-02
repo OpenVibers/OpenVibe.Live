@@ -22,11 +22,12 @@ const { esc } = seo;
 const { setRobotsHeader } = require('../web/robots-header');
 const { finishHtml } = require('../web/document-response');
 const aiTraining = require('../auth/ai-training');
+const trainLists = require('../auth/ai-training-lists');
 // A page about one person (a channel, its sections, a stream report) carries who they are on Network, so their AI
 // training switch is asked on every request, the kept page included (server/auth/ai-training.js).
 const _owner = (subject) => (aiTraining.enabled() ? { trainSubject: subject ?? null } : {});
 /** The page's `train` now: undefined for a page about nobody, or while the switch is off here. */
-const _train = (m) => (m && Object.prototype.hasOwnProperty.call(m, 'trainSubject') ? aiTraining.trainNow(m.trainSubject) : undefined);
+const _train = (m) => Array.isArray(m?.trainSubjects) ? trainLists.trainOf(m.trainSubjects) : (m && Object.prototype.hasOwnProperty.call(m, 'trainSubject') ? aiTraining.trainNow(m.trainSubject) : undefined);
 const db = require('../db/database');
 const media = require('../media-client');
 let config = null; try { config = require('../config'); } catch { /* */ }
@@ -93,6 +94,7 @@ const _feedPage = async (feed, page = 1) => await _cached(`feed:${feed}:${page}`
             desc: it.excerpt,
         })),
         more: Boolean(out.next) && page < FEED_MAX_PAGE,
+        trainSubjects: out[trainLists.TRAIN_SUBJECTS] || trainLists.feedSubjects(out.items),
         incomplete,
     };
 }, (v) => !(v && v.incomplete));
@@ -287,11 +289,11 @@ async function _pageMeta(routePath, { page = 1, query = null, identity = null } 
     if (p === '/') return await _homeMeta();
     if (p === '/glossary') return _glossaryMeta(await require('./glossary').get());
     // List pages (content sourced from OpenVibe.Media, canonical URLs stay on openvibe.live)
-    if (p === '/vods') return await _listMeta('vods', 'VODs', 'Watch recorded streams free on OpenVibe.Live: broadcasts kept as VODs to rewatch online, with AI overviews, searchable transcripts and clips. No account needed to watch.', async () => (await _vodList(30))?.filter(_pub).map(v => ({ url: videoUrl('vod', v.id, null, v.watch_id), name: v.title || 'VOD', by: v.display_name || v.username, meta: _fmtDur(v.duration_seconds || v.duration), desc: v.ai_overview_short })));
-    if (p === '/clips') return await _listMeta('clips', 'Clips', 'Watch free clips from live streams on OpenVibe.Live: the best moments viewers clipped, linked to their source recording when there is one. No account needed.', async () => (await _clipList(30))?.filter(_pub).map(c => ({ url: videoUrl('clip', c.id, null, c.watch_id), name: c.title || 'Clip', by: c.display_name || c.username || c.streamer_username, meta: _fmtDur(c.duration_seconds || c.duration), desc: c.ai_overview_short })));
+    if (p === '/vods') return await _listMeta('vods', 'VODs', 'Watch recorded streams free on OpenVibe.Live: broadcasts kept as VODs to rewatch online, with AI overviews, searchable transcripts and clips. No account needed to watch.', async () => (await _vodList(30))?.filter(_pub).map(v => ({ url: videoUrl('vod', v.id, null, v.watch_id), name: v.title || 'VOD', by: v.display_name || v.username, meta: _fmtDur(v.duration_seconds || v.duration), desc: v.ai_overview_short, trainRefs: trainLists.refs('vod', v) })));
+    if (p === '/clips') return await _listMeta('clips', 'Clips', 'Watch free clips from live streams on OpenVibe.Live: the best moments viewers clipped, linked to their source recording when there is one. No account needed.', async () => (await _clipList(30))?.filter(_pub).map(c => ({ url: videoUrl('clip', c.id, null, c.watch_id), name: c.title || 'Clip', by: c.display_name || c.username || c.streamer_username, meta: _fmtDur(c.duration_seconds || c.duration), desc: c.ai_overview_short, trainRefs: trainLists.refs('clip', c) })));
     if (p === '/content') return await _listMeta('content', 'Content', 'Watch VODs, clips and pastes from OpenVibe.Live streams online free: recorded broadcasts, the moments viewers clipped, and code, notes and screenshots people shared.', async () => await _feedPage('content', page), { page });
     if (p === '/moments') return await _listMeta('moments', 'AI Moments', 'AI Moments on OpenVibe.Live: free AI-picked highlights from live streams — auto-clips when chat erupted, standout frames and AI after-show recaps. All labelled AI-generated.', async () => await _feedPage('moments', page), { page });
-    if (p === '/pastes') return await _listMeta('pastes', 'Pastes', 'Free code, text and screenshot pastes on OpenVibe.Live: a Pastebin built into the streaming network, with AI summaries. Share a paste, get a link.', async () => (await _pasteList(30))?.map(x => ({ url: pasteHref(x.slug), name: x.title || 'Paste', by: x.username || 'anon', meta: x.type === 'screenshot' ? 'image' : (x.language || 'text'), desc: x.ai_summary })));
+    if (p === '/pastes') return await _listMeta('pastes', 'Pastes', 'Free code, text and screenshot pastes on OpenVibe.Live: a Pastebin built into the streaming network, with AI summaries. Share a paste, get a link.', async () => (await _pasteList(30))?.map(x => ({ url: pasteHref(x.slug), name: x.title || 'Paste', by: x.username || 'anon', meta: x.type === 'screenshot' ? 'image' : (x.language || 'text'), desc: x.ai_summary, trainRefs: trainLists.refs('paste', x) })));
 
     // Detail pages
     let m;
@@ -416,7 +418,8 @@ async function _channelSectionMeta(username, section, page, identity) {
     return {
         title: `${name} — ${title}, page ${page} | ${SITE_NAME}`, description: `Browse ${name}'s ${title.toLowerCase()} on ${SITE_NAME}.`,
         canonicalPath, robots: page > 1 && !rows.length ? 'noindex,follow' : 'index,follow',
-        jsonLd: ld, cacheTtlMs: track.partial ? SHORT_CACHE_MS : CHANNEL_CACHE_MS, ..._owner(acct.subject),
+        jsonLd: ld, cacheTtlMs: track.partial ? SHORT_CACHE_MS : CHANNEL_CACHE_MS,
+        trainSubjects: await trainLists.resolve([acct.subject ?? null, ...rows.flatMap(row => trainLists.refs(section === 'videos' ? 'vod' : section === 'pastes' ? 'paste' : 'clip', row))]),
         feeds: channelFeedLinks(acct.username, section, name),
         // Drawn in the site's own page (render: #page-channel-list), with its bar, menu, footer and phone bar; the route
         // loads the channelList feature (public/features.json), not the channel page's.
@@ -1115,6 +1118,7 @@ async function _listMeta(slug, label, description, itemsFn, { page = 1 } = {}) {
     const basePath = '/' + slug;
     const selfPath = page > 1 ? `${basePath}?page=${page}` : basePath;
     const pageLabel = page > 1 ? `, page ${page}` : '';
+    const trainSubjects = Array.isArray(got?.trainSubjects) ? got.trainSubjects : await trainLists.resolve(items.flatMap(it => it.trainRefs || [null]));
     const list = {
         ...seo.jsonLd.webPage({ type: 'CollectionPage', name: `${label}${pageLabel} — ${SITE_NAME}`, url: abs(selfPath), description, siteUrl: siteRoot() }),
         mainEntity: {
@@ -1134,7 +1138,7 @@ async function _listMeta(slug, label, description, itemsFn, { page = 1 } = {}) {
         title: `${page > 1 ? label : (LIST_TITLES[slug] || label)}${pageLabel} — ${SITE_NAME}`, description, canonicalPath: selfPath,
         image: shareCard(LIST_CARDS[slug] || 'live'), ogType: 'website', robots: 'index,follow',
         jsonLd: [list, _breadcrumb([{ name: 'Home', url: '/' }, { name: label, url: basePath }, ...(page > 1 ? [{ name: `Page ${page}`, url: selfPath }] : [])])],
-        snapshot,
+        snapshot, trainSubjects,
         ...(LIST_FEEDS.has(slug) ? { feeds: listFeedLinks(slug, label) } : {}),
         ...(partial ? { cacheTtlMs: SHORT_CACHE_MS, partial: true } : {}),
     };
@@ -1941,7 +1945,7 @@ async function middleware(req, res, next) {
             const at = Date.now();
             const { cacheExpiresAt = Infinity, registryExpiresAt } = meta;
             const ttl = Math.min(meta.cacheTtlMs ?? CACHE_TTL_MS, Math.max(0, cacheExpiresAt - at));
-            return { meta, entry: { html, at, startedAt, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt, generation, raced, unavailable: meta.unavailable === true, saysLive: meta.saysLive === true, noStaleCopy: meta.noStaleCopy === true, train, recheck: meta.recheck, ...(Object.prototype.hasOwnProperty.call(meta, 'trainSubject') ? { trainSubject: meta.trainSubject } : {}) } };
+            return { meta, entry: { html, at, startedAt, ttl, homeStats: meta.homeStats, cacheExpiresAt, registryExpiresAt, generation, raced, unavailable: meta.unavailable === true, saysLive: meta.saysLive === true, noStaleCopy: meta.noStaleCopy === true, train, recheck: meta.recheck, ...(Object.prototype.hasOwnProperty.call(meta, 'trainSubject') ? { trainSubject: meta.trainSubject } : {}), ...(Array.isArray(meta.trainSubjects) ? { trainSubjects: meta.trainSubjects } : {}) } };
         })();
         let done = stale ? await _within(rendering, staleSettings.afterMs) : await rendering;
         // A Rundown page or report whose one read hung or failed (meta.unavailable, its 503) is a failed render too: the
