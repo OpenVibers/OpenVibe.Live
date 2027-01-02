@@ -80,6 +80,24 @@ function fakeSocket() {
         server.handleMessage(studio, { type: 'caption-segment-stop' });
         assert.ok(true, 'segment-stop handled without throwing');
 
+        // Server cues (plan 67, AI-MEDIA-01): the studio gets the partial line and the final one;
+        // viewers get the final only, like browser voices; a cue saying nothing is a final; a cue
+        // landing after the broadcaster was replaced goes nowhere.
+        {
+            const count = (ws, pred) => ws.sent.filter((m) => m.type === 'caption-cue' && pred(m)).length;
+            const v0 = count(viewerB, () => true);
+            const s0 = count(studio, () => true);
+            server._forwardServerCaption(studio, room, STREAM, { text: 'hello every', final: false, engine: 'server', t0_ms: 5000, t1_ms: 5640 });
+            server._forwardServerCaption(studio, room, STREAM, { text: 'hello everyone', final: true, engine: 'server', t0_ms: 5100, t1_ms: 5900 });
+            server._forwardServerCaption(studio, room, STREAM, { text: 'older server', engine: 'server', t0_ms: 6000, t1_ms: 6500 });
+            assert.deepEqual(studio.sent.filter((m) => m.type === 'caption-cue').slice(s0).map((m) => [m.final, m.text]),
+                [[false, 'hello every'], [true, 'hello everyone'], [undefined, 'older server']], 'the studio sees the partial then the finals, in order');
+            for (const v of [viewerA, viewerB]) assert.strictEqual(count(v, (m) => m.final === false), 0, 'no viewer gets a partial line');
+            assert.deepEqual(viewerB.sent.filter((m) => m.type === 'caption-cue').slice(v0).map((m) => m.text), ['hello everyone', 'older server'], 'viewers get the finals');
+            server._forwardServerCaption(studio2, room, STREAM, { text: 'replaced feed', final: true, engine: 'server', t0_ms: 0, t1_ms: 1 });
+            assert.strictEqual(count(viewerB, (m) => m.text === 'replaced feed') + count(studio2, () => true), 0, 'a cue of a replaced broadcaster goes nowhere');
+        }
+
         // Flag off (the default): neither handler relays or accepts — silence both ways.
         config.captions.enabled = false;
         const before = viewerB.sent.filter((m) => m.type === 'caption-cue').length;
@@ -103,10 +121,9 @@ function fakeSocket() {
         assert.ok(repl >= 0, 'replacement block present');
         const after = bsSrc.slice(repl, repl + 600);
         assert.ok(after.includes('captionSessions.end(String(streamId), { discard: true })'), 'replacement discards the old feed work, no flush');
-        assert.ok(bsSrc.includes('if (room.broadcaster !== ws) return;'), 'cue forwarding re-checks broadcaster ownership');
         assert.ok(bsSrc.includes('if (wasCurrentBroadcaster) {'), 'the close handler retires captions only for the current broadcaster');
     }
 
-console.log('caption-relay: studio cue to viewers, injection refused (viewer + non-owner), empty refused, flood limited, segments accepted, flag-off silence');
+console.log('caption-relay: studio cue to viewers, injection refused (viewer + non-owner), empty refused, flood limited, segments accepted, server partials studio-only, flag-off silence');
     process.exit(0);
 })().catch((e) => { console.error(e); process.exit(1); });
