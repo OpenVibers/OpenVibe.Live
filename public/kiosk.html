@@ -893,30 +893,35 @@ button{font:inherit}
   // quiet snapshot. Group the AI rows we have seen, never hide a person's own line.
   const KIOSK_AI_QUIET_MS=10*60*1000, aiRoomPeople=new Map();
   let aiRoomTimer;
-  function aiRoomOwner(m){
-    return String(m.stream_channel||m.source_channel||"").trim().replace(/^@/,"").toLowerCase();
+  // A room's keys are its stable owner id and owner subject (Chat's roomKeys, global-room-feed.js), never the
+  // handle: a renamed owner's lines still meet. A row Chat's shared classifier does not place in a room never folds.
+  function aiRoomKeys(m){
+    const mark=window.ovChatAiMark, o=mark&&mark.classifyGlobalRoomOrigin&&mark.classifyGlobalRoomOrigin(m);
+    return o&&o.kind==="room"?[o.owner&&"o"+o.owner,o.subject&&"s"+o.subject].filter(Boolean):[];
   }
   function noteAiRoom(m,el){
-    const owner=aiRoomOwner(m);
-    if(!owner||m.type==="system")return;
-    if(m.source_platform==="ai")el.dataset.kioskAiRoom=owner;
+    // Only a chat line counts: history sends system lines, sounds and donations as type chat with their message_type.
+    if(m.type==="system"||m.is_deleted||(m.message_type||"chat")!=="chat")return;
+    const keys=aiRoomKeys(m);
+    if(!keys.length)return;
+    if(window.ovChatAiMark.isMessage(m))el.dataset.kioskAiRoom=keys.join(" ");
     else{
       const stamp=String(m.timestamp||"");
       const parsed=Date.parse(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(stamp)?stamp.replace(" ","T")+"Z":stamp);
       const now=Date.now(), until=(Number.isFinite(parsed)?Math.min(now,parsed):now)+KIOSK_AI_QUIET_MS;
-      aiRoomPeople.set(owner,Math.max(aiRoomPeople.get(owner)||0,until));
+      for(const k of keys)aiRoomPeople.set(k,Math.max(aiRoomPeople.get(k)||0,until));
     }
   }
   function syncAiRoomFold(){
     clearTimeout(aiRoomTimer);
     const now=Date.now(), rooms=new Set();
     let next=Infinity,last=null;
-    for(const [owner,until] of aiRoomPeople)if(until<=now)aiRoomPeople.delete(owner);
+    for(const [key,until] of aiRoomPeople)if(until<=now)aiRoomPeople.delete(key);
     messages.querySelectorAll(":scope > [data-kiosk-ai-room]").forEach(row=>{
-      const owner=row.dataset.kioskAiRoom, until=aiRoomPeople.get(owner)||0;
+      const keys=row.dataset.kioskAiRoom.split(" "), until=Math.max(0,...keys.map(k=>aiRoomPeople.get(k)||0));
       const folded=until<=now;
       row.toggleAttribute("data-kiosk-ai-folded",folded);
-      if(folded){rooms.add(owner);last=row;}
+      if(folded){rooms.add(keys[0]);last=row;}
       else next=Math.min(next,until);
     });
     let fold=messages.querySelector(":scope > .kiosk-ai-fold");

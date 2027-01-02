@@ -16,19 +16,26 @@ assert.ok(render.includes('function addMsg(m)'));
 const typing = source.slice(source.indexOf('  // Global: start typing anywhere'), source.indexOf('  // Open automatically when the tab'));
 assert.ok(typing.includes('document.addEventListener("keydown"'));
 const style = source.match(/<style>([\s\S]*?)<\/style>/)[1];
+// The real shared AI mark and Global room classifier kiosk.html loads from /shared/.
+const markClient = fs.readFileSync(require('openvibe-shared/files').path('chat-ai-mark-client.js'), 'utf8');
+assert.ok(!markClient.includes('</script'));
 const fixture = `<meta name="viewport" content="width=device-width,initial-scale=1"><style>${style}
 .messages{width:100%;height:90vh}.msg{font-size:14px}html[data-theme=light]{--bg:#fff;--text:#17212b;--muted:#43546a}
 </style><div id="messages" class="messages"></div><span id="chat-status"></span><span id="chat-users"></span><script>
 const $=s=>document.querySelector(s), esc=s=>String(s).replace(/[&<>"']/g,'');
 const OpenVibeChat={isGuestLine:()=>false,parseRelayUsername:()=>({}),relayPlatformBadge:()=>'',linkify:s=>s};
-const OpenVibeSpoilers={withSpoilers:s=>esc(s)};window.ovChatAiMark={html:()=>''};
+const OpenVibeSpoilers={withSpoilers:s=>esc(s)};
+${markClient}
 const now=Date.parse('2027-01-02T00:00:00Z');let time=now;Date.now=()=>time;
 let timerId=0;const timers=new Map();
 window.setTimeout=(fn,ms)=>{timers.set(++timerId,{fn,at:time+ms});return timerId;};window.clearTimeout=id=>timers.delete(id);
 const input=document.createElement('input');function open(){window.omniTriggered=true;}window.omniTriggered=false;
 ${render}
 ${typing}
-window.add=(id,owner,platform,age=0)=>addMsg({type:'chat',id,stream_channel:owner,source_platform:platform,username:'Fixture',message:'Line '+id,timestamp:new Date(now+age).toISOString()});
+// Rows shaped as Chat's Global history and frames carry them: the owner's id, its projected handle, not global.
+const ownerIds={ada:1,bo:2,cal:3};
+window.row=(id,owner,platform,age=0,extra={})=>({type:'chat',id,is_global:0,channel_user_id:ownerIds[String(owner).toLowerCase()]||null,stream_channel:owner||null,source_channel:owner||null,source_platform:platform,username:'Fixture',message:'Line '+id,timestamp:new Date(now+age).toISOString(),...extra});
+window.add=(...a)=>addMsg(row(...a));
 window.advance=t=>{time=now+t;for(const [id,task] of [...timers])if(timers.has(id)&&task.at<=time){timers.delete(id);task.fn();}};
 window.visible=id=>document.querySelector('[data-id="'+id+'"]').checkVisibility();
 window.fold=()=>document.querySelector('.kiosk-ai-fold');
@@ -61,8 +68,30 @@ const server=http.createServer((req,res)=>{res.setHeader('Content-Type','text/ht
                 assert.equal(await p.evaluate('visible(1)'),false,'old replay does not replace recent clock');
                 assert.equal(await p.evaluate('document.documentElement.scrollWidth<=innerWidth'),true);
                 assert.deepEqual(p.state.errors,[]);
+
+                // system-only: Global history hands every row to addMsg as type chat; its go-live system line
+                // (message_type system, no source_platform) is not a person, so the AI row folds under the announcement.
+                await p.goto('http://127.0.0.1:'+server.address().port+'/');
+                await p.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)};
+                    addMsg({...row(20,'Dee','',-1000,{channel_user_id:4,message_type:'system',username:'system',message:'Dee went live'}),type:'chat'});
+                    addMsg({...row(21,'Dee','ai',0,{channel_user_id:4}),type:'chat'});`);
+                assert.deepEqual(await p.evaluate('[visible(20),visible(21),!!fold()]'),[true,false,true],'system-only: only the announcement shows until expanded');
+                await p.evaluate(`fold().open=true`);
+                assert.equal(await p.evaluate('visible(21)'),true,'system-only: the disclosure shows the AI row');
+                await p.evaluate(`fold().open=false;addMsg(row(22,'Dee','twitch',0,{channel_user_id:4}))`);
+                assert.deepEqual(await p.evaluate('[visible(20),visible(21),visible(22),!!fold()]'),[true,true,true,false],'system-only: Twitch chat in the room expands it');
+
+                // rename: the AI row was stored under the owner's former handle, the person writes under the new one;
+                // the same channel_user_id is the same room. A different owner with the former handle stays folded.
+                await p.evaluate(`addMsg(row(30,'OldName','ai',0,{channel_user_id:8}));addMsg(row(31,'Other','ai',0,{channel_user_id:10}));`);
+                assert.deepEqual(await p.evaluate('[visible(30),visible(31)]'),[false,false]);
+                await p.evaluate(`addMsg(row(32,'OldName','twitch',0,{channel_user_id:9}))`);
+                assert.deepEqual(await p.evaluate('[visible(30),visible(31),visible(32)]'),[false,false,true],'rename: a different owner under the former handle stays folded');
+                await p.evaluate(`addMsg(row(33,'NewName','twitch',0,{channel_user_id:8}))`);
+                assert.deepEqual(await p.evaluate('[visible(30),visible(31),visible(33)]'),[true,false,true],'rename: the same owner id opens its room');
+                assert.deepEqual(p.state.errors,[]);
             } finally {await p.close();await ctx.dispose();}
         }
-        console.log('kiosk-ai-room-fold-chrome: 4 widths/themes; source label, owner, human, expiry edges, touch and keyboard');
+        console.log('kiosk-ai-room-fold-chrome: 4 widths/themes; source label, owner id, human, system-only, rename, expiry edges, touch and keyboard');
     }finally{await browser.close();await new Promise(ok=>server.close(ok));}
 })().catch(e=>{console.error(e);server.close();process.exitCode=1});
