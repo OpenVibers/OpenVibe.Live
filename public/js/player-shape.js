@@ -14,8 +14,9 @@
      else the one this browser last saw on the channel, else the stream's thumbnail (hint()), until the picture says
      otherwise.
    - Where the box is wider than the picture (a portrait stream on a wide screen), a soft blurred copy of the picture
-     fills the sides instead of black bars: a 48 px sample every 0.7 s while it plays and is on screen; none for reduced
-     motion or data saver.
+     fills the sides instead of black bars: a small sample every 1.2 s while it plays and is on screen, each one melting
+     into the next without a stop (2027-01-01, the owner: "the blur background changing is like super jarring and not
+     smooth": one canvas painted over every 0.7 s jumped from sample to sample); none for motion off or data saver.
 
    OVPlayerShape.watch(video, box, { key, canvas }) — once per player start (stream-player.js initPlayer); idempotent
    per element, and a new key (another channel) starts from that channel's remembered shape.
@@ -28,6 +29,7 @@
     const MIN = 0.4, MAX = 3.2;         // 9:22 .. 32:10: anything outside is a broken size, not a shape
     const STORE = 'ov_player_shape';    // { channel: ratio } (the last 40 channels)
     const DEFAULT = 16 / 9;
+    const STEP_MS = 1200;               // a sample of the glow, and as long a fade to it (channel.css .player-shape-glow canvas)
 
     const clamp = (r) => Math.min(MAX, Math.max(MIN, r));
     const same = (a, b) => Math.abs(Math.log(a / b)) < SAME;
@@ -74,13 +76,18 @@
         // A slow colour fade moves nothing: Calm keeps the glow, only motion off drops it.
         const reduce = !!(document.documentElement && document.documentElement.getAttribute('data-ov-motion') === 'off');
         const saver = navigator.connection && navigator.connection.saveData;
-        const c = document.createElement('canvas');
-        const ctx = !reduce && !saver && c.getContext && c.getContext('2d');
-        if (!ctx) return null;
+        const layer = () => { const c = document.createElement('canvas'); return { c, ctx: c.getContext && c.getContext('2d') }; };
+        // Two layers: the sample that shows, and the next one, which fades in over it (or comes out from under it). Always
+        // the layer nobody sees is painted, so no colour ever changes at once.
+        const under = layer(), over = layer();
+        if (reduce || saver || !under.ctx || !over.ctx) return null;
+        const c = document.createElement('div');
         c.className = 'player-shape-glow';
         c.setAttribute('aria-hidden', 'true');
+        over.c.className = 'is-over';
+        c.append(under.c, over.c);
         box.insertBefore(c, box.firstChild);
-        let timer = 0, visible = true, on = false, frame = 0;
+        let timer = 0, visible = true, on = false, frame = 0, overShows = false, first = false;
         if (typeof IntersectionObserver === 'function') new IntersectionObserver((es) => { visible = es[0].isIntersecting; }).observe(box);
         // The box's size as the ResizeObserver last saw it (11-29): read there, the layout is already done. Read at once
         // after apply() set the shape, it forced a layout of the whole page (243 ms of a live channel's phone load at
@@ -91,11 +98,30 @@
             const src = source();
             const w = src && (src.videoWidth || src.width), h = src && (src.videoHeight || src.height);
             if (!visible || document.hidden || !w || !h || (src.readyState !== undefined && src.readyState < 2)) return;
-            // Cover the box: the picture's middle, scaled up to the box's shape (the blur hides the rest).
-            c.width = 48; c.height = Math.max(8, Math.round(48 * (bh || 1) / (bw || 1)));
-            const s = Math.max(c.width / w, c.height / h);
-            try { ctx.drawImage(src, (c.width - w * s) / 2, (c.height - h * s) / 2, w * s, h * s); } catch { return; }
+            const next = overShows ? under : over;
+            if (!sample(next, src, w, h)) return;
+            if (!first) { first = true; sample(under, src, w, h); }
+            overShows = next === over;
+            over.c.classList.toggle('is-in', overShows);
             c.classList.add('is-on');
+        };
+        // The picture's middle, scaled to the box's shape: 96 px wide, halved three times (so every part of the picture counts
+        // and nothing shimmers) and doubled three times. Shown as large as the box that is a blur by itself; a CSS blur of the
+        // whole player was worked out again at every sample.
+        const sample = ({ c: to, ctx }, src, w, h) => {
+            to.width = 96; to.height = Math.max(32, Math.round(96 * (bh || 1) / (bw || 1)));
+            ctx.imageSmoothingQuality = 'high';
+            const s = Math.max(to.width / w, to.height / h);
+            try { ctx.drawImage(src, (to.width - w * s) / 2, (to.height - h * s) / 2, w * s, h * s); } catch { return false; }
+            let fw = to.width, fh = to.height;
+            for (const k of [2, 4, 8, 4, 2, 1]) {
+                const tw = Math.round(to.width / k), th = Math.round(to.height / k);
+                ctx.drawImage(to, 0, 0, fw, fh, 0, 0, tw, th);
+                fw = tw; fh = th;
+            }
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';   // dim, so the picture stays the bright thing
+            ctx.fillRect(0, 0, to.width, to.height);
+            return true;
         };
         const decide = () => {
             const st = box._ovShape;
@@ -103,7 +129,7 @@
             if (want === on) return;
             on = want;
             clearInterval(timer);
-            if (on) { paint(); timer = setInterval(paint, 700); } else c.classList.remove('is-on');
+            if (on) { paint(); timer = setInterval(paint, STEP_MS); } else { c.classList.remove('is-on'); first = false; }
         };
         const observed = typeof ResizeObserver === 'function';
         if (observed) new ResizeObserver(() => { measure(); decide(); }).observe(box);
