@@ -704,6 +704,8 @@ async function channelPage(req, res) {
             : ((channel.default_clip_visibility || 'public') === 'private');
         const videos_tab_hidden = !pollOnly && allVodPrivate && vodTotal === 0;
         const clips_tab_hidden = !pollOnly && allClipPrivate && clipTotal === 0 && clipsOfTotal === 0 && aiClipsTotal === 0;
+        // Always on (LIVE_RERUNS): OpenRestream plays recordings again while the streamer is not live. Never a stream.
+        const rerun = liveStreams.length ? null : await require('../openre/reruns').forChannel(channel.user_id);
 
         res.json({
             videos_tab_hidden,
@@ -724,6 +726,7 @@ async function channelPage(req, res) {
             language: await i18n.channelMeta(channel.user_id),
             stream: liveStreams[0] || null,
             streams: liveStreams,
+            ...(rerun ? { rerun } : {}),
             // Slots are rows from `SELECT ms.*` — the owner's ingest key and home ZIP are on them.
             // This endpoint is public, so everyone gets the public projection; the owner reads keys
             // from /api/streams/managed/:id/profile.
