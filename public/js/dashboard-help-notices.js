@@ -61,12 +61,24 @@
             if (S.asked.size) return true;
             // What ov:display-capture handed over: the screen opened at Go live is in no stream yet (goLive's pending,
             // until Live answers POST /streams), and a call's screen share (call.js) is in none at all.
-            for (const t of S.shares) if (t.readyState === 'live') return true; else S.shares.delete(t);
-            if (typeof callState !== 'undefined' && callState.screenTrack && callState.screenTrack.readyState === 'live') return true;
+            for (const t of S.shares) {
+                try { if (t.readyState === 'live') return true; else S.shares.delete(t); }
+                catch { /* one unreadable track must not stop checking the others */ }
+            }
+            try { if (typeof callState !== 'undefined' && callState.screenTrack?.readyState === 'live') return true; }
+            catch { /* still check the studio's streams */ }
             for (const ss of broadcastState.streams.values()) {
-                const shown = [...(ss._screenStream ? ss._screenStream.getVideoTracks() : []), ...(ss.localStream ? ss.localStream.getVideoTracks() : [])];
+                // Read each source once, independently: one unavailable stream must not stop checking the others.
+                const tracks = (key) => {
+                    try {
+                        const list = ss[key]?.getVideoTracks();
+                        return Array.isArray(list) ? Array.from(list) : [];
+                    } catch { return []; }
+                };
+                const screen = tracks('_screenStream');
+                const shown = [...screen, ...tracks('localStream')];
                 if (shown.some((t) => {
-                    try { return t.readyState === 'live' && (ss._screenStream?.getVideoTracks().includes(t) || !!(t.getSettings && t.getSettings().displaySurface)); }
+                    try { return t.readyState === 'live' && (screen.includes(t) || !!(t.getSettings && t.getSettings().displaySurface)); }
                     catch { return false; } // one unreadable track must not hide another track's settings
                 })) return true;
             }
