@@ -149,6 +149,8 @@ router.get('/stream-key', requireAuth, (req, res) => {
 router.post('/stream-key/regenerate', requireAuth, async (req, res) => {
     const newKey = uuidv4().replace(/-/g, '');
     await db.run('UPDATE users SET stream_key = ? WHERE id = ?', [newKey, req.user.id]);
+    // An OBS on the old key through OpenRestream's door is closed there (server/streaming/rtmp-door.js).
+    require('../streaming/rtmp-door').soon((door) => door.renewed({ userId: req.user.id }));
     res.json({ stream_key: newKey });
 });
 

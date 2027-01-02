@@ -534,6 +534,8 @@ class RTMPServer extends EventEmitter {
      * the stream over (a reconnect is refused; after close() it gets a new stream). `measured(info)` false: the publisher
      * is not the one that was measured, nothing is marked. → { info, close() } or null (no measured publisher connected).
      * close() closes only the measured publication's connection (OBS shows it is no longer connected), then unmarks.
+     * A publication through OpenRestream's door: OpenRestream is asked to close OBS first (rtmp-door.js, at most 2 s),
+     * or it would push again 500 ms later onto a new stream; until then the mark stays and a push back is refused.
      */
     beginEnding(streamId, measured = () => true) {
         const found = this.publisherOf(streamId);
@@ -546,13 +548,18 @@ class RTMPServer extends EventEmitter {
         return {
             info,
             close: () => {
-                if (closed) return;
+                if (closed) return undefined;
                 closed = true;
-                try {
-                    this.nms?.getSession?.(info.sessionId)?.stop();   // donePublish, then the socket is destroyed
-                } finally {
-                    if (this.endingStreams.get(id) === streamKey) this.endingStreams.delete(id);
-                }
+                const done = () => {
+                    try {
+                        this.nms?.getSession?.(info.sessionId)?.stop();   // donePublish, then the socket is destroyed
+                    } finally {
+                        if (this.endingStreams.get(id) === streamKey) this.endingStreams.delete(id);
+                    }
+                };
+                if (!info.door) return done();
+                return door.endRef(door.refOf(info.door), 'dead air').then(done)
+                    .catch((e) => console.warn(`[RTMP] closing stream ${id}'s publisher: ${e.message}`));
             },
         };
     }

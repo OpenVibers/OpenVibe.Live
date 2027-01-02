@@ -34,6 +34,7 @@ const { requireAuth } = require('../auth/auth');
 const permissions = require('../auth/permissions');
 const usernames = require('../auth/usernames');
 const delivery = require('../chat/chat-delivery');
+const rtmpDoor = require('../streaming/rtmp-door');
 const chatReads = require('../chat/chat-reads');
 const ipUtils = require('./ip-utils');
 const transcriptFlags = require('./transcript-flags');
@@ -189,6 +190,7 @@ async function performGlobalBan(req, res, { userId, reason, durationHours, ipAdd
             await db.run(`INSERT INTO bans (user_id, reason, banned_by, expires_at) VALUES (?, ?, ?, ?)`,
                 [alt.id, banReason + ` (alt of ${targetUser.username})`, req.user.id, expires]);
             await delivery.disconnect({ userId: alt.id });
+            rtmpDoor.soon((door) => door.endForUser(alt.id, 'ban'));
             cascadeBanned++;
         }
         if (cascadeBanned || cascadeSkippedStaff) {
@@ -196,8 +198,10 @@ async function performGlobalBan(req, res, { userId, reason, durationHours, ipAdd
         }
     }
 
-    // Immediately disconnect the user from chat
+    // Immediately disconnect the user from chat, and their OBS through OpenRestream's door (rtmp-door.js)
     await delivery.disconnect({ userId: targetUser.id, ip: resolvedIp });
+    rtmpDoor.soon((door) => door.endForUser(targetUser.id, 'ban'));
+    if (resolvedIp) rtmpDoor.soon((door) => door.endForAddress(resolvedIp, 'address ban'));
 
     await delivery.logModeration({
         scope_type: 'site',
@@ -902,8 +906,10 @@ router.post('/ip/ban-all', permissions.requireGlobalMod, async (req, res) => {
             usernames.invalidateChannels();
         }
 
-        // Disconnect all clients on this IP
+        // Disconnect all clients on this IP, and OBS through OpenRestream's door for them or from it
         await delivery.disconnect({ ip });
+        for (const id of bannedIds) rtmpDoor.soon((door) => door.endForUser(id, 'ban'));
+        rtmpDoor.soon((door) => door.endForAddress(ip, 'address ban'));
 
         // Log the action
         await delivery.logModeration({

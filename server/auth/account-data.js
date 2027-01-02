@@ -473,6 +473,8 @@ async function apply(ev, { send = networkCall } = {}) {
             // Read before the erase, which takes the linked accounts with it.
             const linked = await subjectsOf(d, ids, subjects);
             const counts = await eraseUsers(d, ids, { subjects: linked });
+            // Their OBS through OpenRestream's door is closed there (server/streaming/rtmp-door.js; not waited for).
+            for (const id of ids) require('../streaming/rtmp-door').soon((door) => door.endForUser(id, 'account deleted'));
             const sharing = await eraseSharing(d, subjects);
             if (sharing) counts.erased.shares = (counts.erased.shares || 0) + sharing;
             // Erases the sandbox rows (by every subject the person goes by) and the subject projection together,

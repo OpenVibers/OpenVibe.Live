@@ -445,9 +445,16 @@ OpenRestream's `docs/rtmp-door.md` (`OPENRE_RTMP_DOOR=on` there); Live's half is
   second go-live. The row is kept by the usual 5 minutes of heartbeat after a restart, longer than `hold_s`.
 - **`restart_cuts`** does not count a stream that came through the door.
 
-Not yet: Live's end, kick, ban and key renewal do not yet call OpenRestream's
-`POST /internal/rtmp-door/<stream_ref>/end`, so OBS stays connected to OpenRestream until `hold_s` after Live stops
-taking the push (Live refuses the push of a banned person or a renewed key at once).
+- **Ending at the door.** Closing the push alone ends nothing: OpenRestream would push again 500 ms later. So End now,
+  a force end by staff, a ban (the person, their alts, an address), a renewed key (a slot's or the account's), a
+  deleted account and dead air each ask OpenRestream
+  `POST http://127.0.0.1:4500/internal/rtmp-door/<stream_ref>/end` (`LIVE_RTMP_DOOR_OPENRE_URL`) with Live's service
+  token (audience `openvibe.openre`, `openre.session.end`) to close OBS's side. Only for a stream a name was given
+  for; once the change is committed; at most 2 s; never waited for, so the end itself is never slower. A renewed key,
+  a ban and a deleted account also forget the names. Dead air keeps the stream marked ending until that answer (or
+  the 2 s), then closes the push, so a push back is refused, never a new stream. OpenRestream away: the warning
+  `[RTMP door] …: OpenRestream did not close live:…`, and OBS stays connected there until `hold_s` after Live stops
+  taking the push (Live refuses the push of a banned person or a renewed key at once).
 
 **The switch-over** (a person at the server, when nobody streams over RTMP):
 

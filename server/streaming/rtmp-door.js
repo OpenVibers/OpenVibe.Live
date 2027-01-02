@@ -13,6 +13,15 @@
  *                           Only from 127.0.0.1. Synchronous: the publish path is rewritten before it is registered.
  *   carry(entry, streamId)  the name carried this stream: good until 15 minutes after it (called again each heartbeat)
  *
+ * Live ends a stream at the door too (the contract's section 3): OpenRestream holds OBS, so closing the loopback push
+ * alone ends nothing, OpenRestream would push again 500 ms later. Each of these asks OpenRestream to close OBS's side
+ * (POST <LIVE_RTMP_DOOR_OPENRE_URL>/internal/rtmp-door/<stream_ref>/end, Live's service token with openre.session.end),
+ * only for a stream a name was given for, at most 2 s, and never throws: the caller does not wait for it.
+ *   endStream(stream, why)       End now, a force end by staff, dead air: the door streams that carried this stream row
+ *   endForUser(userId, why)      a ban, a deleted account: every door stream of the person; their names are gone too
+ *   endForAddress(ip, why)       an address banned: every door stream OBS sends from there
+ *   renewed({ slotId | userId }) a renewed key: the old key's door streams end and every name given for it is gone
+ *
  * The name stands in for the key in the push's path only: it is never logged, put in an event, a page or an answer
  * other than OpenRestream's. A renewed key ends every name given for the old one.
  */
@@ -23,6 +32,7 @@ const db = require('../db/database');
 const HOLD_S = 120;                       // OpenRestream keeps OBS connected this long while Live does not take the push
 const AFTER_MS = 15 * 60 * 1000;          // a name is good while its stream lasts and 15 minutes after
 const KEY_RE = /^[a-zA-Z0-9_-]{8,128}$/;  // the shape rtmp-server.js takes for a key
+const END_WAIT_MS = 2000;                 // the longest Live waits for OpenRestream to close OBS's side
 
 const enabled = () => /^(1|true|on|yes)$/i.test(String(process.env.LIVE_RTMP_DOOR || '').trim());
 const port = () => parseInt(process.env.LIVE_RTMP_DOOR_PORT || '1937', 10);
@@ -96,4 +106,77 @@ async function carry(entry, streamId) {
     await db.run('UPDATE rtmp_door_names SET stream_id = ?, expires_ms = ? WHERE name_hash = ?', [entry.streamId, entry.expiresMs, entry.nameHash]);
 }
 
-module.exports = { enabled, port, ask, load, take, carry, fromLoopback, HOLD_S, AFTER_MS };
+/** The door's name for a stream: the slot's, or the person's own key's. The same as ask()'s stream_ref. */
+const refOf = (e) => (e.slotId != null ? `live:managed_stream:${e.slotId}` : `live:user:${e.userId}`);
+
+let tokens = null;
+let tokensAt = '';
+function serviceTokens(network, secret) {
+    const at = `${network}|${secret}`;
+    if (tokens && tokensAt === at) return tokens;
+    const { createServiceTokenClient } = require('openvibe-sdk/auth');
+    tokens = createServiceTokenClient({ tokenUrl: `${network}/oauth/token`, clientId: process.env.OV_OAUTH_CLIENT_ID || 'live', clientSecret: secret,
+        audience: 'openvibe.openre', scope: 'openre.session.end', timeoutMs: END_WAIT_MS });
+    tokensAt = at;
+    return tokens;
+}
+
+const ending = new Map();   // stream_ref → the end on its way (two callers, one request)
+
+/** Ask OpenRestream to close OBS's side of one door stream. → 'ended' | 'none' (not in the door) | 'failed' | 'off'. */
+function endRef(ref, why = 'end') {
+    if (ending.has(ref)) return ending.get(ref);
+    const secret = process.env.OV_OAUTH_CLIENT_SECRET || '';
+    if (!enabled() || require('../drill').enabled || !secret) return Promise.resolve('off');
+    const base = String(process.env.LIVE_RTMP_DOOR_OPENRE_URL || 'http://127.0.0.1:4500').replace(/\/+$/, '');
+    const network = String(process.env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000').replace(/\/+$/, '');
+    const work = (async () => {
+        const abort = new AbortController();
+        const timer = setTimeout(() => abort.abort(new Error(`no answer in ${END_WAIT_MS / 1000} s`)), END_WAIT_MS);
+        try {
+            const late = new Promise((resolve, reject) => abort.signal.addEventListener('abort', () => reject(abort.signal.reason), { once: true }));
+            const headers = await Promise.race([serviceTokens(network, secret).authHeaders(), late]);
+            const res = await fetch(`${base}/internal/rtmp-door/${encodeURIComponent(ref)}/end`, { method: 'POST', headers, signal: abort.signal });
+            if (res.status === 200 || res.status === 404) return res.status === 200 ? 'ended' : 'none';
+            throw new Error(`answered ${res.status}`);
+        } catch (err) {
+            console.warn(`[RTMP door] ${why}: OpenRestream did not close ${ref}: ${err.message}`);
+            return 'failed';
+        } finally { clearTimeout(timer); }
+    })().finally(() => ending.delete(ref));
+    ending.set(ref, work);
+    return work;
+}
+
+/** End the door streams of the names `match` picks (forget: the names go too). → [outcome per stream_ref] */
+async function endMatching(match, why, { forget = false } = {}) {
+    const picked = [...names.values()].filter(match);
+    if (!picked.length) return [];
+    if (forget) {
+        for (const e of picked) names.delete(e.nameHash);
+        await Promise.all(picked.map((e) => db.run('DELETE FROM rtmp_door_names WHERE name_hash = ?', [e.nameHash])))
+            .catch((err) => console.warn(`[RTMP door] ${why}: names not removed: ${err.message}`));
+    }
+    return await Promise.all([...new Set(picked.map(refOf))].map((ref) => endRef(ref, why)));
+}
+
+const endStream = (stream, why = 'end') => endMatching((e) => stream && e.streamId === Number(stream.id), why);
+const endForUser = (userId, why = 'ban') => endMatching((e) => e.userId === Number(userId), why, { forget: true });
+const endForAddress = (ip, why = 'address ban') => endMatching((e) => e.address === plainAddress(ip), why);
+const renewed = ({ slotId = null, userId = null } = {}) => endMatching((e) => (slotId != null
+    ? e.slotId === Number(slotId) : e.slotId == null && e.userId === Number(userId)), 'key renewed', { forget: true });
+
+/**
+ * The callers' form, soon((door) => door.endForUser(id)): never awaited, never throws. It starts once the caller's
+ * transaction commits (a rollback ends nothing) and outside it, so its own queries never join a finished transaction.
+ */
+function soon(start) {
+    const go = () => { Promise.resolve(module.exports).then(start).catch((err) => console.warn(`[RTMP door] ${err.message}`)); };
+    let d = null;
+    try { d = db.getDb(); } catch { /* no database yet */ }
+    if (d && typeof d.afterCommit === 'function' && typeof d.detached === 'function') d.afterCommit(() => { d.detached(go); });
+    else go();
+}
+
+module.exports = { enabled, port, ask, load, take, carry, fromLoopback, refOf, endRef, endStream, endForUser, endForAddress, renewed, soon,
+    HOLD_S, AFTER_MS, END_WAIT_MS };

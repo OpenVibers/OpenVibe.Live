@@ -107,7 +107,7 @@ Live's own principal (`live`) holds grants to call:
 - **Chat**: `chat.message.send`, `chat.event.publish`, `chat.moderation.write`, `chat.cache.invalidate`, `chat.presence.read`; `chat.live_bridge.write` for the call channels (`server/streaming/calls-authority.js`) and the one-off outbox delivery (`scripts/chat-bridge-outbox-drop.js`).
 - **Community**: `community.paste.*`, `community.comment.*`, `community.pulse.write`.
 - **Events**: `events.event.publish|read`, `events.subscription.manage`.
-- **OpenRestream**: `openre.stream.*`, `openre.key.rotate`, `openre.session.read`.
+- **OpenRestream**: `openre.stream.*`, `openre.key.rotate`, `openre.session.read`, `openre.session.end` (the RTMP door, `server/streaming/rtmp-door.js`).
 - **Billing**: `billing.*` (intents, transfers, subscriptions, cash-outs, balances, entitlements).
 - **Elsewhere**: `tips.interaction.record`, `vip.entitlement.check`, `tools.tool.run`, `tools.job.read`.
 
