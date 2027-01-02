@@ -21,7 +21,7 @@ const from = src.indexOf('function _glCaptionsHTML(');
 const to = src.indexOf('function _glAppPickHTML(');
 assert.ok(from > 0 && to > from, 'the switch code is where this test looks for it');
 const code = src.slice(from, to);
-const LINE = 'Your words are transcribed on OpenVibe servers and shown to viewers a few seconds later.';
+const LINE = 'Your words are transcribed on OpenVibe servers and shown to viewers 5 to 15 seconds later.';
 
 (async () => {
     const puts = [];

@@ -56,6 +56,9 @@ const captionCueRate = makeCueRateLimiter();
 const captionsOut = require('../openre/captions-out');
 
 const WS_HEARTBEAT_MS = 30000;
+// A captions socket refused or closed because the stream's captions are off: the page does not ask again until its
+// stream's answer says they are on.
+const CAPTIONS_OFF_CODE = 4006;
 // One studio page holds a stream (12-29: a stream open in two pages of a phone threw itself off the air, 38 connections
 // in 3 min 40 s, each page's 3 s reconnect replacing the other's socket, each taking the camera from the other). A
 // studio socket says its page (&page=, random per page) and whether a person pressed for it (&take=1: Go live, Resume,
@@ -355,7 +358,9 @@ class BroadcastServer extends EventEmitter {
         const url = new URL(req.url, 'http://localhost');
         const token = extractWsToken(req);
         const streamId = parseInt(url.searchParams.get('streamId'));
-        const role = url.searchParams.get('role') || 'viewer'; // 'broadcaster' or 'viewer'
+        // 'broadcaster', 'viewer', or 'captions': a player whose picture comes another way (HLS, FLV, JSMPEG) and that only
+        // hears caption-cue lines on it (ai/encoder-captions.js). It is never a viewer: no room, no count, no media.
+        const role = url.searchParams.get('role') || 'viewer';
         const closingForRestart = () => {
             if (!this.draining) return false;
             try { ws.close(1013, 'Server restarting'); } catch { /* gone */ }
@@ -367,7 +372,7 @@ class BroadcastServer extends EventEmitter {
             console.log(`[Broadcast] Broadcaster WS arrived: streamId=${streamId} token=${token ? 'present' : 'missing'}`);
         }
 
-        if (role !== 'broadcaster' && role !== 'viewer') {
+        if (role !== 'broadcaster' && role !== 'viewer' && role !== 'captions') {
             ws.close(4004, 'Invalid role');
             return;
         }
@@ -440,7 +445,7 @@ class BroadcastServer extends EventEmitter {
         let agentStream = null;
         let agentSeen = 0;
         let agentAdmission = null;
-        if (role === 'viewer') {
+        if (role === 'viewer' || role === 'captions') {
             let stream = null;
             try { stream = await db.getStreamById(streamId); } catch { stream = null; }
             if (!stream || !stream.is_live) {
@@ -454,6 +459,11 @@ class BroadcastServer extends EventEmitter {
             // Read before the row: a change of who may watch from here on is seen below (agent-streams/viewers.js).
             agentSeen = stream.managed_stream_id ? agentViewers.generation(stream.managed_stream_id) : 0;
             agentStream = await agentRowForStream(stream);
+            // An agent stream's players watch over WebRTC, whose viewer socket already carries its captions.
+            if (agentStream && role === 'captions') {
+                ws.close(4004, 'Stream not live');
+                return;
+            }
             if (agentStream) {
                 const isOwner = !!(user && Number(user.id) === Number(agentStream.user_id));
                 // A public stream needs no ticket, but one presented is read: it says the viewer came in as the owner (their
@@ -486,9 +496,15 @@ class BroadcastServer extends EventEmitter {
                 return;
             }
             let fromIp = 0;
-            for (const info of this.clients.values()) if (info.role === 'viewer' && info.ip === ip) fromIp++;
+            for (const info of this.clients.values()) if (info.role === role && info.ip === ip) fromIp++;
             if (ip && fromIp >= MAX_VIEWER_SOCKETS_PER_IP) {
                 ws.close(4029, 'Too many connections');
+                return;
+            }
+            // Captions only while the stream has them: LIVE_CAPTIONS and its slot's switch (encoder-captions.js). The
+            // page waits to be told they are on again (its stream's answer) before it asks once more.
+            if (role === 'captions' && !await require('../ai/encoder-captions').streamCaptioned(streamId)) {
+                ws.close(CAPTIONS_OFF_CODE, 'Captions off');
                 return;
             }
         }
@@ -520,6 +536,7 @@ class BroadcastServer extends EventEmitter {
         const clientInfo = { user, streamId, role, peerId, ip, ws, page, browser: viewerHealth.socketBrowser(req.headers['user-agent']) };
         if (agentStream) clientInfo.agent = { managedStreamId: Number(agentStream.managed_stream_id), admission: agentAdmission };
         this.clients.set(ws, clientInfo);
+        if (role === 'captions') { this._captionsSocket(ws, clientInfo, early, keepEarly); return; }
 
         // Set up room
         if (!this.rooms.has(streamId)) {
@@ -675,6 +692,38 @@ class BroadcastServer extends EventEmitter {
         return closed;
     }
 
+    /**
+     * A captions socket (role=captions): told welcome, then only caption-cue lines and pong. It joins no room, so it is
+     * not counted, asks for no media and gets no ICE servers; a message other than ping is ignored.
+     */
+    _captionsSocket(ws, client, early, keepEarly) {
+        ws.off('message', keepEarly);
+        const onMessage = (data) => {
+            ws._heardAt = Date.now();
+            let msg = null;
+            try { msg = JSON.parse(data); } catch { return; }
+            if (msg && msg.type === 'ping') this.safeSend(ws, { type: 'pong', t: msg.t });
+        };
+        ws.on('message', onMessage);
+        const gone = () => { if (this.clients.get(ws) === client) this.clients.delete(ws); };
+        ws.on('close', gone);
+        ws.on('error', gone);
+        this.safeSend(ws, { type: 'welcome', peerId: client.peerId, role: 'captions', streamId: client.streamId });
+        for (const data of early.splice(0)) onMessage(data);
+    }
+
+    /** The stream's captions ended (its switch off, the stream over): its captions sockets close, and do not ask again. */
+    closeCaptionSockets(streamId, { code = CAPTIONS_OFF_CODE, reason = 'Captions off' } = {}) {
+        let n = 0;
+        for (const [ws, info] of [...this.clients]) {
+            if (!info || info.role !== 'captions' || info.streamId !== Number(streamId)) continue;
+            this.clients.delete(ws);
+            try { ws.close(code, reason); } catch { /* gone */ }
+            n++;
+        }
+        return n;
+    }
+
     /** M30 step 4: one caption cue to every viewer socket of a stream. */
     /** A cue from the server caption engine. The studio gets every one (partial lines too, for
      *  its preview); viewers get finals only, the same as browser voices, whose studio relays
@@ -689,7 +738,7 @@ class BroadcastServer extends EventEmitter {
      *  (`saidAtMs`, wall clock); a studio's cue is its broadcaster's, timed by captions-out.js. */
     _relayCaption(streamId, cue, { owner, saidAtMs } = {}) {
         for (const [ws, info] of this.clients) {
-            if (info && info.streamId === streamId && info.role === 'viewer') {
+            if (info && info.streamId === streamId && (info.role === 'viewer' || info.role === 'captions')) {
                 this.safeSend(ws, { type: 'caption-cue', ...cue });
             }
         }
@@ -1012,6 +1061,7 @@ class BroadcastServer extends EventEmitter {
     handleDisconnect(ws) {
         const client = this.clients.get(ws);
         if (!client) return;
+        if (client.role === 'captions') { this.clients.delete(ws); return; }   // no room, no media, no count
 
         if (client._sfuViewerCountTimer) { clearTimeout(client._sfuViewerCountTimer); client._sfuViewerCountTimer = null; }
         // From here its transport and consumers closing are part of leaving: the count is told once, below, not once each.
@@ -2228,6 +2278,7 @@ class BroadcastServer extends EventEmitter {
      * Called from DELETE /streams/:id and stale heartbeat cleanup.
      */
     endStream(streamId) {
+        this.closeCaptionSockets(streamId, { code: 4020, reason: 'Stream ended' });
         const room = this.rooms.get(streamId);
         if (!room) return;
 

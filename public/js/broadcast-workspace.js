@@ -1956,7 +1956,7 @@ function _glSourceHTML(method, mode) {
  *  while it waits and while it is live. Saved at once; a running stream hears it at its next line. Off to begin with. */
 function _glCaptionsHTML(ms) {
     if (!_wsState.captionsOffered || !ms) return '';
-    return `<label class="ovk-set-row ovk-set-switch gl-captions"><span class="ovk-set-text"><b>Captions</b><small>Your words are transcribed on OpenVibe servers and shown to viewers a few seconds later.</small></span>
+    return `<label class="ovk-set-row ovk-set-switch gl-captions"><span class="ovk-set-text"><b>Captions</b><small>Your words are transcribed on OpenVibe servers and shown to viewers 5 to 15 seconds later.</small></span>
         <input type="checkbox" class="ovk-switch" role="switch" id="gl-encoder-captions" data-ms="${Number(ms.id)}"${ms.encoder_captions ? ' checked' : ''} onchange="_glCaptionsToggle(this)"></label>`;
 }
 async function _glCaptionsToggle(input) {

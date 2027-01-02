@@ -37,6 +37,10 @@ const POLL_MS = 2000;
 const MAX_SEGMENTS_PER_TICK = 6;
 
 let _busy = false;
+// A capture restarted for another segment length (captions on or off) waits this long before the next change, so a
+// switch flipped back and forth does not restart ffmpeg every tick.
+const LENGTH_CHANGE_MS = 30000;
+const _lengthChangedAt = new Map();   // stream id → when its capture last changed segment length
 const _known = new Set();   // stream ids we have started capture for
 const _drains = new Map();  // stream id → the promise draining its segments (one chain per stream)
 const _forgetHeld = new Set();   // streams whose drain was running when hearing went off: what it holds at its end goes
@@ -97,6 +101,7 @@ async function _processSegment(stream, seg) {
     const effLang = (language !== 'en' && transcribe.multilingualModel && transcribe.multilingualModel()) ? language : 'en';
     // LIVE_ASR_CUT=silence (live-pieces.js): pieces cut at a pause instead of the 10 s segments as they are.
     const pieces = require('./live-pieces');
+    const decodeStart = Date.now();
     try {
         if (seg.finish) tx = await pieces.live().finish(stream.id, { language: effLang });
         else if (pieces.enabled() && transcribe.engineFor(effLang) === 'parakeet') tx = await pieces.live().take(stream.id, seg, { language: effLang });
@@ -112,7 +117,13 @@ async function _processSegment(stream, seg) {
     }
     // Captions for a stream from OBS or another encoder (encoder-captions.js, the slot's switch): this decode's lines,
     // never a second decode, sent before the translation below waits on a model.
-    const captioned = await require('./encoder-captions').fromSegment(stream, seg, tx, { language: effLang, segmentSec: audio.SEGMENT_SEC });
+    // A captioned stream's short segments (stream-audio.js CAPTION_SEGMENT_SEC) stay only while the lane carries them.
+    const ec = require('./encoder-captions');
+    const segmentSec = Number(seg.segmentSec) > 0 ? Number(seg.segmentSec) : audio.SEGMENT_SEC;
+    if (!seg.finish && ec.noteDecode(stream.id, { ms: Date.now() - decodeStart, segmentSec, usualSec: audio.SEGMENT_SEC })) {
+        console.log(`[AI-Timeline] stream ${stream.id}: the live lane does not keep up with ${segmentSec}s segments: captions go back to ${audio.SEGMENT_SEC}s`);
+    }
+    const captioned = await ec.fromSegment(stream, seg, tx, { language: effLang, segmentSec });
     if (tx && tx.ok && Array.isArray(tx.segments)) {
         for (const s of tx.segments) {
             const text = String(s.text || '').trim();
@@ -226,10 +237,20 @@ async function tick() {
             try { live = await db.getListedStreams() || [];   /* no transcript of an unlisted stream */ } catch { return; }
             const liveIds = new Set(live.map(s => s.id));
 
-            // Start capture for newly live streams.
+            // Start capture for newly live streams, with shorter segments for a captioned one (encoder-captions.js); a
+            // running capture whose length no longer fits (captions switched, the lane fell behind) starts again with it.
+            const ec = require('./encoder-captions');
+            const captioned = await ec.captionedStreamIds(live.map((s) => s.id));
             for (const stream of live) {
-                if (audio.isCapturing(stream.id)) continue;
-                try { await audio.startContinuousCapture(stream); } catch { /* retry next tick */ }
+                const segmentSec = ec.segmentSecFor(stream.id, captioned.has(Number(stream.id)), audio.CAPTION_SEGMENT_SEC) || audio.SEGMENT_SEC;
+                if (audio.isCapturing(stream.id)) {
+                    const running = typeof audio.captureSegmentSec === 'function' ? audio.captureSegmentSec(stream.id) : segmentSec;
+                    if (running === segmentSec || Date.now() - (_lengthChangedAt.get(stream.id) || 0) < LENGTH_CHANGE_MS) continue;
+                    _lengthChangedAt.set(stream.id, Date.now());
+                    audio.stopContinuousCapture(stream.id, { quiet: true });
+                    console.log(`[AI-Timeline] stream ${stream.id}: capture starts again with ${segmentSec}s segments (${segmentSec < audio.SEGMENT_SEC ? 'captions on' : 'usual length'})`);
+                }
+                try { await audio.startContinuousCapture(stream, segmentSec === audio.SEGMENT_SEC ? undefined : { segmentSec }); } catch { /* retry next tick */ }
                 _known.add(stream.id);
             }
 
@@ -272,6 +293,7 @@ async function tick() {
                     // no restart window can lose it between purge and settle.
                     try { require('../streaming/audio-health').streamEnded(id); } catch { /* settled next time */ }
                     audio.purgeSpool(id);
+                    _lengthChangedAt.delete(id);
                     continue;
                 }
                 // Drain the tail a few segments per tick, same as for a live stream, beside the others.

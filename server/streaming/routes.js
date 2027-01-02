@@ -355,6 +355,8 @@ async function channelPage(req, res) {
             delete liveStream.managed_stream_key;
         }
         await attachPlaybackOffers(liveStreams, { baseUrl: config.baseUrl });
+        // captions: true while the stream's words are captioned: an HLS, FLV or JSMPEG player opens its captions socket.
+        await require('../ai/encoder-captions').markShown(liveStreams);
         // The one view store's numbers for the live cards (Media, GET /api/v1/views/counts); a watcher sees a
         // card even when Media is down, so a failure is an absent count, never an error.
         try {
@@ -934,6 +936,8 @@ router.get('/channel/:username/live', optionalAuth, async (req, res) => {
             delete liveStream.managed_stream_key;
         }
         await attachPlaybackOffers(liveStreams, { baseUrl: config.baseUrl });
+        // captions: true while the stream's words are captioned: an HLS, FLV or JSMPEG player opens its captions socket.
+        await require('../ai/encoder-captions').markShown(liveStreams);
         if (liveStreams.some(stream => stream.playback)) res.set('Cache-Control', 'private, no-store');
 
         let chatLimits;
@@ -2886,6 +2890,7 @@ router.get('/:id', optionalAuth, async (req, res) => {
             await require('./jsmpeg-view-ticket').attach(stream, req, res);
             await attachPlaybackOffers([stream], { baseUrl: config.baseUrl });
             if (stream.playback) res.set('Cache-Control', 'private, no-store');
+            await require('../ai/encoder-captions').markShown([stream]);
         }
 
         stream.cameras = await db.all('SELECT * FROM cameras WHERE stream_id = ?', [stream.id]);

@@ -304,6 +304,11 @@ async function captureAudioChunk(stream, seconds = 12, gate = null) {
 // 10s is the balance point; most boundaries land in silence anyway, since only ~13% of
 // this audio is speech. Tune with AI_HEAR_SEGMENT_SEC.
 const SEGMENT_SEC = Math.max(5, Math.min(120, parseInt(process.env.AI_HEAR_SEGMENT_SEC, 10) || 10));
+// A stream whose viewers see its words as captions (encoder-captions.js) waits less with shorter segments: a line
+// shows up to a segment after it was said. Only for those streams, and only while the live lane carries them
+// (timeline-job.js restarts the capture with this length, and back). Tune with AI_HEAR_CAPTION_SEGMENT_SEC.
+const CAPTION_SEGMENT_SEC = Math.max(2, Math.min(SEGMENT_SEC, parseInt(process.env.AI_HEAR_CAPTION_SEGMENT_SEC, 10) || 4));
+const segSecOf = (v) => (Number(v) > 0 ? Number(v) : SEGMENT_SEC);
 const SPOOL_ROOT = require('../paths').data('asr');
 // Hard cap on spooled audio per stream. The box has ~34GB free on a filesystem that
 // openvibe.media is actively growing into, so an unbounded spool is not an option.
@@ -313,16 +318,17 @@ const _capturing = new Map();   // streamId -> { ff, dir, cleanup, startedAt, pr
 // Streams whose spool this process has started: only the first start drops leftover segments (a previous process's,
 // numbered from 0 again); a restart in this process continues the numbering and keeps what was captured.
 const _startedHere = new Set();
-// streamId → [{ firstIndex, baseSec }]: each capture run's first segment number and when it began in stream time
-// (seconds since streams.started_at). A capture that restarts (the broadcaster reconnected) numbers on from the last
+// streamId → [{ firstIndex, baseSec, segSec }]: each capture run's first segment number, when it began in stream time
+// (seconds since streams.started_at) and how long its segments are (SEGMENT_SEC, or CAPTION_SEGMENT_SEC for a captioned
+// stream: a restart for captions changes it). A capture that restarts (the broadcaster reconnected) numbers on from the last
 // segment, but the seconds it missed are not in any segment: offsets counted from the index alone fell behind the
 // stream by every gap, and started a few seconds after it went live. With each run's start, a segment's offset is
 // stream time, the time the stream's history measures recording parts in (streaming/stream-history.js).
 const _runs = new Map();
-function noteRun(streamId, firstIndex, baseSec) {
+function noteRun(streamId, firstIndex, baseSec, segSec = SEGMENT_SEC) {
     if (baseSec == null) return;
     const runs = (_runs.get(streamId) || []).filter((r) => r.firstIndex < firstIndex);
-    runs.push({ firstIndex, baseSec });
+    runs.push({ firstIndex, baseSec, segSec: segSecOf(segSec) });
     _runs.set(streamId, runs);
 }
 // ffmpeg that ends soon after it started (no RTP from a dead producer, an input it cannot probe) is retried after a
@@ -333,6 +339,8 @@ const RETRY_MIN_MS = 20_000, RETRY_MAX_MS = 5 * 60_000, SHORT_RUN_MS = 60_000;
 function spoolDir(streamId) { return path.join(SPOOL_ROOT, String(streamId)); }
 
 function isCapturing(streamId) { return _capturing.has(streamId); }
+/** The segment length the stream's running capture writes, or null when none runs. */
+function captureSegmentSec(streamId) { const e = _capturing.get(streamId); return e ? segSecOf(e.segmentSec) : null; }
 
 function _segmentIndexes(dir) {
     try { return fs.readdirSync(dir).filter(n => /^seg-\d{6}\.wav$/.test(n)).map(n => parseInt(n.slice(4, 10), 10)); }
@@ -362,10 +370,12 @@ function _watchProducers() {
  * Start continuous audio capture for a live stream. Idempotent.
  * Segments land in data/asr/<streamId>/seg-NNNNNN.wav, each SEGMENT_SEC long, already
  * 16kHz mono and loudness-normalised — i.e. exactly what the recogniser wants.
+ * `segmentSec`: CAPTION_SEGMENT_SEC for a captioned stream (timeline-job.js), else SEGMENT_SEC.
  * @returns {Promise<boolean>} true if capture is running
  */
-async function startContinuousCapture(stream) {
+async function startContinuousCapture(stream, { segmentSec = SEGMENT_SEC } = {}) {
     if (!stream || !stream.id) return false;
+    const segSec = segSecOf(segmentSec);
     if (_capturing.has(stream.id)) return true;
     const retry = _retry.get(stream.id);
     if (retry && Date.now() < retry.at) return false;
@@ -422,7 +432,7 @@ async function startContinuousCapture(stream) {
     const args = [
         '-y', ...inputArgs,
         '-vn', '-ac', '1', '-ar', '16000', '-af', LOUDNORM,
-        '-f', 'segment', '-segment_time', String(SEGMENT_SEC),
+        '-f', 'segment', '-segment_time', String(segSec),
         '-segment_start_number', String(firstIndex),
         '-reset_timestamps', '0',          // keep timestamps continuous across segments
         '-segment_format', 'wav',
@@ -431,20 +441,20 @@ async function startContinuousCapture(stream) {
     ];
 
     const startedAt = Date.now();
-    noteRun(stream.id, firstIndex, require('../streaming/stream-history').streamSeconds(stream, startedAt));
+    noteRun(stream.id, firstIndex, require('../streaming/stream-history').streamSeconds(stream, startedAt), segSec);
     let ff;
     try {
         ff = src && src.sdp
             ? require('../streaming/webrtc-sfu').worker.spawn({ program: 'ffmpeg', args: ['-hide_banner', '-loglevel', 'error', ...args], sdp: src.sdp,
-                appData: { capture: { streamId: stream.id, kind: 'speech', transportId: src.transportId, producerId, firstIndex, startedAt, runs: _runs.get(stream.id) || [] } } })
+                appData: { capture: { streamId: stream.id, kind: 'speech', transportId: src.transportId, producerId, firstIndex, startedAt, segmentSec: segSec, runs: _runs.get(stream.id) || [] } } })
             : spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', ...args], { stdio: ['ignore', 'ignore', 'pipe'] });
     } catch { cleanup(); return false; }
 
-    const entry = { ff, dir, cleanup, startedAt, producerId, firstIndex, plane: !!(src && src.sdp) };
+    const entry = { ff, dir, cleanup, startedAt, producerId, firstIndex, segmentSec: segSec, plane: !!(src && src.sdp) };
     _capturing.set(stream.id, entry);
     _startedHere.add(stream.id);
     _follow(stream.id, entry);
-    if (!retry) console.log(`[AI-Hear] stream ${stream.id}: continuous capture started (${SEGMENT_SEC}s segments to ${dir}${entry.plane ? ', in the media plane' : ''})`);
+    if (!retry) console.log(`[AI-Hear] stream ${stream.id}: continuous capture started (${segSec}s segments to ${dir}${entry.plane ? ', in the media plane' : ''})`);
     return true;
 }
 
@@ -497,13 +507,14 @@ function adoptPlaneCaptures(processes = [], plains = new Map()) {
         const had = _capturing.get(id);
         if (had && had.plane && had.ff.closed) _capturing.delete(id);   // the plane's connection dropped: this one replaces it
         _startedHere.add(id);
-        for (const r of Array.isArray(tag.runs) ? tag.runs : []) noteRun(id, Number(r.firstIndex) || 0, r.baseSec);
+        for (const r of Array.isArray(tag.runs) ? tag.runs : []) noteRun(id, Number(r.firstIndex) || 0, r.baseSec, r.segSec);
         if (proc.state === 'ended' || !plain || !plain.consumer || _capturing.has(id)) { proc.close(); continue; }
         read.add(tag.transportId);
         taken.add(id);
         const sfu = require('../streaming/webrtc-sfu');
         const entry = { ff: proc, dir: spoolDir(id), cleanup: () => sfu.closePlainConsumer(plain.roomId, tag.transportId),
-            startedAt: Number(tag.startedAt) || Date.now(), producerId: tag.producerId || null, firstIndex: Number(tag.firstIndex) || 0, plane: true };
+            startedAt: Number(tag.startedAt) || Date.now(), producerId: tag.producerId || null, firstIndex: Number(tag.firstIndex) || 0,
+            segmentSec: segSecOf(tag.segmentSec), plane: true };
         _capturing.set(id, entry);
         _follow(id, entry);
         proc.release();   // watched now: an end heard during the adoption reaches _follow's listeners (client.js)
@@ -541,7 +552,8 @@ function stopAllCaptures() {
  * List finished segments awaiting transcription, oldest first.
  * The most recent file is skipped — ffmpeg is still writing to it.
  * Each entry carries the absolute offset (seconds into the stream) its audio starts at,
- * derived from the segment index, so timeline timestamps stay correct.
+ * derived from the segment index and its run's segment length, so timeline timestamps stay correct, and that length
+ * (segmentSec): a capture restarted with another length numbers on, and its older segments keep theirs.
  */
 function pendingSegments(streamId, { includeLast = false } = {}) {
     const dir = spoolDir(streamId);
@@ -558,23 +570,26 @@ function pendingSegments(streamId, { includeLast = false } = {}) {
     for (let i = 0; i < overflow; i++) {
         try { fs.unlinkSync(path.join(dir, ready[i])); } catch { /* */ }
     }
-    if (overflow) console.warn(`[AI-Hear] stream ${streamId}: transcriber ${overflow * SEGMENT_SEC}s behind — dropped ${overflow} oldest segment(s)`);
     const cur = _capturing.get(streamId) || {};
+    if (overflow) console.warn(`[AI-Hear] stream ${streamId}: transcriber ${overflow * segSecOf(cur.segmentSec)}s behind — dropped ${overflow} oldest segment(s)`);
     const startedAt = cur.startedAt || null;
     const firstIndex = cur.firstIndex || 0;
+    const curSec = segSecOf(cur.segmentSec);
     const runs = _runs.get(streamId) || [];
     return ready.slice(overflow).map(name => {
         const index = parseInt(name.slice(4, 10), 10);
         let run = null;
         for (const r of runs) if (r.firstIndex <= index) run = r;
+        const segmentSec = run ? segSecOf(run.segSec) : index >= firstIndex ? curSec : SEGMENT_SEC;
         return {
             name,
             path: path.join(dir, name),
             index,
-            offsetSec: run ? Math.round((run.baseSec + (index - run.firstIndex) * SEGMENT_SEC) * 10) / 10 : index * SEGMENT_SEC,
+            offsetSec: run ? Math.round((run.baseSec + (index - run.firstIndex) * segmentSec) * 10) / 10 : index * segmentSec,
+            segmentSec,
             // Wall-clock instant this segment's audio ENDED, so the job can report how far
-            // behind live the transcript actually is.
-            endedAtMs: startedAt && index >= firstIndex ? startedAt + (index - firstIndex + 1) * SEGMENT_SEC * 1000 : null,
+            // behind live the transcript actually is. Only the running capture's own segments know it.
+            endedAtMs: startedAt && index >= firstIndex ? startedAt + (index - firstIndex + 1) * curSec * 1000 : null,
         };
     });
 }
@@ -614,6 +629,6 @@ function purgeSpool(streamId) {
 module.exports = {
     captureAudioChunk,
     startContinuousCapture, stopContinuousCapture, stopAllCaptures, isCapturing,
-    pendingSegments, hasPendingAudio, discardSegment, purgeSpool, spoolDir, spooledStreamIds,
-    SEGMENT_SEC, _noteRun: noteRun, _prepareOpenreSource, adoptPlaneCaptures,
+    pendingSegments, hasPendingAudio, discardSegment, purgeSpool, spoolDir, spooledStreamIds, captureSegmentSec,
+    SEGMENT_SEC, CAPTION_SEGMENT_SEC, _noteRun: noteRun, _prepareOpenreSource, adoptPlaneCaptures,
 };
