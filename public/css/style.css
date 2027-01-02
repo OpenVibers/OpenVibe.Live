@@ -7850,6 +7850,14 @@ html[data-ov-motion=off] body.fabs-tucked .floating-chat-fab,html[data-ov-motion
     .chat-sidebar.mobile-chat-open {
         transform: translateX(0);
     }
+    /* The tall side panel sits above the app bar just as the upright sheet does.
+       Short sideways channel pages retain their full-height treatment. */
+    @media (height > 540px) {
+        .chat-sidebar {
+            bottom: var(--ovnav-appbar-h, 0px);
+            height: calc(100vh - var(--navbar-h) - var(--ovnav-appbar-h, 0px));
+        }
+    }
 }
 @media (max-width: 1180px) and (orientation: portrait) {
     .chat-sidebar {
