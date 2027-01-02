@@ -6,6 +6,9 @@
 const assert = require('assert');
 const http = require('http');
 const { EventEmitter } = require('events');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
 const WebSocket = require('ws');
 
 process.env.OPENRE_URL = '';
@@ -119,6 +122,26 @@ const cue = (text, t0, t1, extra = {}) => ({ text, final: true, engine: 'server'
         await r.tick(20000);
         assert.deepStrictEqual(r.sent, [], 'a line that had no session is not sent later');
 
+        // attach-after-miss: the session is found after the first line (the feed attaches a moment later). The miss
+        // is not kept: the lines said once the session is there go out, the one that waited for the miss does not.
+        let attached = null;
+        r = rig({ session: () => attached });
+        out.take(17, cue('before the feed', 0, 1000), { owner: 19 });
+        await r.tick(out.BATCH_MS);
+        assert.deepStrictEqual(r.sent, [], 'no session yet, nothing sent');
+        attached = 'ses_d';
+        out.take(17, cue('refreshed', 1000, 2000), { owner: 19 });
+        await r.tick(out.BATCH_MS);                                   // flushes 1,000 ms after the miss
+        r.t += 9999 - 2 * out.BATCH_MS;
+        out.take(17, cue('just after', 2000, 3000), { owner: 19 });
+        await r.tick(out.BATCH_MS);                                   // flushes 9,999 ms after the miss
+        assert.deepStrictEqual(r.sent.map((x) => [x.sessionId, x.lines.map((l) => l.text)]), [['ses_d', ['refreshed']], ['ses_d', ['just after']]],
+            'the lines after the session attached are sent, the one before it is not');
+        // And a stream that never gets a session still sends nothing, however often it is looked up.
+        r = rig({ session: null });
+        for (let i = 0; i < 5; i++) { out.take(18, cue(`alone ${i}`, i * 1000, i * 1000 + 500), { owner: 20 }); await r.tick(out.BATCH_MS); }
+        assert.deepStrictEqual(r.sent, [], 'no session, nothing sent, ever');
+
         // The switch turned off while lines wait: they are not sent.
         r = rig();
         out.take(8, cue('switched off', 0, 1000), { owner: 9 });
@@ -189,6 +212,53 @@ const cue = (text, t0, t1, extra = {}) => ({ text, final: true, engine: 'server'
         server.handleMessage(studio, { type: 'caption-segment-stop' });
         assert.strictEqual(out._streams.has(String(STREAM)), false, 'captions off in the studio drops the stream');
         server.clients.delete(studio); server.clients.delete(viewer); server.rooms.delete(STREAM);
+
+        // browser-off-before-flush: the studio's own caption session (public/js/live-captions.js) on browser voices,
+        // over the broadcast socket. A final line relayed, then Off before the batch goes: the stop reaches the server
+        // and nothing goes to OpenRestream. Left on, the same line goes once.
+        {
+            const src = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'live-captions.js'), 'utf8');
+            const ctx = vm.createContext({ console, setTimeout, clearTimeout, Date, Math, JSON, Float32Array, Int16Array, ArrayBuffer, Uint8Array, Error, Promise, Map, Set });
+            vm.runInContext(src, ctx);
+            const api = ctx.OpenVibeLiveCaptions;
+            const recs = [];
+            class FakeRec { constructor() { recs.push(this); } start() {} stop() {} }
+            const voice = (text) => { const res = [{ transcript: text }]; res.isFinal = true; recs[recs.length - 1].onresult({ resultIndex: 0, results: [res] }); };
+            const BSTREAM = 525252;
+            const broom = { streamId: BSTREAM, viewers: new Set(), broadcaster: null };
+            server.rooms.set(BSTREAM, broom);
+            const bstudio = fakeSocket();
+            const follower = fakeSocket();
+            broom.broadcaster = bstudio;
+            server.clients.set(bstudio, { user: { id: 21 }, streamId: BSTREAM, role: 'broadcaster', peerId: 'p-bs' });
+            server.clients.set(follower, { user: null, streamId: BSTREAM, role: 'viewer', peerId: 'p-bf' });
+            broom.viewers.add(follower);
+            // What the studio wires: a transport bound to the stream, final browser lines sent as caption-cue-out.
+            const transport = { isOpen: () => true, sendSegment: () => true, onCue: () => () => {},
+                sendStop() { server.handleMessage(bstudio, { type: 'caption-segment-stop' }); return true; } };
+            const startSession = async () => {
+                const session = api.createSession({ engineId: 'webspeech', caps: { speechRecognition: true }, SpeechRecognition: FakeRec, optIn: true, transport,
+                    onCue: (c) => { if (c && c.final && c.engine !== 'server') server.handleMessage(bstudio, { type: 'caption-cue-out', cue: c }); } });
+                assert.strictEqual(await session.start(), 'webspeech');
+                return session;
+            };
+            r = rig();
+            let session = await startSession();
+            voice('first');
+            assert.deepStrictEqual(follower.sent.filter((m) => m.type === 'caption-cue').map((m) => m.text), ['first'], 'the viewer got the line');
+            session.stop();                                       // Off before the 1 s batch
+            await r.tick(out.BATCH_MS * 3);
+            assert.deepStrictEqual(r.sent, [], 'browser voices off before the batch: nothing goes to OpenRestream');
+            assert.strictEqual(out._streams.has(String(BSTREAM)), false, 'the stop reached the server');
+
+            r = rig();
+            session = await startSession();
+            voice('first');
+            await r.tick(out.BATCH_MS * 3);
+            assert.deepStrictEqual(r.sent.map((x) => x.lines.map((l) => l.text)), [['first']], 'left on, the line goes once');
+            session.stop();
+            server.clients.delete(bstudio); server.clients.delete(follower); server.rooms.delete(BSTREAM);
+        }
 
         // The real client: PUT /api/v1/sessions/:id/captions as the streamer, and a slow answer ends at its deadline.
         out._hooks(null);

@@ -99,7 +99,9 @@ function schedule(id, s, ms) {
 }
 
 /** The session, the person's subject and the channel's language for a stream, looked up at most every LOOKUP_MS and
- *  again after a failure; a new broadcaster (take) or captions off (stop) start from nothing. */
+ *  again after a failure; a new broadcaster (take) or captions off (stop) start from nothing. A miss (no session or no
+ *  subject yet) is not kept: the session is often found a moment after the first line (the feed attaches after the
+ *  captions start), and the lines said after that must go (the ones that waited for the miss are dropped). */
 async function lookup(id, s) {
     if (s.looked && now() - s.looked.at < LOOKUP_MS) return s.looked;
     const [sessionId, subject, lang] = await Promise.all([
@@ -107,8 +109,9 @@ async function lookup(id, s) {
         Promise.resolve(s.owner ? subjectOf(s.owner) : null).catch(() => null),
         Promise.resolve(s.owner ? languageOf(s.owner) : null).catch(() => null),
     ]);
-    s.looked = { at: now(), sessionId: sessionId || null, subject: subject || null, lang: typeof lang === 'string' && CUE_LANG.test(lang) ? lang : null };
-    return s.looked;
+    const looked = { at: now(), sessionId: sessionId || null, subject: subject || null, lang: typeof lang === 'string' && CUE_LANG.test(lang) ? lang : null };
+    s.looked = looked.sessionId && looked.subject ? looked : null;
+    return looked;
 }
 
 function note(id, s, what) {

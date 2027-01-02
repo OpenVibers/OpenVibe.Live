@@ -383,7 +383,15 @@
             stop() {
                 gen++;
                 if (capture) { try { capture.stop(); } catch { /* already gone */ } capture = null; }
+                const running = startedId;
                 if (handle) { try { handle.stop(); } catch { /* already gone */ } handle = null; }
+                // Off means off for the browser engines too (captions out, 01-02): their final lines went to the
+                // server one by one, and the server holds them a moment before sending them on to the stream's other
+                // places (server/openre/captions-out.js); the stop tells it to drop what waits. The server engine's
+                // own stop already sends it. The transport is the one bound to the stream this session started on.
+                if (running && running !== 'server' && o.transport && typeof o.transport.sendStop === 'function') {
+                    try { o.transport.sendStop(); } catch { /* socket gone: its close drops them */ }
+                }
                 startedId = null;
             },
         };

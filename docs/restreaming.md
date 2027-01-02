@@ -449,14 +449,17 @@ video, YouTube's caption address by HTTP; OpenRestream's docs/captions.md).
 - **When:** lines wait up to a second and go 20 at a time, one request per stream at a time. A request that fails or
   takes more than 3 seconds is not sent again, and the stream waits 5 seconds before the next one.
 - **Nothing is sent** for a stream without an OpenRestream session (the feed Live hands over, or OBS through
-  OpenRestream), or while the streamer has captions off in the studio: switching them off drops what waits.
+  OpenRestream), or while the streamer has captions off in the studio: switching them off drops what waits, with any
+  engine (the studio sends the stop for browser voices and on-device captions too). A stream found without a session
+  is looked up again at its next line, so lines said once the session is there go out.
 - **Never in the way:** the viewers get each line before it is queued, and a slow or failing OpenRestream never
   touches the stream or Live's own captions. The words are never logged; a failure logs its status once.
 - **Grant:** Live's client needs `openre.session.captions` on audience `openvibe.openre` in Network's registry. It is
   asked for here, not added by this change: without it OpenRestream answers 403 and only the log says so.
 
-Tests: `test/captions-out.test.js` (the batches, the times and languages, no session, captions off, a failure, a
-hanging OpenRestream under the broadcast socket, and the real client against a fake OpenRestream).
+Tests: `test/captions-out.test.js` (the batches, the times and languages, no session, a session found after a miss,
+captions off, browser voices switched off before their batch, a failure, a hanging OpenRestream under the broadcast
+socket, and the real client against a fake OpenRestream).
 
 ## Tests
 
