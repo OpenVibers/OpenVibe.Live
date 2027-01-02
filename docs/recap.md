@@ -16,7 +16,10 @@ Every stream that ran at least 8 minutes gets a report a couple of minutes after
   list of reports shows Everyone ones plus the streamer's own. The answer carries `mine` and the audience
   as this read decided it, and the report page shows the streamer **Who sees it** with the same Share sheet
   (kind `rundown-episode`) that changes it, and a reader let in by link or by name a chip saying who may see
-  it; the streamer's first read registers the share row, as the episode page does.
+  it; the streamer's first read registers the share row, as the episode page does. The streamer's answer
+  is `private, no-store` even for an Everyone report (only a stranger's copy of one is cached, 120 s); after
+  the sheet saves, the page reads the report again past the browser's copy, and only the latest of those
+  reads draws, so two quick saves end on the second one's audience.
 - Announced in the channel's chat room when it lands. Stored in `stream_recaps` (one JSON row per
   stream). Owner/admin can rebuild it (`POST /api/recap/:id/regenerate`).
 - Crawlable: `/recap/:id` gets OG/Twitter meta + Article JSON-LD (`server/seo/pages.js`), so a

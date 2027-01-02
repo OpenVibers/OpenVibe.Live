@@ -128,16 +128,23 @@
         try { document.title = `${w.headline || s.title} — ${u.display_name}'s stream report | OpenVibe.Live`; } catch { /* */ }
     }
 
-    window.loadRecapPage = async function (id) {
+    // Only the latest read draws: two saves in the Share sheet start two reads, and the first one answering last
+    // must not put the older audience back (review of a1b7ec59, C2).
+    let loadSeq = 0;
+    window.loadRecapPage = async function (id, opts = {}) {
         const root = document.getElementById('recap-root');
         if (!root) return;
+        const seq = ++loadSeq;
         root.innerHTML = '<div class="loading-spinner"><span class="ov-mark" data-state="busy" data-size="32" aria-hidden="true"></span></div>';
         let data = null;
-        try { data = await api(`/recap/${encodeURIComponent(id)}`); } catch (e) {
+        // After a change the browser's copy is old by definition: read past it (and replace it).
+        try { data = await api(`/recap/${encodeURIComponent(id)}`, opts.fresh ? { cache: 'reload' } : {}); } catch (e) {
+            if (seq !== loadSeq) return;
             const live = e && /live/i.test(e.message || '');
             root.innerHTML = `<div class="empty-state"><i class="fa-solid ${live ? 'fa-tower-broadcast' : 'fa-clipboard-list'} fa-3x"></i><p>${live ? 'This stream is still live — the report lands a couple of minutes after it ends.' : 'No report for this stream.'}</p><p class="muted">${esc((e && e.message) || '')}</p><a class="btn btn-outline" ${go('/')}>Back home</a></div>`;
             return;
         }
+        if (seq !== loadSeq) return;
         if (!data || !data.recap) { root.innerHTML = '<div class="empty-state"><p>No report for this stream.</p></div>'; return; }
         render(root, data, id);
     };
@@ -147,6 +154,6 @@
         const d = e.detail || {};
         if (d.kind !== 'rundown-episode') return;
         const m = /^\/recap\/(\d+)$/.exec(location.pathname);
-        if (m) window.loadRecapPage(m[1]);
+        if (m) window.loadRecapPage(m[1], { fresh: true });
     });
 })();

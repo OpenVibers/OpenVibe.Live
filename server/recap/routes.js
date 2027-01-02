@@ -421,7 +421,9 @@ router.get('/:streamId', optionalAuth, async (req, res) => {
                     if (subject) await sharing.register(reportId, subject, own);
                 }
             }
-            res.set('Cache-Control', everyone && complete && pictureShared ? 'public, max-age=120' : 'private, no-store');
+            // The streamer's answer is theirs alone (mine, the registered row, their Share sheet): never kept by any cache,
+            // or a browser that holds it shows the old audience after the sheet changes it (review of a1b7ec59, C1).
+            res.set('Cache-Control', everyone && complete && pictureShared && !owner ? 'public, max-age=120' : 'private, no-store');
             return res.json({ recap: r, more, mine: owner, audience: eff.audience,
                 audience_chip: eff.audience === 'public' ? null : visibility.label(eff.audience, eff.member_count),
                 following_vod: !!eff.following_vod, following_vod_label: eff.following_vod ? visibility.mediaWord(eff.vod) : null });

@@ -62,9 +62,14 @@ const db = require('../server/db/database');
     await db.run('INSERT INTO stream_recaps (stream_id, user_id, json) VALUES (?, ?, ?)',
         [bareId, owner, JSON.stringify({ write: { headline: 'Bare headline' } })]);
 
+    // A report for Everyone: a stranger's copy may be kept by caches, the streamer's never (review of a1b7ec59, C1).
+    const publicId = await mkStream('Public one');
+    await visibility.noteVodVisibility(publicId, 'public');
+
     require('../server/media-client').listVods = async () => ({ vods: [
         { id: peopleId + 9000, user_id: owner, stream_id: peopleId, visibility: 'public', status: 'ready' },
         { id: bareId + 9000, user_id: owner, stream_id: bareId, visibility: 'public', status: 'ready' },
+        { id: publicId + 9000, user_id: owner, stream_id: publicId, visibility: 'public', status: 'ready' },
     ] });
 
     const app = express();
@@ -75,7 +80,7 @@ const db = require('../server/db/database');
     const base = `http://127.0.0.1:${server.address().port}`;
     const get = async (id, userId) => {
         const res = await fetch(`${base}/api/recap/${id}`, userId ? { headers: { 'x-test-user': String(userId) } } : {});
-        return { status: res.status, body: await res.json().catch(() => ({})) };
+        return { status: res.status, cache: res.headers.get('cache-control'), body: await res.json().catch(() => ({})) };
     };
     try {
         const own = await get(peopleId, owner);
@@ -104,6 +109,27 @@ const db = require('../server/db/database');
         const described = await sharing.describe({ kind: 'rundown-episode', id: bareId });
         assert.strictEqual(described.title, 'Bare headline', 'the sheet describes the report when there is no episode');
         assert.ok(String(described.link).endsWith(`/recap/${bareId}`), 'and links to the report page');
+
+        // recap-owner-sees-audience::public-to-private. The streamer opens a public report, then saves Only me: their
+        // first answer was personal (mine) and no cache may hold it, so the read after the change says Only me.
+        const pubOwn = await get(publicId, owner);
+        assert.strictEqual(pubOwn.status, 200, 'the streamer reads their public report');
+        assert.strictEqual(pubOwn.body.mine, true, 'theirs');
+        assert.strictEqual(pubOwn.body.audience, 'public', 'for Everyone');
+        assert.strictEqual(pubOwn.cache, 'private, no-store', 'the streamer\'s answer is never cached, public report or not');
+        const pubAnon = await get(publicId, null);
+        assert.strictEqual(pubAnon.status, 200, 'a stranger reads the public report');
+        assert.strictEqual(pubAnon.body.mine, false, 'not theirs');
+        assert.strictEqual(pubAnon.body.audience, 'public', 'unchanged public: Everyone');
+        assert.strictEqual(pubAnon.cache, 'public, max-age=120', 'and a stranger\'s copy of it may still be kept');
+        const pubOther = await get(publicId, other);
+        assert.strictEqual(pubOther.cache, 'public, max-age=120', 'another signed-in reader\'s answer is the stranger\'s one');
+        await db.run("UPDATE shares SET audience = 'private' WHERE service = 'live' AND kind = 'rundown-episode' AND resource_id = ?", [String(publicId)]);
+        const afterOwn = await get(publicId, owner);
+        assert.strictEqual(afterOwn.body.audience, 'private', 'after the change the streamer reads Only me');
+        assert.strictEqual(afterOwn.body.audience_chip, 'Only me', 'in plain words');
+        assert.strictEqual(afterOwn.cache, 'private, no-store', 'still never cached');
+        assert.strictEqual((await get(publicId, null)).status, 404, 'and a stranger no longer reads it');
     } finally {
         server.close();
     }
@@ -126,7 +152,7 @@ const db = require('../server/db/database');
         },
         more: [], ...extra,
     });
-    const renderWith = async (data) => {
+    const pageWith = (apiFn) => {
         const root = { innerHTML: '', querySelector: () => null };
         const listeners = {};
         const sandbox = {
@@ -137,7 +163,7 @@ const db = require('../server/db/database');
                 addEventListener: (name, fn) => { listeners[name] = fn; },
             },
             currentUser: null,
-            api: async () => data,
+            api: apiFn,
             handleLinkClick: () => false,
             videoHref: () => '/vod/1',
             timeAgo: () => '1 day ago',
@@ -150,8 +176,13 @@ const db = require('../server/db/database');
         sandbox.esc = sandbox.__esc;
         vm.runInContext(recapJs, sandbox);
         assert.strictEqual(typeof sandbox.loadRecapPage, 'function', 'recap.js loads');
-        await sandbox.loadRecapPage('41');
-        return root.innerHTML;
+        assert.strictEqual(typeof listeners['ov-share:change'], 'function', 'recap.js listens for Share sheet changes');
+        return { root, sandbox, change: (detail) => listeners['ov-share:change']({ detail }) };
+    };
+    const renderWith = async (data) => {
+        const page = pageWith(async () => data);
+        await page.sandbox.loadRecapPage('41');
+        return page.root.innerHTML;
     };
 
     const mineHtml = await renderWith(FIXTURE({ mine: true, audience: 'private', audience_chip: 'Only me' }));
@@ -168,6 +199,61 @@ const db = require('../server/db/database');
 
     const publicHtml = await renderWith(FIXTURE({ mine: false, audience: 'public', audience_chip: null }));
     assert.doesNotMatch(publicHtml, /recap-aud-chip|recap-own/, 'Everyone needs neither chip nor box');
+
+    // recap-owner-sees-audience::public-to-private, the page's half: after the sheet saves, the report is read past
+    // the browser's copy (which said Everyone) and the box says the new setting.
+    {
+        const calls = [];
+        let answer = FIXTURE({ mine: true, audience: 'public', audience_chip: null });
+        const page = pageWith(async (url, opts) => { calls.push({ url, opts: opts || {} }); return answer; });
+        await page.sandbox.loadRecapPage('41');
+        assert.match(page.root.innerHTML, /Who sees it: <b>Everyone<\/b>/, 'the streamer first sees Everyone');
+        assert.notStrictEqual(calls[0].opts.cache, 'reload', 'a plain visit may use the browser\'s copy');
+        answer = FIXTURE({ mine: true, audience: 'private', audience_chip: 'Only me' });
+        page.change({ kind: 'rundown-episode', id: 41, state: { audience: 'private' } });
+        await new Promise((ok) => setImmediate(ok));
+        assert.strictEqual(calls.length, 2, 'the change reads the report again');
+        assert.strictEqual(calls[1].url, '/recap/41', 'this report');
+        assert.strictEqual(calls[1].opts.cache, 'reload', 'past the browser\'s copy');
+        assert.match(page.root.innerHTML, /Who sees it: <b>Only me<\/b>/, 'and says Only me');
+        page.change({ kind: 'vod', id: 41 });
+        await new Promise((ok) => setImmediate(ok));
+        assert.strictEqual(calls.length, 2, 'another kind\'s change does not re-read the report');
+    }
+
+    // recap-owner-sees-audience::latest-save. Two saves (link, then people) start two reads; the first one answers
+    // last, and must not put "Anyone with the link" back over "Specific people" (review of a1b7ec59, C2).
+    const twoSaves = async ({ firstFails }) => {
+        const pending = [];
+        const page = pageWith((url, opts) => new Promise((ok, fail) => pending.push({ ok, fail, opts })));
+        page.change({ kind: 'rundown-episode', id: 41, state: { audience: 'link' } });
+        page.change({ kind: 'rundown-episode', id: 41, state: { audience: 'people' } });
+        assert.strictEqual(pending.length, 2, 'each save reads the report');
+        pending[1].ok(FIXTURE({ mine: true, audience: 'people', audience_chip: 'Specific people' }));
+        await new Promise((ok) => setImmediate(ok));
+        assert.match(page.root.innerHTML, /Who sees it: <b>Specific people<\/b>/, 'the latest save answers first');
+        if (firstFails) pending[0].fail({ status: 503, message: 'try again' });
+        else pending[0].ok(FIXTURE({ mine: true, audience: 'link', audience_chip: 'Anyone with the link' }));
+        await new Promise((ok) => setImmediate(ok));
+        return page.root.innerHTML;
+    };
+    const late = await twoSaves({ firstFails: false });
+    assert.match(late, /Who sees it: <b>Specific people<\/b>/, 'the older read answering last changes nothing');
+    assert.doesNotMatch(late, /Anyone with the link/, 'the older audience is not put back');
+    const lateError = await twoSaves({ firstFails: true });
+    assert.match(lateError, /Who sees it: <b>Specific people<\/b>/, 'nor does the older read failing last');
+    assert.doesNotMatch(lateError, /No report for this stream/, 'no error is drawn over the latest answer');
+    {
+        // In order: link, then people, each answering before the next save: people.
+        const page = pageWith(async () => FIXTURE({ mine: true, audience: 'link', audience_chip: 'Anyone with the link' }));
+        page.change({ kind: 'rundown-episode', id: 41 });
+        await new Promise((ok) => setImmediate(ok));
+        assert.match(page.root.innerHTML, /Anyone with the link/, 'link first');
+        page.sandbox.api = async () => FIXTURE({ mine: true, audience: 'people', audience_chip: 'Specific people' });
+        page.change({ kind: 'rundown-episode', id: 41 });
+        await new Promise((ok) => setImmediate(ok));
+        assert.match(page.root.innerHTML, /Who sees it: <b>Specific people<\/b>/, 'in order: people');
+    }
 
     console.log('recap owner audience: the report answer names its audience, the owner\'s read registers the share row, and the page shows the box or the chip');
     process.exit(0);
