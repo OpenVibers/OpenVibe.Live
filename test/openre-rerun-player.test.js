@@ -37,6 +37,7 @@ function watch(port, path) {
     const d = db.getDb();
     await d.prepare("INSERT INTO users (id, username, display_name, password_hash) OVERRIDING SYSTEM VALUE VALUES (821, 'rewinder', 'Rewinder', 'x')").run();
     await d.prepare("INSERT INTO users (id, username, display_name, password_hash) OVERRIDING SYSTEM VALUE VALUES (822, 'grownup', 'Grown Up', 'x')").run();
+    await db.ensureChannel(821); // the channel the status check reads
     const slotOf = async (user, n) => {
         const id = Number((await db.createManagedStream({ user_id: user, title: 'Main', protocol: 'rtmp', streaming_method: 'obs', stream_key: String(n).repeat(32) })).lastInsertRowid);
         await db.run(`UPDATE managed_streams SET ingest_authority = 'openre', openre_stream_id = 'std_01J000000000000000000000${n}P' WHERE id = ?`, [id]);
@@ -74,14 +75,22 @@ function watch(port, path) {
 
     const app = require('express')();
     app.get('/api/streams/channel/:username/rerun.flv', player.route);
+    // The offline channel page's status check, as it is served (server/streaming/routes.js).
+    app.use('/api/streams', require('../server/streaming/routes'));
     const site = http.createServer(app);
     const port = await listen(site);
     const url = '/api/streams/channel/rewinder/rerun.flv';
+    const ask = async () => {
+        const r = await fetch(`http://127.0.0.1:${port}/api/streams/channel/rewinder/live`);
+        assert.strictEqual(r.status, 200, 'the status check answers');
+        return await r.json();
+    };
 
     try {
         // Off: no player, no row, nothing listed.
         assert.strictEqual((await watch(port, url)).status, 404, 'LIVE_RERUNS off: no rerun to play');
         assert.deepStrictEqual(await reruns.onALoop(), []);
+        assert.ok(!('rerun' in await ask()), 'off: the status check says nothing about a rerun');
         console.log('  ✓ off: the player answers 404 and no channel is on a loop');
 
         process.env.LIVE_RERUNS = '1';
@@ -90,7 +99,7 @@ function watch(port, path) {
         assert.strictEqual((await apply(event('started', 2, 1, adultSlot, { rerun: true }))).outcome, 'rerun');
 
         // What OpenRestream says about the rerun (the 30 s reconcile): the recording's day and its picture.
-        client.getSession = async (id) => ({ id, state: 'live', revision: 1, rerun: true,
+        const firstAnswer = client.getSession = async (id) => ({ id, state: 'live', revision: 1, rerun: true,
             thumbnail_url: id === SES(1) ? 'https://media.example/t/1.webp' : null, media_info: { source: 'rerun', recorded_at: Date.parse('2026-12-20T18:00:00Z') } });
         assert.strictEqual(await reruns.reconcile(), 0);
 
@@ -107,6 +116,22 @@ function watch(port, path) {
         assert.strictEqual(status.rerun_viewers, 2, 'the operator sees rerun viewers apart');
         assert.strictEqual(status.reruns.find((r) => r.session_id === SES(1)).viewers, 2);
         console.log('  ✓ the channel\'s player streams the rerun; its viewers are counted apart, with the recording\'s day');
+
+        // The offline page's status check says the rerun plays, so an open page starts it without a reload; when the
+        // next recording starts, OpenRestream names it and its day (media_info, ISO) and the check says that day.
+        const asked = await ask();
+        assert.deepStrictEqual(asked.streams, [], 'a rerun is never a stream');
+        assert.deepStrictEqual({ rerun: asked.rerun.rerun, day: asked.rerun.recorded_at, viewers: asked.rerun.viewers },
+            { rerun: true, day: '2026-12-20T18:00:00.000Z', viewers: 2 });
+        assert.ok(!('session_id' in asked.rerun), 'it names no OpenRestream session');
+        client.getSession = async (id) => ({ id, state: 'live', revision: 1, rerun: true,
+            media_info: { source: 'rerun', recording_id: 'rec_old', recorded_at: '2026-12-12T19:00:00.000Z' } });
+        await reruns.reconcile();
+        assert.strictEqual((await ask()).rerun.recorded_at, '2026-12-12T19:00:00.000Z', 'the day of the recording that plays now');
+        client.getSession = firstAnswer; // round again: the first recording plays
+        await reruns.reconcile();
+        assert.strictEqual((await ask()).rerun.recorded_at, '2026-12-20T18:00:00.000Z', 'and the first day again when the list loops');
+        console.log('  ✓ the offline status check says the rerun plays, with the day of the recording that plays now');
 
         // A second slot of the same channel on a loop too: still one card for the channel.
         const second = await slotOf(821, 3);
@@ -142,6 +167,8 @@ function watch(port, path) {
         assert.strictEqual(player.viewers(SES(1)), 0, 'the rerun has no viewers left');
         assert.strictEqual((await watch(port, url)).status, 404, 'no rerun to play while the streamer is live');
         assert.deepStrictEqual(await reruns.onALoop(), [], 'a live channel is not on a loop');
+        const live = await ask();
+        assert.ok(!('rerun' in live) && live.streams.length === 1, 'the status check: their stream, no rerun, so an open page drops it');
         console.log('  ✓ a real stream takes over: the rerun\'s feeds end at the next check and the player answers 404');
     } finally {
         client.playback = realPlayback;

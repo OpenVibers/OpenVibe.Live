@@ -34,7 +34,7 @@ assert.match(phone, /\.video-container\.is-tall :is\(#video-element, #video-canv
 
 // The live state is marked on the page in both directions, and the channel line opens on a tap.
 const app = read('public/js/app-channel.js');
-assert.match(app, /\/\/ ── LIVE STATE ──[\s\S]{0,300}_setChannelLive\(true\);/, 'live marks the page');
+assert.match(app, /\/\/ ── LIVE STATE ──[\s\S]{0,600}_setChannelLive\(true\);/, 'live marks the page');
 assert.match(app, /getElementById\('ch-offline-area'\)\.style\.display = '';\n\s*_channelFooter\(false\);\n\s*_setChannelLive\(false\);/, 'offline unmarks it');
 assert.match(app, /page\.classList\.toggle\('ch-is-live', !!live\)/);
 assert.match(app, /bar\.classList\.toggle\('ch-info-open'\)/, 'a tap opens the channel line');

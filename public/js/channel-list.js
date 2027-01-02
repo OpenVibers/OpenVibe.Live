@@ -8,6 +8,7 @@
     'use strict';
     const page = document.getElementById('page-channel-list');
     if (!page) return;
+    if (typeof activatePrintedPasteCounts === 'function') activatePrintedPasteCounts(page);
     const btn = page.querySelector('.ch-list-follow[data-follow]');
     if (btn) {
         const name = encodeURIComponent(btn.getAttribute('data-follow'));

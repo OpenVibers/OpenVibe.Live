@@ -24,7 +24,7 @@ const renderCode = [
     "function _stopOfflineCycler(){}; function _avatarInner(){return 'S';}; function scrollChat(){};",
     "function _fillOfflineExplore(){document.getElementById('ch-offline-explore').innerHTML='<div class=\"off-cyc\"><div class=\"off-cyc-head\"><span class=\"off-cyc-title\">Most watched</span></div><div class=\"off-cyc-body\"><div>Sample recording</div><div>Sample clip</div></div></div>';}",
     extract(channel, '_lastLive'), extract(channel, '_renderOfflineScreen'), extract(channel, 'toggleChannelChat'),
-    extract(chat, 'toggleMobileChat'), extract(chat, 'setUnreadBadge'),
+    extract(chat, '_setChatPoppedOut'), extract(chat, 'toggleMobileChat'), extract(chat, 'setUnreadBadge'),
     "const t = document.getElementById('t').content, p = document.getElementById('page-channel');",
     "p.append(t.querySelector('#ch-live-area'), t.querySelector('#ch-chat-reopen'), t.querySelector('#mobile-chat-toggle'), t.querySelector('#ch-offline-area'));",
     "document.getElementById('ch-live-area').replaceChildren();",

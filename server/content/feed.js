@@ -210,7 +210,7 @@ async function pasteItem(p, { ai }) {
         image_url: shot ? (media.publicUrl(p.screenshot_url) || null) : null,
         excerpt: text ? (shot || ai ? clean(text, 260) : String(text).slice(0, 600)) : null,
         nsfw: !!p.is_nsfw,
-        channel, ai,
+        channel, ai, _trainSubject: ai ? channel?.subject_id : (p.subject_id || p.owner_subject || null),
         ai_label: ai ? (meta.live ? 'Caught live' : 'AI moment') : null,
         moment_href: ai && typeof meta.vod_link === 'string' && VOD_LINK_RE.test(meta.vod_link) ? meta.vod_link : null,
     };
@@ -479,7 +479,9 @@ async function page(feed, query = {}) {
         if (status[name] !== 'ok' && status[name] !== 'unavailable') { failed.push(name); more = true; }
     }
     const next = more ? encodeCursor({ k: q.key, o: offsets, s: q.since || undefined, f: failed.length ? failed : undefined }) : null;
+    const training = require('../auth/ai-training-lists');
     return {
+        [training.TRAIN_SUBJECTS]: training.feedSubjects(items),
         feed: q.feed, type: q.type, sort: q.sort, window: q.window,
         items: items.map(publicFeedItem),
         next,
