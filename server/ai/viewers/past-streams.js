@@ -25,10 +25,9 @@ const MAX_DIGEST = 240;
 const PERSONA_MEMORY_LIMIT = 700;
 const SOURCE_SCAN = 12;
 const VERIFY_BUDGET_MS = 3000;
-// The most past streams one saved memory may cite. The fold asks Media about each one (six at a time, see
-// lookups.publicPartsForStreams) inside VERIFY_BUDGET_MS, so 12 is two rounds. A memory is never trimmed to fit: the
-// fold starts it over from the current streams instead (fold.js), so every source its words came from stays listed and
-// a withdrawn one still clears it. A memory saved with more (before this cap) is not sent until a fold replaces it.
+// The maximum saved sources one fold can ask Media about across all memories, and the most one memory may cite.
+// Media checks six at a time (lookups.publicPartsForStreams) inside VERIFY_BUDGET_MS, so 12 is two rounds.
+// A memory is never trimmed to fit: the fold starts it over instead (fold.js), so no old words outlive their provenance.
 const MAX_SOURCES = 12;
 
 function clip(value, max) {

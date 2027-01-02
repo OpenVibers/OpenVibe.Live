@@ -1,12 +1,9 @@
 'use strict';
 /**
- * AI viewers: the 12-source cap is per memory, but one fold checks every saved memory's sources with Media in one
- * budget (3 s, six requests at a time), in the database's row order (oldest streams first). A quiet bot keeping 12
- * old sources used the whole budget while Media was slow, so the active bot's recent sources came back "not known"
- * on every fold and its memory never updated: the stall the cap was meant to end. Now the memories this fold sends
- * (the channel's and the bots with lines) are asked about first, at most MAX_SOURCES in all; the rest are asked
- * after. A memory to send that did not fit and could not be settled starts over instead of waiting forever. A quiet
- * bot's sources are still checked with Media, and a withdrawal Media reports still clears its memory.
+ * AI viewers: a fold checks at most MAX_SOURCES distinct saved sources with Media, prioritizing the channel and
+ * bots with lines so quiet bots cannot stall them. An omitted memory starts over even if quiet or not replaced.
+ * Quiet memories that fit are still checked with Media; positive withdrawals and the final local recheck still
+ * clear every affected memory.
  */
 const assert = require('assert');
 
@@ -63,7 +60,7 @@ const assert = require('assert');
     }, { provider: null });
     try {
         // 1. A quiet bot (first in the roster) keeps 12 old sources; the active bot cites two recent ones.
-        const quiet = await makeBot('quiet_old', 'Quiet old memory.', range(1, 12));
+        let quiet = await makeBot('quiet_old', 'Quiet old memory.', range(1, 12));
         const active = await makeBot('active_now', 'Active memory.', range(17, 18));
         delayMs = 1100;
         reply = { memories: [{ bot: 'active_now', memory: 'Active, updated.' }], channel_memory: '' };
@@ -73,7 +70,8 @@ const assert = require('assert');
         assert.ok(res && res.updated === 1, 'the active bot folds even though the quiet bot cites 12 other sources');
         assert.ok(sent && sent.personas[0].memory.includes('Active memory.'), 'its settled memory is sent, not started over');
         assert.strictEqual((await brainOf(active.id)).memory, 'Active, updated.');
-        assert.strictEqual((await brainOf(quiet.id)).memory, 'Quiet old memory.', 'the quiet bot is left as it is');
+        assert.strictEqual((await brainOf(quiet.id)).memory, '', 'the quiet bot starts over because its sources did not fit');
+        assert.deepStrictEqual((await brainOf(quiet.id)).past_stream_ids, []);
 
         // 2. Two bots with lines whose sources pass 12 together; Media cannot answer for the second one's extra
         // sources. It starts over (not sent, replaced) instead of waiting for a check that never fits.
@@ -93,7 +91,8 @@ const assert = require('assert');
         assert.ok(fresh.past_stream_ids.every((id) => id >= sid(18)), 'the new memory cites only the current streams');
         assert.ok(!(await brainOf(first.id)).past_stream_ids.includes(sid(1)), 'the first one keeps its own sources');
 
-        // 3. Media now answers that a quiet bot's source has no public recording: it is still asked, and cleared.
+        // 3. A quiet memory that fits: a positive Media withdrawal still clears it.
+        quiet = await makeBot('quiet_fits', 'Quiet memory that fits.', [sid(2)]);
         gone = new Set([sid(2)]);
         reply = { memories: [{ bot: 'active_now', memory: 'Active again.' }], channel_memory: '' };
         await run([quiet, active], [active]);
@@ -102,13 +101,13 @@ const assert = require('assert');
         assert.strictEqual(cleared.memory, '', 'a withdrawal Media reports clears a quiet bot memory');
         assert.deepStrictEqual(cleared.past_stream_ids, []);
 
-        // 4. shared-withdrawal: the active bot (sent, asked with Media first) and a quiet bot with 13 sources
-        // (local check only) cite the same stream. A confirmed withdrawal from either check clears both.
+        // 4. shared-withdrawal: active and quiet memories can cite the same stream. Test the included quiet memory
+        // first, then a quiet memory outside the cap, with the shared source changing during the answer.
         const deleteStream = (id) => raw.prepare('INSERT INTO rundown_deleted (stream_id, user_id) VALUES (?, 9841)').run(id);
         const personaOf = (name) => sent && sent.personas.find((p) => p.username === name);
-        // 4a. No deletion: the active memory is kept and sent; the quiet one is over the cap, so kept as it is.
+        // 4a. No deletion: both memories fit in 12 unique sources, so both are kept.
         const sharedActive = await makeBot('shared_active', 'Shared active memory.', [sid(1)]);
-        let sharedQuiet = await makeBot('shared_quiet', 'Shared quiet memory.', range(1, 13));
+        let sharedQuiet = await makeBot('shared_quiet', 'Shared quiet memory.', range(1, 12));
         reply = { memories: [], channel_memory: '' };
         sent = null;
         await run([sharedQuiet, sharedActive], [sharedActive]);
@@ -158,22 +157,26 @@ const assert = require('assert');
         assert.strictEqual((await brainOf(lineQuiet.id)).memory, '', 'the quiet memory is cleared');
 
         // 6. shared-withdrawal::cap-edge. The check that sees a deletion made while Media answers must not depend on
-        // how many sources a quiet bot cites: none, 11 and 12 (asked with Media after the active bot, the shared stream
-        // left out of that second ask) and 13 (local check only). Every memory citing the stream is cleared, none sent.
+        // how many sources a quiet bot cites: none, 11 and 12 (fits in the shared union) and 13 (omitted). Every memory
+        // citing the retired stream is cleared, none sent.
         const undelete = (id) => raw.prepare('DELETE FROM rundown_deleted WHERE stream_id = ?').run(id);
         await undelete(sid(1));
         for (const count of [0, 11, 12, 13]) {
             const edgeActive = await makeBot(`edge_active_${count}`, `Edge active ${count}.`, [sid(1)]);
-            const edgeQuiet = count ? await makeBot(`edge_quiet_${count}`, `Edge quiet ${count}.`, [sid(1), ...range(3, count + 1)]) : null;
+            let edgeQuiet = count ? await makeBot(`edge_quiet_${count}`, `Edge quiet ${count}.`, [sid(1), ...range(3, count + 1)]) : null;
             if (edgeQuiet) assert.strictEqual((await brainOf(edgeQuiet.id)).past_stream_ids.length, count);
-            const roster = edgeQuiet ? [edgeQuiet, edgeActive] : [edgeActive];
+            let roster = edgeQuiet ? [edgeQuiet, edgeActive] : [edgeActive];
             reply = { memories: [], channel_memory: '' };
-            // 6a. No deletion: the active memory is kept and sent, the quiet one kept.
+            // 6a. No deletion: the active memory is kept and sent; a quiet memory is kept only when it fits.
             sent = null;
             await run(roster, [edgeActive]);
             assert.ok(personaOf(edgeActive.username).memory.includes(`Edge active ${count}.`), `quiet ${count}, no deletion: the active memory is sent`);
             assert.strictEqual((await brainOf(edgeActive.id)).memory, `Edge active ${count}.`);
-            if (edgeQuiet) assert.strictEqual((await brainOf(edgeQuiet.id)).memory, `Edge quiet ${count}.`, `quiet ${count}, no deletion: kept`);
+            if (edgeQuiet) assert.strictEqual((await brainOf(edgeQuiet.id)).memory, count <= 12 ? `Edge quiet ${count}.` : '', `quiet ${count}, no deletion: fit or restart`);
+            if (count > 12) {
+                edgeQuiet = await makeBot('edge_quiet_again_13', 'Edge quiet 13.', [sid(1), ...range(3, 14)]);
+                roster = [edgeQuiet, edgeActive];
+            }
             // 6b. The shared stream is deleted during Media's "public" answer for it.
             duringMedia = async (id) => { if (id === sid(1)) { duringMedia = null; await deleteStream(sid(1)); } };
             sent = null;
