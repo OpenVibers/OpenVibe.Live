@@ -18,6 +18,9 @@
  * What each platform said the last time is kept for the panel, in memory (a restart forgets it, nothing else).
  *  - Unsure: a platform with no category of that exact name keeps its own and offers up to 5 of its own; the person
  *    picks one under its row (pick()), and only that one goes, as `category_ids` for that platform alone.
+ *    The offer stays under its row until that platform has a category for the name (a title-only change keeps it).
+ *  - The title and the category are each kept with the platforms they have not reached yet: a pick settles only that
+ *    platform's category, so going live still sends a title one of them missed, and only that.
  */
 const db = require('../db/database');
 const client = require('./openre-client');
@@ -29,7 +32,8 @@ const TTL_MS = { on: 5 * 60000, off: 60000, away: 15000 };
 const CHOICES = 5;
 const PLATFORM_ID = /^[0-9]{1,20}$/;   // a platform's category id, as OpenRestream takes it
 let opened = null;            // { value: on | off | away, at }: whether OpenRestream has it switched on
-const sent = new Map();       // user → { title, category, complete }: what was sent, and whether every platform took it
+const sent = new Map();       // user → { title, category, missed: { title, category }, picked }: what was sent, the
+                              // platforms each field has not reached yet, and the ids picked for that category
 const last = new Map();       // user → { at, slot_id, title, category, platforms }
 const tails = new Map();      // user → the end of their queue of sends
 
@@ -117,29 +121,50 @@ async function streamOf(userId, slotId) {
     return def && typeof def.id === 'string' && def.id ? def : null;
 }
 
+const took = (p) => !!p && (p.state === 'set' || p.state === 'unchanged');
+/** Whether this platform's answer means the field reached it: a category it was unsure of did not (the title did). */
+const reached = (p, field) => took(p) && (field === 'title' || !p.choices);
+
 async function sendNow(slot, change, again) {
     const userId = Number(slot.user_id);
     if (!await switchedOn(userId)) return null;
     const subject = await reachable(userId);
     if (!subject) return null;
-    const had = sent.get(userId) || {};
+    const had = sent.get(userId) || { missed: {}, picked: {} };
     const body = {};
     const title = text(change.title, 140);
     const category = text(change.category, 100);
-    const fresh = (field, v) => v && (v !== had[field] || (again && had.complete === false));
+    const fresh = (field, v) => v && (v !== had[field] || (again && (had.missed[field] || []).length > 0));
     if (fresh('title', title)) body.title = title;
     if (fresh('category', category)) body.category = category;
     if (!Object.keys(body).length) return null;
+    // The same category again: a platform that had one picked for it gets that one, not the name it was unsure of.
+    if (body.category && body.category === had.category && Object.keys(had.picked).length) body.category_ids = { ...had.picked };
     const def = await streamOf(userId, slot.id);
     if (!def) return null;
     let platforms;
     try {
         platforms = rowsOf(await client.request('PUT', `/api/v1/streams/${encodeURIComponent(def.id)}/channel-info`, { body, subject }));
-        const took = platforms.length === PLATFORMS.length && platforms.every((p) => p.state === 'set' || p.state === 'unchanged');
-        const covers = ['title', 'category'].every((f) => body[f] || !had[f]);
-        sent.set(userId, { ...had, ...body, complete: took && (covers || had.complete !== false) });
+        const next = { ...had, missed: { ...had.missed }, picked: body.category && body.category !== had.category ? {} : had.picked };
+        for (const f of ['title', 'category']) {
+            if (!body[f]) continue;
+            next[f] = body[f];
+            next.missed[f] = PLATFORMS.filter((name) => !reached(platforms.find((p) => p.platform === name), f));
+        }
+        sent.set(userId, next);
     } catch (err) {
         platforms = refused(err);
+    }
+    // No category in this change: an offer still waiting for a pick stays under its row.
+    const was = last.get(userId);
+    const waits = (sent.get(userId) || had).missed.category || [];
+    if (!body.category && was && was.slot_id === Number(slot.id)) {
+        platforms = platforms.map((p) => {
+            const before = was.platforms.find((b) => b.platform === p.platform);
+            if (p.choices || !before || !before.choices || !waits.includes(p.platform)) return p;
+            const why = before.asked ? ` It has no category called "${before.asked}": pick one of its own.` : ' Pick one of its own categories.';
+            return { ...p, message: `${p.message}${why}`, asked: before.asked, choices: before.choices };
+        });
     }
     const out = { at: new Date().toISOString(), slot_id: Number(slot.id), title: body.title || null, category: body.category || null, platforms };
     last.set(userId, out);
@@ -190,9 +215,12 @@ async function pickNow(userId, platform, id) {
     else if (now.state !== 'unchanged' && !now.choices) now = { ...now, asked: row.asked, choices: row.choices };   // to pick again
     const platforms = last.get(userId).platforms.map((p) => (p.platform === platform ? now : p));
     last.set(userId, { ...last.get(userId), at: new Date().toISOString(), platforms });
-    // Every platform has it now: going live does not ask again for the name it was unsure of.
-    if (platforms.length === PLATFORMS.length && platforms.every((p) => p.state === 'set' || p.state === 'unchanged') && sent.has(userId)) {
-        sent.set(userId, { ...sent.get(userId), complete: true });
+    // This platform has a category now: going live does not ask it again for the name it was unsure of. Only its
+    // category is settled; a title it missed before still goes.
+    const had = sent.get(userId);
+    if (had && took(now)) {
+        sent.set(userId, { ...had, missed: { ...had.missed, category: (had.missed.category || []).filter((p) => p !== platform) },
+            picked: { ...had.picked, [platform]: id } });
     }
     return stateOf(userId);
 }
