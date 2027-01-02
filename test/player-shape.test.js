@@ -41,7 +41,7 @@ function element(tag, props = {}) {
 function load({ store = {}, reduce = false, motion = null } = {}) {
     const observers = [], resizes = [], ticks = [];
     const ctx = {
-        window: {}, console, Math, JSON, Number, Object, setInterval: (f, ms) => { ticks.push({ f, ms }); return ticks.length; }, clearInterval() {},
+        window: {}, console, Math, JSON, Number, Object, Date, setInterval: (f, ms) => { ticks.push({ f, ms }); return ticks.length; }, clearInterval() {},
         document: { hidden: false, createElement: (t) => element(t), documentElement: { getAttribute: (k) => (k === 'data-ov-motion' ? motion : null) } },
         navigator: {},
         matchMedia: () => ({ matches: reduce }),
@@ -212,7 +212,9 @@ const near = (a, b) => Math.abs(a - b) < 0.001;
     for (let n = 0; n < 6; n++) {
         const before = [under.painted, over.painted], was = shown();
         ticks[0].f();
-        assert.strictEqual(shown(), !was, 'the other layer comes in');
+        assert.deepStrictEqual([under.painted, over.painted, shown()], [...before, was], 'nothing is painted while a fade is under way, whatever the clock says');
+        over.fire('transitionend');
+        assert.strictEqual(shown(), !was, 'the fade ended: the other layer comes in');
         assert.ok(was ? over.painted === before[1] && under.painted > before[0] : under.painted === before[0] && over.painted > before[1], 'only the hidden layer was painted');
     }
     const css = read('public/css/features/channel.css');

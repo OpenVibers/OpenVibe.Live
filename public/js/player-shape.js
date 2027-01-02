@@ -29,7 +29,7 @@
     const MIN = 0.4, MAX = 3.2;         // 9:22 .. 32:10: anything outside is a broken size, not a shape
     const STORE = 'ov_player_shape';    // { channel: ratio } (the last 40 channels)
     const DEFAULT = 16 / 9;
-    const STEP_MS = 1200;               // a sample of the glow, and as long a fade to it (channel.css .player-shape-glow canvas)
+    const STEP_MS = 1200;               // the glow's fade from one sample to the next (channel.css .player-shape-glow .is-over)
 
     const clamp = (r) => Math.min(MAX, Math.max(MIN, r));
     const same = (a, b) => Math.abs(Math.log(a / b)) < SAME;
@@ -87,7 +87,7 @@
         over.c.className = 'is-over';
         c.append(under.c, over.c);
         box.insertBefore(c, box.firstChild);
-        let timer = 0, visible = true, on = false, frame = 0, overShows = false, first = false;
+        let timer = 0, visible = true, on = false, frame = 0, overShows = false, first = false, fading = 0;
         if (typeof IntersectionObserver === 'function') new IntersectionObserver((es) => { visible = es[0].isIntersecting; }).observe(box);
         // The box's size as the ResizeObserver last saw it (11-29): read there, the layout is already done. Read at once
         // after apply() set the shape, it forced a layout of the whole page (243 ms of a live channel's phone load at
@@ -98,13 +98,19 @@
             const src = source();
             const w = src && (src.videoWidth || src.width), h = src && (src.videoHeight || src.height);
             if (!visible || document.hidden || !w || !h || (src.readyState !== undefined && src.readyState < 2)) return;
+            // Only once the last fade has ended is one layer really out of sight. The browser says when (transitionend): by the
+            // clock alone, a busy computer got its next sample early and the sides jumped. A word that never comes (a tab put
+            // away in the middle of it) is given up on after a while.
+            if (fading && Date.now() - fading < 4 * STEP_MS) return;
             const next = overShows ? under : over;
             if (!sample(next, src, w, h)) return;
             if (!first) { first = true; sample(under, src, w, h); }
             overShows = next === over;
             over.c.classList.toggle('is-in', overShows);
+            fading = Date.now();
             c.classList.add('is-on');
         };
+        over.c.addEventListener('transitionend', () => { fading = 0; if (on) paint(); });
         // The picture's middle, scaled to the box's shape: 96 px wide, halved three times (so every part of the picture counts
         // and nothing shimmers) and doubled three times. Shown as large as the box that is a blur by itself; a CSS blur of the
         // whole player was worked out again at every sample.
