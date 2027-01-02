@@ -8,7 +8,7 @@
    - A notice is for a room this person owns or moderates; a frame about any other room is dropped. A moderated room
      counts only once Chat answered its read: a 403 (Chat does not show moderators the notices yet, or the person is no
      longer a moderator) takes the room's notices away, and its frames are dropped from then on.
-   - A line from RobotStreamer, Twitch, Kick or YouTube says so ("NightOwl on Twitch"). Live's relays only read those
+   - A line from Twitch, Kick or YouTube says so ("NightOwl on Twitch"). Live's relays only read those
      chats, so the notice says an answer here does not reach them.
    - Never a sound, never in a frame (an overlay or a captured page). Done asks Chat (POST …/help-notices/:id/done) to close
      it for all of the room's staff; Chat's frame then says who, "Done by NAME", for a moment. While Chat has no such route
@@ -65,7 +65,10 @@
             if (typeof callState !== 'undefined' && callState.screenTrack && callState.screenTrack.readyState === 'live') return true;
             for (const ss of broadcastState.streams.values()) {
                 const shown = [...(ss._screenStream ? ss._screenStream.getVideoTracks() : []), ...(ss.localStream ? ss.localStream.getVideoTracks() : [])];
-                if (shown.some((t) => t.readyState === 'live' && (ss._screenStream?.getVideoTracks().includes(t) || !!(t.getSettings && t.getSettings().displaySurface)))) return true;
+                if (shown.some((t) => {
+                    try { return t.readyState === 'live' && (ss._screenStream?.getVideoTracks().includes(t) || !!(t.getSettings && t.getSettings().displaySurface)); }
+                    catch { return false; } // one unreadable track must not hide another track's settings
+                })) return true;
             }
         } catch { /* no studio state yet */ }
         return false;
@@ -126,7 +129,7 @@
                 : link('Answer in chat', `/@${encodeURIComponent(me)}`, 'fa-comment');
             acts.append(answer);
             if (where) {
-                // Live's relays (chat-relay-service.js, RobotStreamer's chat mirror) only read: nothing typed here goes back.
+                // Live's relays (chat-relay-service.js) only read: nothing typed here goes back.
                 const note = el('p', 'dash-help-where', `An answer in your chat does not reach ${where}. To reach ${who}, answer on ${where}.`);
                 note.id = `dash-help-where-${n.id}`;
                 answer.setAttribute('aria-describedby', note.id);
@@ -171,7 +174,7 @@
         const now = Date.now();
         for (const [id, b] of S.byWhom) if (b.until <= now) S.byWhom.delete(id);
         const tall = box.offsetHeight;
-        S.shared = studio && !!S.rooms.size && sharing();
+        S.shared = !!place() && !!S.rooms.size && sharing();
         if (S.shared) box.replaceChildren(el('p', 'dash-help-done', 'Help notices wait while you share a screen or a tab: viewers would see them here.'));
         else box.replaceChildren(...open.map((n) => card(n, studio)), ...[...S.byWhom.keys()].map(said));
         box.hidden = !box.childElementCount;
@@ -359,10 +362,10 @@
             S.key = key;
             for (const [id, n] of [...S.notices]) if (!roomOf(n)) S.notices.delete(id);
         }
+        // The known local share state is also checked on both surfaces; a browser-only change may have no event.
+        if (!S.shareTimer) S.shareTimer = setInterval(() => { if (!place()) stop(); else shareChanged(); }, 1000);
         if (place() !== 'studio') { connect(); return; }   // its open reads the lists
         S.feed = S.feed || {};
-        // A share started from the browser's own bar, or ended: the card follows within a second.
-        if (!S.shareTimer) S.shareTimer = setInterval(() => { if (place() !== 'studio') stop(); else if (sharing() !== S.shared) render(); }, 1000);
         refresh(S.feed);
     }
 
@@ -388,11 +391,20 @@
     });
     // A screen share is asked for (broadcast.js, call.js, before the browser's picker): the card goes before anything is
     // captured. Its answer hands over what was shared, which keeps the card out until each of its tracks ends.
+    function shareChanged() {
+        if (place() && S.rooms.size && sharing() !== S.shared) render();
+    }
     document.addEventListener('ov:display-capture', (e) => {
         const d = e.detail || {};
-        if (d.asking) S.asked.add(d.ask); else S.asked.delete(d.ask);
-        if (!d.asking && d.stream) try { for (const t of d.stream.getVideoTracks()) if (t.readyState === 'live') S.shares.add(t); } catch { /* not a stream */ }
-        if (place() === 'studio' && S.rooms.size) render();
+        if (d.asking === true) S.asked.add(d.ask);
+        else if (d.asking === false) S.asked.delete(d.ask);
+        if (d.asking === false && d.stream) try {
+            for (const t of d.stream.getVideoTracks()) if (t.readyState === 'live' && !S.shares.has(t)) {
+                S.shares.add(t);
+                t.addEventListener?.('ended', () => { S.shares.delete(t); shareChanged(); }, { once: true });
+            }
+        } catch { /* not a stream */ }
+        shareChanged();
     });
     // The session changed in another tab (signed out, signed in as another person, a new token): this tab's socket and list
     // still speak for the old one, so they close and what shows goes. Shown again only once /auth/me says it is still them.

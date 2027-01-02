@@ -893,62 +893,6 @@
     flex: 1;
     min-width: 0;
 }
-.bc-rs-control {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 12px;
-    border-radius: var(--radius);
-    border: 1px solid var(--border);
-    background: var(--bg-secondary);
-    margin-bottom: 16px;
-}
-
-.bc-rs-stream-picker {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 0.82rem;
-    color: var(--text-secondary);
-}
-.bc-rs-stream-picker label {
-    white-space: nowrap;
-    display: flex;
-    align-items: center;
-    gap: 4px;
-}
-.bc-rs-stream-picker select {
-    padding: 4px 8px;
-    border-radius: var(--radius);
-    border: 1px solid var(--border);
-    background: var(--bg-tertiary);
-    color: var(--text-primary);
-    font-size: 0.82rem;
-    cursor: pointer;
-}
-
-.bc-rs-status-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-left: auto;
-}
-
-.bc-rs-status {
-    font-size: 0.82rem;
-    font-weight: 600;
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    white-space: nowrap;
-}
-.bc-rs-live    { color: var(--success-text, var(--success, #2ecc71)); }
-.bc-rs-connecting { color: var(--warning-text, var(--warning, #f39c12)); }
-.bc-rs-error   { color: var(--danger-text, var(--danger, #e74c3c)); }
-.bc-rs-ready   { color: var(--text-secondary, #888); }
-.bc-rs-off     { color: var(--text-muted, #555); }
-
 .bc-ctrl-btn-sm {
     padding: 4px 10px;
     border-radius: var(--radius);
@@ -1090,14 +1034,6 @@
         justify-content: center;
     }
 
-    .bc-rs-control {
-        flex-direction: column;
-        align-items: stretch;
-    }
-    .bc-rs-status-row {
-        margin-left: 0;
-        justify-content: space-between;
-    }
     .bc-restream-row {
         flex-wrap: wrap;
     }
@@ -1648,7 +1584,6 @@
     .bc-video-container.bc-vertical-preview video { max-height: 58dvh; }
     .bc-info-bar { padding: 6px 8px; gap: 6px; font-size: 0.78rem; }
     .bc-ctrl-btn { padding: 6px 8px; font-size: 0.75rem; gap: 4px; }
-    .bc-rs-control { padding: 4px 8px; gap: 6px; font-size: 0.75rem; }
     .bc-restream-control { padding: 4px 8px; gap: 4px; font-size: 0.75rem; }
     .bc-ctrl-btn-sm { padding: 3px 6px; font-size: .75rem; }
     .bc-setting-label { font-size: 0.78rem; }
@@ -1992,22 +1927,14 @@ body .bc-restream-overlay {
 .bc-restream-sheet-footer { border-top: 1px solid var(--border); }
 .bc-restream-sheet-footer .btn,
 .bc-restream-sheet-body .btn { min-height: 44px; }
-.bc-restream-sheet-footer #ws-rs-rs-status {
+.bc-restream-sheet-footer #ws-rs-status {
     margin: 0 0 8px;
     color: var(--text-secondary);
     font-size: .875rem;
     overflow-wrap: anywhere;
 }
-.bc-restream-sheet-footer #ws-rs-rs-status:empty { margin: 0; }
-.bc-restream-sheet-footer #ws-rs-rs-status[data-tone="error"] { color: var(--danger-text, var(--danger)); }
-.bc-restream-roster-status {
-    margin: 0 0 12px;
-    color: var(--text-secondary);
-    font-size: .875rem;
-    overflow-wrap: anywhere;
-}
-.bc-restream-roster-status:empty { display: none; }
-.bc-restream-roster-status[data-tone="error"] { color: var(--danger-text, var(--danger)); }
+.bc-restream-sheet-footer #ws-rs-status:empty { margin: 0; }
+.bc-restream-sheet-footer #ws-rs-status[data-tone="error"] { color: var(--danger-text, var(--danger)); }
 .bc-restream-choices {
     min-inline-size: 0;
     margin: 0 0 12px;
@@ -2024,8 +1951,7 @@ body .bc-restream-overlay {
     grid-template-columns: repeat(auto-fit, minmax(min(115px, 100%), 1fr));
     gap: 6px;
 }
-.bc-restream-platform-tile,
-.bc-restream-robot-card {
+.bc-restream-platform-tile {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -2039,28 +1965,9 @@ body .bc-restream-overlay {
 }
 .bc-restream-platform-tile { justify-content: center; font: inherit; font-size: .875rem; }
 .bc-restream-platform-tile i { color: var(--bc-platform-color); }
-.bc-restream-platform-tile[aria-pressed="true"],
-.bc-restream-robot-card:has(:checked) {
+.bc-restream-platform-tile[aria-pressed="true"] {
     border-color: var(--accent);
 }
-.bc-restream-robot-list { display: grid; gap: 6px; }
-.bc-restream-robot-card span { flex: 1; overflow-wrap: anywhere; }
-.bc-restream-robot-online { color: var(--success-text, var(--success)); }
-.bc-restream-account { width: 100%; font: inherit; text-align: start; }
-.bc-restream-account:disabled { cursor: progress; opacity: .6; }
-.bc-restream-account small { min-width: 0; overflow-wrap: anywhere; text-align: end; }
-.bc-restream-disclosure {
-    margin-bottom: 12px;
-    padding: 0 12px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-}
-.bc-restream-disclosure summary {
-    padding: 12px 0;
-    min-height: 44px;
-    cursor: pointer;
-}
-.bc-restream-disclosure[open] { padding-bottom: 12px; }
 
 @media (max-width: 560px) {
     body .bc-restream-overlay { align-items: flex-end; padding: 0; }
@@ -2663,11 +2570,10 @@ body .bc-restream-overlay {
 
 /* ── Live controls, plainer everywhere ──
    The connection badge says nothing while all is well (it used to print "WEBRTC"); the LIVE badge's dot pulses,
-   not the whole badge; the RobotStreamer detail line wraps instead of running off the screen. */
+   not the whole badge. */
 .bc-connection-status.is-quiet { display: none; }
 .bc-live-badge { animation: none; }
 .bc-live-badge i { animation: pulse-live 1.5s infinite; }
-.bc-rs-control .bc-restream-detail { flex-basis: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 /* On a phone's full page the live controls are a grid of tiles (icon over a short label), not a column of thirteen
    full-width bars. Ending the stream is one of the tiles, red, first: no full-width red bar (Maticus, 12-03: "big ass
    red End stream button on mobile is back"; the owner's rule since 11-30: "there is a small red End button and that's
@@ -3048,7 +2954,7 @@ body.bcs-clean .bcs-focus { background: rgba(0,0,0,0.5); }
 .bcs-row-acts { display: flex; gap: 6px; flex: none; }
 .bcs-sec { margin-top: 14px; }
 .bcs-sec h3 { margin: 0 0 8px; font-size: 0.9rem; }
-.bcs-sec .bc-rs-control, .bcs-sec .bc-restream-control { display: flex !important; flex-direction: column; gap: 8px; margin: 0 0 8px; }
+.bcs-sec .bc-restream-control { display: flex !important; flex-direction: column; gap: 8px; margin: 0 0 8px; }
 /* Battery saver in the slot's Video quality section (public/js/broadcast-workspace.js): this device only. */
 .bc-ws-saver { display: flex; align-items: flex-start; gap: 10px; margin-top: 10px; cursor: pointer; }
 .bc-ws-saver input { flex: none; width: 18px; height: 18px; margin-top: 2px; }
@@ -3493,18 +3399,8 @@ html[data-ov-motion="off"] .bc-live-card { animation: none; }
 .bcs-golive-t { margin-left: 8px; }
 @keyframes bcs-dock-in { from { opacity: 0; transform: translateY(8px); } }
 
-/* RobotStreamer, at every width: its state and Stop on one line, the details under them in full (on a phone the Stop
-   button stood between them as a tall tile and the details ran off the right; on a computer the state sat at the far
-   right with its details under the left). */
-#bc-rs-control.bc-rs-control { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 6px; padding: 10px 12px; }
-#bc-rs-control .bc-rs-status-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: nowrap; margin-left: 0; }
-#bc-rs-control .bc-rs-status { min-width: 0; }
-#bc-rs-control .bc-ctrl-btn-sm { flex: none; flex-direction: row; width: auto; min-height: 36px; padding: 0 14px; gap: 6px; font-size: 0.82rem; }
-#bc-rs-control .bc-ctrl-btn-sm i { font-size: 0.8rem; }
-#bc-rs-control .bc-restream-detail { white-space: normal; overflow-wrap: anywhere; font-size: 0.76rem; line-height: 1.35; text-align: left; flex-basis: auto; }
-
 /* ── The live view's full page on a phone (owner, 2026-10-27: "huge wasted space", cut-off cards, a Stop button floating
-   in the RobotStreamer box). One scroll: the settings under the buttons were their own 414 px scroll box inside the
+   in a restream box). One scroll: the settings under the buttons were their own 414 px scroll box inside the
    page's, with 4,000 px in it, so the Text To Speech card was cut off and the rest of the screen looked empty. */
 @media (max-width: 768px) {
     #bc-browser-broadcast { flex: none; }
@@ -3524,7 +3420,7 @@ html[data-ov-motion="off"] .bc-live-card { animation: none; }
 .bc-info-viewers:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .bc-info-more { font-size: .75rem; opacity: 0.6; margin-left: 2px; }
 @media (max-width: 768px) {
-    #bc-info-bar #bc-rs-viewer-count, #bc-info-bar #bc-platform-viewer-badges { display: none !important; }
+    #bc-info-bar #bc-platform-viewer-badges { display: none !important; }
 }
 
 /* The go-live card (broadcast-studio.js celebrate; the owner, 2026-10-28: streamers copied the studio's address to
@@ -3851,6 +3747,91 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .bc-ws-restream-more { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 10px; font-size: .82rem; color: var(--text-secondary, var(--text-muted)); }
 .bc-ws-restream-more span { flex: 1 1 12em; min-width: 0; overflow-wrap: anywhere; }
 @media (pointer: coarse) { .bc-ws-restream-more .btn { min-height: 44px; min-width: 44px; } }
+/* Where it runs (2027-01-01, public/js/restream-where.js): one quiet row, two choices, a line under them; and its sheet. */
+.rs-where { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 10px; font-size: .82rem; color: var(--text-muted); }
+.rs-where-label { flex: 0 0 auto; }
+.rs-where-opts { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; max-width: 100%; }
+.rs-where-opt { background: transparent; color: var(--text-secondary, var(--text-muted)); border: 0; padding: 6px 12px; font: inherit; cursor: pointer; min-height: 32px; }
+.rs-where-opt + .rs-where-opt { border-left: 1px solid var(--border); }
+.rs-where-opt[aria-pressed="true"] { background: var(--bg-tertiary, var(--bg-hover)); color: var(--text-primary); font-weight: 600; }
+.rs-where-opt:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.rs-where-note { flex: 1 1 100%; margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.rs-where-more { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.rs-where-more span { flex: 1 1 12em; min-width: 0; }
+.rs-where-sheet { width: min(460px, calc(100vw - 24px)); max-width: calc(100vw - 24px); box-sizing: border-box; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-card); color: var(--text-primary); padding: 18px; }
+.rs-where-sheet::backdrop { background: rgba(0, 0, 0, .5); }
+.rs-where-sheet h3 { margin: 0 0 6px; font-size: 1.05rem; }
+.rs-where-lede, .rs-where-step, .rs-where-wait, .rs-where-valid { margin: 0 0 10px; font-size: .88rem; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
+.rs-where-sheet a { color: var(--accent); }
+.rs-where-cmd { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; padding: 8px 10px; border-radius: 8px; background: var(--bg-input, var(--bg-secondary)); }
+.rs-where-cmd code { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; font-size: .82rem; color: var(--text-primary); }
+.rs-where-wait { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.rs-where-close { display: block; margin-left: auto; }
+.rs-where-cmd + .rs-where-valid { margin-top: -6px; }
+.rs-where-fallback { flex: 1 1 100%; display: flex; align-items: flex-start; gap: 8px; min-width: 0; color: var(--text-primary); cursor: pointer; }
+.rs-where-fallback span { min-width: 0; overflow-wrap: anywhere; }
+.rs-where-switch { flex: 0 0 auto; width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--accent); cursor: pointer; }
+.rs-where-paired { flex: 1 1 100%; margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; min-width: 0; }
+.rs-where-paired li { overflow-wrap: anywhere; color: var(--text-primary); }
+.rs-where-paired code { overflow-wrap: anywhere; font-size: .8rem; padding: 1px 4px; border-radius: 4px; background: var(--bg-input, var(--bg-secondary)); }
+.rs-where-took { margin: 4px 0 0; font-size: .78rem; font-weight: 600; color: var(--text-primary); }
+.rs-where-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (pointer: coarse) { .rs-where-opt, .rs-where .btn, .rs-where-sheet .btn, .rs-where-sheet a, .rs-where-fallback { min-height: 44px; } .rs-where-fallback { align-items: center; } .rs-where-sheet a { display: inline-flex; align-items: center; } .rs-where .btn, .rs-where-sheet .btn { min-width: 44px; } }
+/* The stream that never drops (public/js/restream-hold.js): one line while the places show "Back in a moment". */
+.rs-hold { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: .82rem; color: var(--text-primary); }
+.rs-hold-text { flex: 1 1 14em; min-width: 0; overflow-wrap: anywhere; }
+@media (pointer: coarse) { .rs-hold .btn { min-height: 44px; min-width: 44px; } }
+/* A place whose key comes from the connected account, or what that account could not do (OpenRestream stream_key_note). */
+.bc-ws-restream-keynote { margin: 6px 0 0; font-size: .78rem; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
+/* One chat and your accounts (public/js/broadcast-workspace.js _glOneDraw): one quiet line under the places until opened. */
+.gl-one { margin: 12px 0 0; border-top: 1px solid var(--border); padding-top: 4px; min-width: 0; }
+.gl-one > summary { display: flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; list-style: none; font-size: .85rem; color: var(--text-secondary, var(--text-muted)); }
+.gl-one > summary::-webkit-details-marker { display: none; }
+.gl-one-t { font-weight: 600; color: var(--text-primary); white-space: nowrap; }
+.gl-one-v { flex: 1 1 auto; min-width: 0; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gl-one-chev { font-size: .75rem; color: var(--text-muted); transition: transform .15s ease; }
+.gl-one[open] .gl-one-chev { transform: rotate(180deg); }
+.gl-one-body { display: grid; gap: 10px; padding: 2px 0 6px; min-width: 0; }
+.gl-one .ovk-set-row { padding-left: 0; padding-right: 0; }
+.gl-one-where, .gl-one-line { margin: 0; font-size: .8rem; color: var(--text-muted); overflow-wrap: anywhere; }
+.gl-one-accounts { display: grid; gap: 6px; }
+.gl-one-accts { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.gl-one-acct { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 44px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 10px; font-size: .82rem; min-width: 0; }
+.gl-one-acct-name { font-weight: 600; color: var(--text-primary); }
+.gl-one-acct-state { flex: 1 1 10em; min-width: 0; color: var(--text-muted); overflow-wrap: anywhere; }
+.gl-one-acct.is-connected .gl-one-acct-state { color: var(--text-secondary, var(--text-muted)); }
+.gl-one-acct.is-connect_again { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
+.gl-one-acct.is-connect_again .gl-one-acct-state { color: var(--text-primary); }
+.gl-one-go { text-decoration: none; }
+@media (pointer: coarse) { .gl-one-go, .gl-one-off { min-height: 44px; min-width: 44px; display: inline-flex; align-items: center; } }
+@media (prefers-reduced-motion: reduce) { .gl-one-chev { transition: none; } }
+/* One title everywhere: the switch, then what each platform said about the last title or category. */
+.gl-one-chat, .gl-one-title, .gl-one-ban { display: grid; gap: 6px; padding-top: 4px; border-top: 1px solid var(--border); min-width: 0; }
+.gl-one-also { display: grid; gap: 6px; min-width: 0; }
+.gl-one-also-t { margin: 4px 0 0; font-size: .82rem; font-weight: 600; color: var(--text-primary); }
+.gl-one-place > .ovk-set-row, .gl-one-place-full { flex: 1 1 100%; min-width: 0; }
+.gl-one-place.is-connect_again { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
+.gl-one-place-form { display: grid; gap: 6px; }
+.gl-one-place-form .btn { justify-self: start; }
+.gl-one-steps { margin: 0; padding-left: 1.3em; }
+.gl-one-place-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+.gl-one-place-said:empty { display: none; }
+.gl-one-place-said.is-not { color: var(--text-primary); }
+@media (pointer: coarse) { .gl-one-place .form-input { min-height: 44px; } }
+.gl-one-said { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.gl-one-said-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-height: 44px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 10px; font-size: .82rem; min-width: 0; }
+.gl-one-said-row.is-not { border-color: color-mix(in srgb, var(--warning) 45%, var(--border)); }
+.gl-one-said-mark { color: var(--text-muted); }
+.gl-one-said-text { flex: 1 1 12em; min-width: 0; color: var(--text-primary); overflow-wrap: anywhere; }
+.gl-one-said-go { text-decoration: none; min-height: 44px; display: inline-flex; align-items: center; }
+.gl-one-pick { flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; padding-bottom: 4px; }
+.gl-one-pick-btn { max-width: 100%; min-height: 44px; overflow-wrap: anywhere; white-space: normal; text-align: start; }
+.ws-rs-key-by { margin: 4px 0 0; font-size: .78rem; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
+.gl-post-place > .ovk-set-row, .gl-post-place > .form-input, .gl-post-field, .gl-post-connect { flex: 1 1 100%; min-width: 0; }
+.gl-post-field { font-size: .78rem; color: var(--text-muted); }
+.gl-post-connect { display: flex; gap: 8px; align-items: center; }
+.gl-post-ask { flex: 1 1 auto; min-width: 0; }
+@media (pointer: coarse) { .gl-post-place .form-input { min-height: 44px; } }
 
 /* The Go live card on a phone (UI note #182; Codex 12-09 at 320x568: the title clipped beside Suggest, the address cut
    off, and the floating Go Live over the details): the title has a row of its own with Suggest under it, the address
@@ -4141,6 +4122,15 @@ body.bc-studio-on .gl-go-bar { display: none !important; }
     display: flex; flex-direction: column; align-items: flex-start; gap: 10px; pointer-events: none; }
 .bcs-test-foot .bcs-test-go { pointer-events: auto; }
 .bcs-test-note { margin: 0; padding: 8px 14px; width: fit-content; max-width: 100%; border-radius: 14px; background: rgba(8, 12, 20, .72); color: #fff; font-size: .86rem; font-weight: 650; pointer-events: none; }
+/* No live camera in the test: a card over the black picture, in the theme's colours. */
+.bcs-test-none { position: fixed; left: 50%; top: 42%; transform: translate(-50%, -50%); z-index: 1221; box-sizing: border-box; width: min(320px, calc(100vw - 132px));
+    display: grid; justify-items: center; gap: 6px; padding: 16px 18px; border: 1px solid var(--border); border-radius: var(--radius, 14px);
+    background: var(--bg-card); color: var(--text-primary); text-align: center; pointer-events: none; }
+.bcs-test-none[hidden] { display: none; }
+.bcs-test-none i { font-size: 1.5rem; color: var(--text-muted); }
+.bcs-test-none b { font-size: 1rem; font-weight: 800; }
+.bcs-test-none-why { font-size: .88rem; color: var(--text-secondary); overflow-wrap: anywhere; }
+.bcs-test.is-going .bcs-test-none { display: none; }
 .bcs-test-go { display: inline-flex; align-items: center; gap: 10px; min-height: 52px; padding: 0 22px; border: 0; border-radius: 999px; cursor: pointer;
     font: inherit; font-size: 1rem; font-weight: 800; color: #fff; background: var(--live-red-fill, #dc2626);
     box-shadow: 0 10px 28px -10px rgba(220, 38, 38, .8), inset 0 1px 0 rgba(255, 255, 255, .18);

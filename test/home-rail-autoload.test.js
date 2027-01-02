@@ -108,6 +108,43 @@ function page(overflowX, { mouse = false } = {}) {
         const end = document.querySelector('#grid > .home-rail-end');
         assert.ok(end && end.getAttribute('href') === '/content?type=vods' && /View all/.test(end.textContent), 'the end card is View all');
     }
+    // A rail recovers after a loader error, whether it throws immediately or rejects after returning.
+    for (const mouse of [false, true]) {
+        for (const synchronous of [true, false]) {
+            const { ctx, document, rail, observed, calls } = page('auto', { mouse });
+            const failure = new Error('fixture loader fails');
+            ctx.window.loadHomeRecentVods = (o) => {
+                calls.push(o);
+                if (synchronous) throw failure;
+                return Promise.reject(failure);
+            };
+            ctx.renderHomePagination('pager', rail);
+            const io = observed[observed.length - 1];
+            const pulsing = () => document.querySelectorAll('#grid > .home-rail-skel.is-loading').length;
+            let escaped;
+            try { io.fire(); } catch (e) { escaped = e; }
+            await new Promise((r) => setImmediate(r));
+            assert.strictEqual(rail.loading, false, 'a failed rail loader leaves the rail able to retry');
+            assert.strictEqual(pulsing(), 0, 'failed placeholders stop pulsing');
+            assert.strictEqual(escaped, undefined, 'a loader error does not escape the observation callback');
+
+            // A fresh sighting retries, but another sighting while the retry is pending cannot start another batch.
+            let finish;
+            ctx.window.loadHomeRecentVods = (o) => {
+                calls.push(o);
+                return new Promise((r) => { finish = r; });
+            };
+            io.fire();
+            assert.strictEqual(rail.loading, true);
+            assert.strictEqual(pulsing(), 2);
+            io.fire();
+            assert.deepStrictEqual(calls.map((c) => c.more), [Number(batch[1]), Number(batch[1])]);
+            finish();
+            await new Promise((r) => setImmediate(r));
+            assert.strictEqual(rail.loading, false);
+            assert.strictEqual(pulsing(), 0);
+        }
+    }
     // With a mouse: the shared arrows, named after the section (not its kicker), and the end card still finds the link.
     {
         const { ctx, document, rail, attached } = page('auto', { mouse: true });

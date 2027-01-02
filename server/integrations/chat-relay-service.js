@@ -11,8 +11,6 @@
  *   - Messages are transformed to OpenVibe.Live chat format with `role: 'external'`
  *   - Bridges auto-reconnect with exponential backoff on disconnect
  *   - All bridges are cleaned up when the stream ends
- *
- * Uses the same pattern as robotstreamer-service.js chat bridges.
  */
 const { logRelay } = require('../chat/relay-log');
 const roomOwner = require('./room-owner');
@@ -22,6 +20,7 @@ const http = require('http');
 
 const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
+const destinationsOf = (userId) => require('../openre/destinations').forUser(userId);
 
 // Kick's chat runs on Pusher with an app key Kick changes now and then (32cbd69e… stopped working in October 2026 with
 // "App key … not in this cluster"). Kick's own web client asks web.kick.com which realtime provider and credentials to
@@ -133,13 +132,15 @@ class ChatRelayService {
         if (!stream?.id || !stream?.user_id) return;
 
         // Load destinations scoped to this stream's managed_stream_id (slot),
-        // falling back to all user destinations if stream has no slot
+        // falling back to all user destinations if stream has no slot. The person's own store: Live's rows, or
+        // OpenRestream and the relay switches the Restream tab saved for a person on it (server/openre/destinations.js).
+        const store = await destinationsOf(stream.user_id);
         let destinations;
         if (stream.managed_stream_id) {
-            destinations = await db.getRestreamDestinationsByManagedStream(stream.managed_stream_id) || [];
+            destinations = await store.ofSlot(stream.managed_stream_id) || [];
         } else {
             // Legacy: un-slotted destinations only
-            const all = await db.getRestreamDestinationsByUserId(stream.user_id) || [];
+            const all = await store.ofUser(stream.user_id) || [];
             destinations = all.filter(d => !d.managed_stream_id);
         }
         for (const dest of destinations) {
@@ -272,7 +273,15 @@ class ChatRelayService {
         const liveStreams = await db.getLiveStreamsByUserId(userId) || [];
         if (!liveStreams.length) return;
 
-        const allDests = await db.getRestreamDestinationsByUserId(userId) || [];
+        let allDests;
+        try {
+            allDests = await (await destinationsOf(userId)).ofUser(userId) || [];
+        } catch (err) {
+            // Not read (OpenRestream did not answer): the bridges stay as they are rather than all stopping. A relay
+            // switched off was stopped by its route already (restream-routes.js stopForDestination).
+            console.warn(`[ChatRelay] Destinations of user ${userId} not read: ${err.message}`);
+            return;
+        }
 
         for (const stream of liveStreams) {
             // Filter destinations to those matching this stream's slot
@@ -525,7 +534,7 @@ class ChatRelayService {
         try {
             const pc = require('./powerchat-platform');
             const stream = await db.getStreamById(bridge.streamId);
-            if (stream?.user_id && await pc.destRelayEnabled(bridge.destId) && await pc.slotRelayEnabled(bridge.streamId)) {
+            if (stream?.user_id && await pc.destRelayEnabled(bridge.destId, stream.user_id) && await pc.slotRelayEnabled(bridge.streamId)) {
                 await pc.forwardChat(stream.user_id, {
                     chatterName: prefixedUsername,
                     externalChatterId: `${bridge.platform}:${username}`,
@@ -566,8 +575,8 @@ class ChatRelayService {
 
     async _deliverToChat(delivery, bridge, username, prefixedUsername, color, extras, message) {
         // A channel's !sound commands (and the ones with a picture) work for Twitch, Kick and YouTube chatters too, as
-        // they do for OpenVibe accounts and RobotStreamer (12-16, the owner: "users on other platforms … can't use
-        // emotes or sound commands"). A registered !sound is played by Chat, attributed to the relayed name, and its
+        // they do for OpenVibe accounts (12-16, the owner: "users on other platforms … can't use emotes or sound
+        // commands"). A registered !sound is played by Chat, attributed to the relayed name, and its
         // raw "!cmd" text is not mirrored as well — the same as a native chatter.
         if (await this._relaySoundCommand(delivery, bridge, prefixedUsername, color, extras, message)) return;
         let first = false;

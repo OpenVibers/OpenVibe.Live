@@ -22,7 +22,7 @@
  *                                                       answers 302 → /@current (never a bare /name)
  *   /to/user                                            302 → /@user for a user that exists (a renamed one's old name:
  *                                                       → /@current), else 404: other sites refuse an @ in a link
- *                                                       (RobotStreamer's description, docs/restreaming.md#your-page-there)
+ *                                                       (a page description there, docs/restreaming.md#your-page-there)
  *   /vod/:id  /clip/:id                                 a numeric id 301s to OpenVibe.Video before this runs
  *                                                       (server/web/video-handover.js); anything else is
  *                                                       answered here (a 404)

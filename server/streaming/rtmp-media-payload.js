@@ -18,6 +18,9 @@ function hasPictureNal(payload, offset, end, sequence, hevc) {
     return false;
 }
 
+const HVC1 = 0x68766331;   // 'hvc1'
+const AV01 = 0x61763031;   // 'av01'
+
 // FLV tag bodies delivered by node-media-server 2.7.x on complete RTMP messages. The parser
 // may reuse a larger buffer; only header.length bytes belong to this packet.
 function mediaPacket(session, streamId, streamPath) {
@@ -39,12 +42,13 @@ function mediaPacket(session, streamId, streamPath) {
     if (frameType < 1 || frameType > 4) return false; // Frame type 5 is a video command, not a picture.
     if (payload[0] & 128) {
         // NMS 2.7.4 recognizes hvc1 (three composition-time bytes only in type 1) and av01 (type 1).
+        // Read as a number, not a string: this runs on every message of the publication (first-media.js flow).
         if (size < 5) return false;
-        const fourCC = payload.toString('latin1', 1, 5);
-        if (fourCC === 'hvc1' && (kind === 1 || kind === 3)) {
+        const fourCC = payload.readUInt32BE(1);
+        if (fourCC === HVC1 && (kind === 1 || kind === 3)) {
             return hasPictureNal(payload, kind === 1 ? 8 : 5, size, session.avcSequenceHeader, true);
         }
-        return fourCC === 'av01' && kind === 1 && size > 5;
+        return fourCC === AV01 && kind === 1 && size > 5;
     }
     // Legacy AVC/HEVC/AV1 packet types share the 5-byte FLV header; only type 1 carries coded media.
     if (kind === 7 || kind === 12) {
@@ -54,7 +58,8 @@ function mediaPacket(session, streamId, streamPath) {
     return kind >= 1 && kind <= 6;
 }
 
-// NMS does not expose an inbound media event. Observe only this publisher's own dispatch;
+// NMS does not expose an inbound media event. Observe only this publisher's own dispatch, for the whole publication
+// (first-media.js keeps when media last came: a connected OBS can stop sending);
 // never replace the prototype or affect other publishers. Classify before NMS rewrites Enhanced RTMP
 // headers in place, but report after normal processing so a rejected dispatch isn't evidence.
 function watchRtmpMediaPayload(session, onPayload) {

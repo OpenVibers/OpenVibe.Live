@@ -132,8 +132,9 @@ console.warn = (...args) => warnings.push(args.join(' '));
     await until(() => pulled.length === 1, 'a genuine picture did not start the pull');
     assert.deepEqual(pulled, [{ id: 'fixture-1', url: 'rtmp://127.0.0.1:1935/live/video-first' }]);
     assert.equal(made[0].meta.mode, 'vod');
-    assert.equal(Object.hasOwn(a.session, 'rtmpHandler'), false, 'both observers are finished after the picture');
+    assert.equal(rtmp.activeStreams.get('video-first').mediaFlow.count, 2, 'the watch goes on and counts media (flow): one sound, one picture');
     close(a);
+    assert.equal(Object.hasOwn(a.session, 'rtmpHandler'), false, 'the observer is finished when the publisher leaves');
 
     // A real picture can also arrive while the stream lookup is still pending; do not miss it or wait 20 seconds.
     const slowSetup = defer();
@@ -398,6 +399,60 @@ console.warn = (...args) => warnings.push(args.join(' '));
             assert.equal(ended.filter((e) => e.id === rejectedId).length, 1, 'scheduled cleanup still ends the held stream when reuse is rejected');
             assert.equal(rows.get(rejectedId).is_live, 0);
         } finally { db.reuseRtmpStreamIfActive = realReuse; }
+    }
+
+    // An OBS connected that sends nothing at all by the 20 s timeout (its codec configuration only): no part, not even an
+    // empty one; its first media starts the part within one 15 s check.
+    const first = require('../server/streaming/first-media');
+    readMode = async () => 'vod';
+    const pullsOf = (key) => pulled.filter((p) => p.url.endsWith('/' + key)).length;
+    global.setTimeout = (fn, delay, ...args) => delay === 20000 ? realTimeout(fn, 35, ...args) : realTimeout(fn, delay, ...args);
+    try {
+        const quiet = publish('sends-nothing', 15);
+        await ready('sends-nothing', quiet);
+        quiet.send(9, video.config);
+        const quietId = rtmp.activeStreams.get('sends-nothing').streamId;
+        await until(() => recorder._awaitingMedia.has(quietId) || pullsOf('sends-nothing'), 'the 20 s timeout did not decide');
+        assert.equal(pullsOf('sends-nothing'), 0, 'no part for a publisher that sent nothing by the timeout');
+        quiet.send(8, audio.config);
+        quiet.send(8, audio.frame);
+        await recorder.checkActiveRecordings();
+        await until(() => pullsOf('sends-nothing') === 1, 'its first media did not start the part within one check');
+        close(quiet);
+    } finally { global.setTimeout = realTimeout; }
+
+    // Silent, then recording switched off while it waits: the check hands it to the reconcile once, not every 15 s.
+    const media = require('../server/media-client');
+    let t = Date.now();
+    first._clock.now = () => t;
+    const realReconcile = recorder.reconcileLiveRecordings;
+    try {
+        const off = publish('quiet-then-off', 16);
+        await ready('quiet-then-off', off);
+        publishPicture(off);
+        const offId = rtmp.activeStreams.get('quiet-then-off').streamId;
+        await until(() => recorder.activeRecordings.get(offId)?.vodId, 'its first part did not start');
+        const part = recorder.activeRecordings.get(offId).vodId;
+        t += 11000;
+        media.ingestStatus = async (id) => ({ recording: id !== part, row_recording: false });
+        assert.deepEqual(await recorder.checkActiveRecordings({ now: Date.now() + 60000 }), [offId], 'Media stopped recording the part');
+        assert.ok(recorder._awaitingMedia.has(offId), 'no new part while it sends nothing');
+        readMode = async () => 'none';
+        let reconciles = 0;
+        recorder.reconcileLiveRecordings = async function () { reconciles++; return realReconcile.call(this); };
+        for (let i = 0; i < 4; i++) {
+            t += 1000;
+            off.send(9, video.frame);
+            await recorder.checkActiveRecordings();
+        }
+        assert.equal(reconciles, 1, 'media back: one reconcile, which finds recording off; not one every check');
+        assert.equal(recorder._awaitingMedia.has(offId), false);
+        close(off);
+    } finally {
+        recorder.reconcileLiveRecordings = realReconcile;
+        delete media.ingestStatus;
+        first._clock.now = () => Date.now();
+        readMode = async () => 'vod';
     }
     console.log('rtmp first picture: real parser, recorder readiness and rejected stale setup passed');
 })().catch((err) => { console.error(err); process.exitCode = 1; }).finally(() => {

@@ -57,6 +57,21 @@ function _homeFeedPlace(el, glimpse) {
     list.replaceChildren(...cards);
 }
 
+// Only a timed-out partial needs trimming. Keep the real card nodes so a resize
+// within the six-card layout can reveal another whole row without another read.
+function _homeFeedTrimPartial(entry, columns) {
+    if (!entry.partialCards) return;
+    const list = entry.el.querySelector('.ovfd-list');
+    if (!list) return;
+    const count = Math.floor(entry.partialCards.length / columns) * columns;
+    while (list.children.length > count) {
+        const last = list.lastElementChild;
+        last.querySelectorAll('video').forEach(video => video.pause());
+        last.remove();
+    }
+    for (let i = list.children.length; i < count; i++) list.append(entry.partialCards[i]);
+}
+
 function _homeFeedMount(feed, glimpse, viewerKey, tryMore = true) {
     const el = document.createElement('div');
     const entry = { el, viewerKey, until: Infinity, ready: null };
@@ -99,6 +114,7 @@ function _homeFeedMount(feed, glimpse, viewerKey, tryMore = true) {
             // Swap both for empty copies so that page lands on nodes that are off the page.
             const kept = list.cloneNode(false), end = tail.cloneNode(false);
             kept.append(...cards); end.append(openButton());
+            entry.partialCards = cards;
             list.replaceWith(kept); tail.replaceWith(end);
             // Shared counts its list to know when to stop: one empty stand-in per card it lent us,
             // so a late page asks for no more pages than it would have.
@@ -130,6 +146,7 @@ function _homeFeedMount(feed, glimpse, viewerKey, tryMore = true) {
             if (await more.ready && more.el.querySelector('.ovfd-list').children.length >= glimpse) entry.el = more.el;
         }
         _homeFeedPlace(entry.el, glimpse);
+        if (entry.partialCards) entry.partialCards = [...entry.el.querySelector('.ovfd-list').children];
         return true;
     });
     return entry;

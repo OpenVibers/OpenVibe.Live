@@ -30,8 +30,8 @@ assert.strictEqual(previewAttrs({ preview_url: 'https://openvibe.media/t/vod-632
     ' data-ov-preview="https://openvibe.media/t/vod-6329-1.mp4" data-ov-preview-webm="https://openvibe.media/t/vod-6329-1.webm"');
 // A live row: its DVR playlist as HLS, playing by itself while it is on screen.
 assert.strictEqual(previewAttrs({ preview_url: 'https://openvibe.media/v/6337/dvr.m3u8', preview_webm_url: 'https://openvibe.media/x.webm' }),
-    ' data-ov-preview-hls="https://openvibe.media/v/6337/dvr.m3u8" data-ov-preview-auto');
-assert.ok(previewAttrs({ preview_url: 'https://openvibe.media/v/1/dvr.m3u8?t=1' }).includes('data-ov-preview-auto'), 'a playlist with a query is live too');
+    ' data-ov-preview-hls="https://openvibe.media/v/6337/dvr.m3u8"', 'a live card plays only when somebody asks for it');
+assert.ok(previewAttrs({ preview_url: 'https://openvibe.media/v/1/dvr.m3u8?t=1' }).includes('data-ov-preview-hls'), 'a playlist with a query is live too');
 // Same-origin paths are fine; nothing, protocol-relative, javascript: and http: are not.
 assert.strictEqual(previewAttrs({ preview_url: '/t/x.mp4' }), ' data-ov-preview="/t/x.mp4"');
 for (const bad of [null, '', '//evil.example/x.mp4', 'javascript:alert(1)', 'http://openvibe.media/t/x.mp4', 42]) {

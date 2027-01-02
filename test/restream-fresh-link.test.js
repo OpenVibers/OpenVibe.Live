@@ -148,7 +148,7 @@ let server;
         },
         document: {
             addEventListener() {},
-            getElementById(id) { return id === 'ws-rs-connect' ? box : id === 'ws-rs-rs-status' ? line : id === 'ws-rs-platform' ? { value: 'youtube' } : null; },
+            getElementById(id) { return id === 'ws-rs-connect' ? box : id === 'ws-rs-status' ? line : id === 'ws-rs-platform' ? { value: 'youtube' } : null; },
             querySelectorAll() { return []; },
         },
         localStorage: { getItem() { return null; }, setItem() {} },

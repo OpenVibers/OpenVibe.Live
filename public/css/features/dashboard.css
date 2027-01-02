@@ -656,3 +656,27 @@ body:has(#dash-grid-overlays.ov-arrange-editing) .ov-arrange-bar :is(form[data-a
 /* The help notices' card is in help-notices.css (the studio's chat shows it too). */
 /* The line a ?line= or ?pending= link opened in the Moderation tab. */
 .dash-mod-marked { outline: 2px solid var(--accent); outline-offset: 2px; background: color-mix(in srgb, var(--accent) 10%, transparent); }
+
+/* Who came from where (public/js/dashboard-where-from.js): theme tokens only; a place has a colour and a name. */
+.wf-card { grid-column: 1 / -1; min-width: 0; }
+.wf-pick { min-height: 44px; max-width: 100%; padding: 0 10px; background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius); }
+.wf-sentence { font-size: 1.05rem; color: var(--text-primary); margin: 12px 0; }
+.wf-figure { margin: 0 0 12px; }
+.wf-chart { display: block; width: 100%; height: 160px; background: var(--bg-secondary); border-radius: var(--radius); }
+.wf-line { fill: none; stroke-width: 2; vector-effect: non-scaling-stroke; stroke: var(--text-secondary); }
+.wf-moment-line { stroke: var(--border-light); stroke-dasharray: 3 3; vector-effect: non-scaling-stroke; }
+.wf-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; list-style: none; padding: 0; margin: 8px 0 0; color: var(--text-secondary); }
+.wf-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; background: var(--text-secondary); }
+.wf-c-openvibe { stroke: var(--accent); background: var(--accent); }
+.wf-c-twitch { stroke: var(--info); background: var(--info); }
+.wf-c-kick { stroke: var(--success); background: var(--success); }
+.wf-c-youtube { stroke: var(--danger); background: var(--danger); }
+.wf-c-custom { stroke: var(--warning); background: var(--warning); }
+.wf-moments { list-style: none; padding: 0; margin: 0 0 12px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.wf-moments time { color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.wf-table-wrap { max-width: 100%; overflow-x: auto; margin: 0 0 12px; }
+.wf-table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+.wf-table caption { text-align: left; font-weight: 600; padding: 4px 0; color: var(--text-primary); }
+.wf-table th, .wf-table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.wf-table td { font-variant-numeric: tabular-nums; }
+.wf-note { font-size: 0.85rem; }

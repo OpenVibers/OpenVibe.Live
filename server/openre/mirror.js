@@ -173,8 +173,7 @@ async function finishMirror(sessionId, streamId, state) {
     await require('./recording-link').linkSession({ session_id: sessionId, stream_id: streamId }).catch(() => {});
     try { await db.computeAndCacheStreamAnalytics(streamId); } catch { /* */ }
     try { require('../streaming/broadcast-server').endStream(streamId); } catch { /* */ }
-    // What Live's own RTMP unpublish stops (server/index.js): the RS bridge, chat relays, AI bots.
-    try { require('../integrations/robotstreamer-service').stopForStream(streamId); } catch { /* */ }
+    // What Live's own RTMP unpublish stops (server/index.js): chat relays, AI bots.
     try { require('../integrations/chat-relay-service').stopForStream(streamId); } catch { /* */ }
     try { require('../integrations/ai-chatbot-service').stopForStream(streamId); } catch { /* */ }
     console.log(`[OpenRestream] session ${sessionId} ${state}: stream ${streamId} ended`);

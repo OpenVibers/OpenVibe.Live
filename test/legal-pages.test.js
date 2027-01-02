@@ -73,7 +73,7 @@ const ROOT = path.join(__dirname, '..');
         assert.ok(terms.includes('Streams, clips and chat') && terms.includes('Restreaming to other platforms') && terms.includes('Tips and Vibes'), 'the streaming clauses');
         assert.ok(terms.includes('A ban a streamer gives in their own channel or chat is the streamer’s'), 'a streamer’s ban');
         const privacy = (await get('/privacy')).body;
-        assert.ok(privacy.includes('like RobotStreamer or Kick') && privacy.includes('When you restream, your stream goes to the platforms you connect'), 'privacy: relayed chat and restreams');
+        assert.ok(privacy.includes('like Kick or Twitch') && privacy.includes('When you restream, your stream goes to the platforms you connect'), 'privacy: relayed chat and restreams');
         assert.ok((await get('/dmca')).body.includes('mailto:dmca@openvibe.live') || (await get('/dmca')).body.includes('dmca@openvibe.live'), 'the copyright mailbox');
     });
 

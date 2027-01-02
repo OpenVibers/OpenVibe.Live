@@ -42,7 +42,7 @@ assert.ok(picks.every((b) => b.querySelector('.tour-in-ico')), 'each ends in its
 assert.ok(!/\bPi\b/.test(tourJs.slice(tourJs.indexOf('const SRC'), tourJs.indexOf('const DST'))), 'not only a Pi');
 
 // 2. The hub says what it does; 3. every site OpenRestream streams to (its server/ui/platforms.js), as rows.
-assert.match(document.querySelector('.tour-core small').textContent, /^one stream in, nine out$/);
+assert.match(document.querySelector('.tour-core small').textContent, /^one stream in, eight out$/);
 const sites = [...document.querySelectorAll('.tour-site')].map((li) => li.dataset.node);
 for (const id of ['twitch', 'youtube', 'kick', 'x', 'facebook', 'tiktok', 'linkedin']) assert.ok(sites.includes(id), `${id} is a mark`);
 assert.ok([...document.querySelectorAll('.tour-site')].every((li) => li.querySelector('.tour-site-ico .tour-site-ring') && li.querySelector('.tour-site-ico .tour-site-live')), 'each mark rings and has its live dot');

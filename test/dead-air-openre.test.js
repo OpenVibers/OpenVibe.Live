@@ -11,9 +11,12 @@ const fs = require('fs');
 const path = require('path');
 
 const src = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
-const loop = src.slice(src.indexOf('for (const stream of browserLive) {'), src.indexOf("await endGoneStream(stream, 'dead_air');"));
-assert.ok(loop.length > 0, 'the dead-air loop exists');
-const skip = loop.indexOf("require('./openre/mirror').hasLiveSession(stream.id)");
-const measure = loop.indexOf('deadAir.observe(');
+const call = src.slice(src.indexOf("require('./streaming/dead-air').sweep("), src.indexOf("await endGoneStream(stream, 'dead_air');"));
+assert.ok(call.length > 0, 'the heartbeat loop runs the dead-air sweep');
+assert.ok(call.includes("held: (stream) => require('./openre/mirror').hasLiveSession(stream.id)"), 'what OpenRestream holds is asked of the mirror');
+const sweep = fs.readFileSync(path.join(__dirname, '..', 'server', 'streaming', 'dead-air.js'), 'utf8');
+const loop = sweep.slice(sweep.indexOf('async function sweep('));
+const skip = loop.indexOf('if (await held(stream)) continue;');
+const measure = loop.indexOf('mediaMark(stream');
 assert.ok(skip > 0 && measure > 0 && skip < measure, 'a stream OpenRestream holds is skipped before its bytes are measured');
 console.log('dead air: streams OpenRestream holds are left to OpenRestream');

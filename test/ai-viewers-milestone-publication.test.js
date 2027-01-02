@@ -70,7 +70,6 @@ function holdReads() {
     const auth = require('../server/auth/auth');
     auth.requireAuth = async (req, _res, next) => { req.user = await db.getUserById(user); next(); };
     require('../server/indexnow-notify').pingStreamStarted = () => {};
-    require('../server/integrations/robotstreamer-service').startForStream = async () => {};
     require('../server/integrations/chat-relay-service').startForStream = async () => {};
     require('../server/integrations/ai-chatbot-service').startForStream = () => {};
     // The public notification predates the milestone feature; do not send it from this fixture.

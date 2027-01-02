@@ -330,9 +330,8 @@ router.delete('/streams/:id', async (req, res) => {
 
         await db.endStream(req.params.id, 'staff');
         // A force-end must actually take the stream down everywhere, not just flip is_live:
-        // outbound forwarders (RobotStreamer passthrough, ffmpeg restreams, chat relays), the
+        // outbound forwarders (ffmpeg restreams, chat relays), the
         // signaling room and its viewers, the SFU room and any voice channel.
-        try { require('../integrations/robotstreamer-service').stopForStream(stream.id); } catch (e) { console.warn('[Admin] RS stop failed:', e.message); }
         try { require('../streaming/restream-manager').stopAllForStream(stream.id); } catch (e) { console.warn('[Admin] restream stop failed:', e.message); }
         try { require('../integrations/chat-relay-service').stopForStream(stream.id); } catch { /* non-critical */ }
         try { require('../integrations/ai-chatbot-service').stopForStream(stream.id); } catch { /* non-critical */ }
