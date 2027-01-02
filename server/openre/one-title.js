@@ -21,6 +21,8 @@
  *    The offer stays under its row until that platform has a category for the name (a title-only change keeps it).
  *  - The title and the category are each kept with the platforms they have not reached yet: a pick settles only that
  *    platform's category, so going live still sends a title one of them missed, and only that.
+ *  - Switched off and on again: the next change goes, even the same words; only a category still waiting for picks is
+ *    kept with its offers, so the picks made after switching on again count and going live does not send it again.
  */
 const db = require('../db/database');
 const client = require('./openre-client');
@@ -32,8 +34,9 @@ const TTL_MS = { on: 5 * 60000, off: 60000, away: 15000 };
 const CHOICES = 5;
 const PLATFORM_ID = /^[0-9]{1,20}$/;   // a platform's category id, as OpenRestream takes it
 let opened = null;            // { value: on | off | away, at }: whether OpenRestream has it switched on
-const sent = new Map();       // user → { title, category, missed: { title, category }, picked }: what was sent, the
-                              // platforms each field has not reached yet, and the ids picked for that category
+const sent = new Map();       // user → { title, category, missed: { title, category }, picked, offered }: what was sent,
+                              // the platforms each field has not reached yet, the ids picked for that category, and
+                              // (switched off and on again) the category still waiting for picks, not yet sent again
 const last = new Map();       // user → { at, slot_id, title, category, platforms }
 const tails = new Map();      // user → the end of their queue of sends
 
@@ -76,8 +79,19 @@ async function setOn(userId, on) {
     if (!await reachable(userId)) throw Object.assign(new Error('One title everywhere is not open yet.'), { status: 503, code: 'one_title.off' });
     if (on && await open() === 'away') throw Object.assign(new Error('Twitch and Kick cannot be reached just now. Try again in a minute.'), { status: 503, code: 'one_title.away' });
     await db.run('UPDATE users SET one_title = ? WHERE id = ?', [!!on, Number(userId)]);
-    if (!on) sent.delete(Number(userId));   // switched on again: the next change goes, even the same words
+    if (!on) await inTurn(userId, () => forget(Number(userId)));   // after a send still on its way, not before it
     return stateOf(userId);
+}
+
+/** Switched off: when it is on again the next change goes, even the same words. Only a category that still waits for
+ *  a platform's pick is kept, with those platforms and the ids picked so far: its offers stay under their rows, and a
+ *  pick made after switching on again counts (going live does not ask that platform for the name again). */
+function forget(userId) {
+    const had = sent.get(userId);
+    const category = had && (had.category || had.offered);
+    const waiting = category ? (had.missed.category || []) : [];
+    if (waiting.length) sent.set(userId, { missed: { category: [...waiting] }, picked: { ...had.picked }, offered: category });
+    else sent.delete(userId);
 }
 
 const text = (v, max) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
@@ -139,13 +153,15 @@ async function sendNow(slot, change, again) {
     if (fresh('category', category)) body.category = category;
     if (!Object.keys(body).length) return null;
     // The same category again: a platform that had one picked for it gets that one, not the name it was unsure of.
-    if (body.category && body.category === had.category && Object.keys(had.picked).length) body.category_ids = { ...had.picked };
+    const same = had.category || had.offered;   // the category those ids were picked for (kept through off and on)
+    if (body.category && body.category === same && Object.keys(had.picked).length) body.category_ids = { ...had.picked };
     const def = await streamOf(userId, slot.id);
     if (!def) return null;
     let platforms;
     try {
         platforms = rowsOf(await client.request('PUT', `/api/v1/streams/${encodeURIComponent(def.id)}/channel-info`, { body, subject }));
-        const next = { ...had, missed: { ...had.missed }, picked: body.category && body.category !== had.category ? {} : had.picked };
+        const next = { ...had, missed: { ...had.missed }, picked: body.category && body.category !== same ? {} : had.picked };
+        if (body.category) delete next.offered;   // a category sent again replaces the one kept from before the switch
         for (const f of ['title', 'category']) {
             if (!body[f]) continue;
             next[f] = body[f];
@@ -217,9 +233,12 @@ async function pickNow(userId, platform, id) {
     last.set(userId, { ...last.get(userId), at: new Date().toISOString(), platforms });
     // This platform has a category now: going live does not ask it again for the name it was unsure of. Only its
     // category is settled; a title it missed before still goes.
+    // Picked after switching off and on again: the category kept from before is the one sent (its title is not, so a
+    // title still goes with the next change).
     const had = sent.get(userId);
     if (had && took(now)) {
-        sent.set(userId, { ...had, missed: { ...had.missed, category: (had.missed.category || []).filter((p) => p !== platform) },
+        const { offered, ...rest } = had;
+        sent.set(userId, { ...rest, category: had.category || offered, missed: { ...had.missed, category: (had.missed.category || []).filter((p) => p !== platform) },
             picked: { ...had.picked, [platform]: id } });
     }
     return stateOf(userId);

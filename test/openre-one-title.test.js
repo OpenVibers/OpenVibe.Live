@@ -247,6 +247,58 @@ const pages = require('../server/profiles-elsewhere');
         await oneTitle.send(slot, { title: 'Round three', category: 'Mine craft' }, { by: userId, again: true });
         assert.strictEqual(puts.length, 17, 'both picked: going live sends nothing');
 
+        // ── a long title (140) and category (60), uninterrupted: both picks, then going live sends nothing ─────────
+        const longTitle = 'T'.repeat(140);
+        const longCategory = `Mincraft ${'x'.repeat(51)}`;
+        assert.strictEqual(longCategory.length, 60);
+        const offerFor = (asked) => [offer('twitch', '27471'), offer('kick', '9')].map((p) => ({ ...p, message: `${p.name} has the new title. It has no category called "${asked}".`, unsure: { asked, choices: p.unsure.choices } }));
+        answer = { platforms: offerFor(longCategory) };
+        await save({ title: longTitle, category: longCategory });
+        assert.deepStrictEqual(puts[17].body, { title: longTitle, category: longCategory }, 'both at their longest, as written');
+        answer = { platforms: [row('twitch', 'set', 'Twitch has the new category.'), row('kick', 'unchanged', 'Nothing to change on Kick.')] };
+        assert.strictEqual((await call('PUT', '/restream/one-title/category', { platform: 'twitch', id: '27471' })).status, 200);
+        answer = { platforms: [row('twitch', 'unchanged', 'Nothing to change on Twitch.'), row('kick', 'set', 'Kick has the new category.')] };
+        assert.strictEqual((await call('PUT', '/restream/one-title/category', { platform: 'kick', id: '9' })).status, 200);
+        await oneTitle.send(slot, { title: longTitle, category: longCategory }, { by: userId, again: true });
+        assert.strictEqual(puts.length, 20, 'uninterrupted: both picked, going live sends nothing');
+
+        // ── off-on-before-picks: switched off and on again between the offer and the picks: the picks count ──────
+        const longTitle2 = 'U'.repeat(140);
+        const longCategory2 = `Mincraft ${'y'.repeat(51)}`;
+        answer = { platforms: offerFor(longCategory2) };
+        await save({ title: longTitle2, category: longCategory2 });
+        assert.deepStrictEqual(puts[20].body, { title: longTitle2, category: longCategory2 });
+        assert.strictEqual((await call('PUT', '/restream/one-title', { on: false })).status, 200);
+        assert.strictEqual((await call('PUT', '/restream/one-title', { on: true })).status, 200);
+        rows = (await call('GET', '/restream/one-title')).body.one_title.last.platforms;
+        assert.deepStrictEqual(rows.map((p) => p.choices && p.choices[0].id), ['27471', '9'], 'both offers are still under their rows');
+        answer = { platforms: [row('twitch', 'set', 'Twitch has the new category.'), row('kick', 'unchanged', 'Nothing to change on Kick.')] };
+        assert.strictEqual((await call('PUT', '/restream/one-title/category', { platform: 'twitch', id: '27471' })).status, 200);
+        answer = { platforms: [row('twitch', 'unchanged', 'Nothing to change on Twitch.'), row('kick', 'set', 'Kick has the new category.')] };
+        assert.strictEqual((await call('PUT', '/restream/one-title/category', { platform: 'kick', id: '9' })).status, 200);
+        assert.deepStrictEqual(puts.slice(21).map((p) => p.body), [{ category_ids: { twitch: '27471' } }, { category_ids: { kick: '9' } }]);
+        // Going live: on again, so the title goes once more (Keep title may have written Kick while it was off); the
+        // category both picked for does not, and no offer comes back.
+        answer = { platforms: [row('twitch', 'set', 'Twitch has the new title.'), row('kick', 'set', 'Kick has the new title.')] };
+        await oneTitle.send(slot, { title: longTitle2, category: longCategory2 }, { by: userId, again: true });
+        assert.deepStrictEqual(puts.slice(23).map((p) => p.body), [{ title: longTitle2 }], 'after off and on: the title again, never the picked category');
+        rows = (await call('GET', '/restream/one-title')).body.one_title.last.platforms;
+        assert.deepStrictEqual(rows.map((p) => [p.state, p.choices]), [['set', undefined], ['set', undefined]], 'no offer comes back');
+        await oneTitle.send(slot, { title: longTitle2, category: longCategory2 }, { by: userId, again: true });
+        assert.strictEqual(puts.length, 24, 'and then nothing is left to send');
+        // Picked before switching off, the other not yet: going live after on again sends the category with that pick.
+        const longCategory3 = `Mincraft ${'z'.repeat(51)}`;
+        answer = { platforms: offerFor(longCategory3) };
+        await save({ title: longTitle2, category: longCategory3 });
+        assert.deepStrictEqual(puts[24].body, { category: longCategory3 });
+        answer = { platforms: [row('twitch', 'set', 'Twitch has the new category.'), row('kick', 'unchanged', 'Nothing to change on Kick.')] };
+        assert.strictEqual((await call('PUT', '/restream/one-title/category', { platform: 'twitch', id: '27471' })).status, 200);
+        assert.strictEqual((await call('PUT', '/restream/one-title', { on: false })).status, 200);
+        assert.strictEqual((await call('PUT', '/restream/one-title', { on: true })).status, 200);
+        answer = { platforms: [row('twitch', 'set', 'Twitch has the new title and category.'), row('kick', 'set', 'Kick has the new title.', { asked: longCategory3, choices: [{ id: '9', name: 'Minecraft' }] })] };
+        await oneTitle.send(slot, { title: longTitle2, category: longCategory3 }, { by: userId, again: true });
+        assert.deepStrictEqual(puts[26].body, { title: longTitle2, category: longCategory3, category_ids: { twitch: '27471' } }, 'Twitch keeps the one it picked before the switch');
+
         // ── OpenRestream away (no answer): not the same as off. The switch stays, Keep title keeps resting ─
         open = 'away';
         oneTitle._reset();
