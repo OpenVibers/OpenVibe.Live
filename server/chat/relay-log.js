@@ -9,14 +9,21 @@
  */
 const delivery = require('./chat-delivery');
 
-function logRelay({ platform, channel = null, channelName = null, username, message, avatarUrl = null, sentAt = null, streamId = null, hidden = false, ownsChannel = null } = {}) {
+// A platform's own message identifier is opaque text, not a person's id or a locally made key.
+// Preserve its spelling; an absent or unusable value never produces an invented ref.
+function nativeMessageId(value) {
+    if (Number.isSafeInteger(value) && value > 0) value = String(value);
+    return typeof value === 'string' && value.length > 0 && value.length <= 512 && !/\s|[\x00-\x1f\x7f]/.test(value) ? value : undefined;
+}
+
+function logRelay({ platform, channel = null, channelName = null, username, message, avatarUrl = null, sentAt = null, streamId = null, hidden = false, ownsChannel = null, platformMessageId = null } = {}) {
     if (!platform || !username || message == null || !String(message).trim()) return;
     try {
         const fields = {
             platform: String(platform), channel: channel == null ? undefined : String(channel), channel_name: channelName || undefined,
             username: String(username), message: String(message), avatar_url: avatarUrl || undefined,
             sent_at: sentAt || new Date().toISOString(), stream_id: streamId == null ? undefined : streamId, hidden: !!hidden,
-            owns_channel: ownsChannel === true ? true : undefined,
+            owns_channel: ownsChannel === true ? true : undefined, platform_message_id: nativeMessageId(platformMessageId),
         };
         Object.keys(fields).forEach((k) => { if (fields[k] === undefined) delete fields[k]; });
         const p = delivery.moderate('relay-log', fields);
