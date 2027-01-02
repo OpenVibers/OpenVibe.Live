@@ -200,6 +200,8 @@
                     media.appendChild(video);
                     player = flvjs.createPlayer({ type: 'flv', url, isLive: true }, { enableStashBuffer: false, stashInitialSize: 128, lazyLoad: false, autoCleanupSourceBuffer: true, autoCleanupMaxBackwardDuration: 20, autoCleanupMinBackwardDuration: 8 });
                     player.on('error', (errType, errDetail) => fail(`${errType} ${errDetail || ''}`.trim()));
+                    // Closed properly by the server (an update of Live): a live feed is never complete, so the card tries again.
+                    player.on('loading_complete', () => fail('the server closed the feed'));
                     video.addEventListener('error', () => fail(), { signal });
                     video.addEventListener('loadeddata', frameReady, { signal });
                     video.addEventListener('canplay', frameReady, { signal });

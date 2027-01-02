@@ -534,6 +534,8 @@
         o.flv = player;
         player.attachMediaElement(videoEl);
         player.on(flvjs.Events.ERROR, () => { if (alive(o, session)) dropped(o); });
+        // The server closed the feed properly (an update of Live): a live picture is never "complete", so connect again.
+        player.on(flvjs.Events.LOADING_COMPLETE, () => { if (alive(o, session)) dropped(o); });
         player.load();
     }
 
