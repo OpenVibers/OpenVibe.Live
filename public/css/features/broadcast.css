@@ -3823,7 +3823,7 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .rs-ao-save { justify-content: flex-end; }
 .rs-ao-trouble { flex-wrap: wrap; align-items: center; }
 .rs-ao-trouble > span { flex: 1 1 12em; min-width: 0; }
-@media (pointer: coarse) { .rs-ao-tick, .rs-ao-move, .rs-ao-day, .rs-ao-opt, .rs-ao .btn, .rs-ao-time { min-height: 44px; min-width: 44px; } .rs-ao-switch::after { content: ""; position: absolute; inset: -9px -5px; } .rs-ao-switch[aria-checked="true"] .rs-ao-knob { transform: translateX(28px); } }
+@media (pointer: coarse) { .rs-ao-tick, .rs-ao-move, .rs-ao-day, .rs-ao-opt, .rs-ao .btn, .rs-ao-time { min-height: 44px; min-width: 44px; } .rs-ao-switch::after { content: ""; position: absolute; inset: -9px -5px; } }
 /* A place whose key comes from the connected account, or what that account could not do (OpenRestream stream_key_note). */
 .bc-ws-restream-keynote { margin: 6px 0 0; font-size: .78rem; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
 /* One chat and your accounts (public/js/broadcast-workspace.js _glOneDraw): one quiet line under the places until opened. */
