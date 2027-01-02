@@ -6,6 +6,7 @@
  * Auth: Live's Network service principal (OV_OAUTH_CLIENT_ID / OV_OAUTH_CLIENT_SECRET),
  * client-credentials tokens for audience openvibe.openre. Grants Live needs on openre:
  *   openre.stream.read, openre.stream.write, openre.key.rotate, openre.session.read
+ *   and, with LIVE_CAPTIONS_OUT=1 (server/openre/captions-out.js), openre.session.captions
  * Calls made for a streamer carry X-OV-Subject: <their usr_ subject>.
  *
  * Env:
@@ -137,6 +138,14 @@ async function doorSession(managedStreamId, { subject } = {}) {
         && s.stream_id === def.id && !['ended', 'failed'].includes(s.state));
     return open ? String(open.id) : null;
 }
+/** A stream's caption lines [{ at, text, lang }] for its session there (PUT /api/v1/sessions/:id/captions, grant
+ *  openre.session.captions): → { kept, already, left_out }. `subject` is the streamer. No retry: a line is sent once. */
+async function putCaptions(sessionId, lines, { subject, deadlineMs = 3000 } = {}) {
+    openre();
+    return await wrap('captions', () => sdk.client.json({ service: 'openre', audience: 'openvibe.openre', method: 'PUT',
+        path: `/api/v1/sessions/${encodeURIComponent(sessionId)}/captions`, json: { lines }, timeoutMs: deadlineMs, deadlineMs, retries: 0,
+        headers: subject ? { 'X-OV-Subject': subject } : {} }));
+}
 const endSession = async (sessionId, { subject, reason } = {}) => await wrap('session end', () => openre().sessions.end(sessionId, { subject, reason }));
 
 /** A person's destinations and their outputs there (the Restream tab on OpenRestream, server/openre/destinations.js).
@@ -157,4 +166,4 @@ function manageUrl(streamId) {
 
 function _reset() { sdk = null; }
 
-module.exports = { enabled, settings, request, streamForSlot, createStreamForSlot, updateStream, rotateKey, getStream, getSession, playback, destinationViewers, NO_DESTINATION_DEFINITION, announceFeed, doorSession, endSession, outputs, manageUrl, OpenReError, _reset };
+module.exports = { enabled, settings, request, streamForSlot, createStreamForSlot, updateStream, rotateKey, getStream, getSession, playback, destinationViewers, NO_DESTINATION_DEFINITION, announceFeed, doorSession, putCaptions, endSession, outputs, manageUrl, OpenReError, _reset };

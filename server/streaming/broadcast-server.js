@@ -52,6 +52,8 @@ const viewerHealth = require('./viewer-health');
 const { createCaptionSessions, sanitizeCue, makeCueRateLimiter } = require('../ai/caption-sessions');
 const captionSessions = createCaptionSessions();
 const captionCueRate = makeCueRateLimiter();
+// The same final lines, on to the stream's OpenRestream places (LIVE_CAPTIONS_OUT, off by default; never throws).
+const captionsOut = require('../openre/captions-out');
 
 const WS_HEARTBEAT_MS = 30000;
 // One studio page holds a stream (12-29: a stream open in two pages of a phone threw itself off the air, 38 connections
@@ -546,6 +548,7 @@ class BroadcastServer extends EventEmitter {
                 // segment at or below the old feed's last sequence.
                 captionSessions.end(String(streamId), { discard: true });
                 captionCueRate.forget(String(streamId));
+                captionsOut.stop(streamId);
             }
             room.broadcaster = ws;
             console.log(`[Broadcast] Broadcaster connected: stream ${streamId} (${user.username})`);
@@ -679,6 +682,9 @@ class BroadcastServer extends EventEmitter {
                 this.safeSend(ws, { type: 'caption-cue', ...cue });
             }
         }
+        const room = this.rooms.get(streamId);
+        const studio = room && room.broadcaster ? this.clients.get(room.broadcaster) : null;
+        captionsOut.take(streamId, cue, { owner: studio && studio.user ? studio.user.id : null });
     }
 
     handleMessage(ws, msg) {
@@ -767,6 +773,7 @@ class BroadcastServer extends EventEmitter {
                 if (config.captions && config.captions.enabled && client.role === 'broadcaster' && room.broadcaster === ws) {
                     captionSessions.end(String(client.streamId), { discard: true });
                     captionCueRate.forget(String(client.streamId));
+                    captionsOut.stop(client.streamId);
                 }
                 break;
             }
@@ -1028,6 +1035,7 @@ class BroadcastServer extends EventEmitter {
                 if (wasCurrentBroadcaster) {
                     captionSessions.end(String(client.streamId), { discard: true });
                     captionCueRate.forget(String(client.streamId));
+                    captionsOut.stop(client.streamId);
                 }
 
                 // Start a grace timer — if the broadcaster doesn't come back, end the stream cleanly. A studio that said
@@ -2223,6 +2231,7 @@ class BroadcastServer extends EventEmitter {
         // kept) and decode its queued windows for a stream that has ended.
         captionSessions.end(String(streamId), { discard: true });
         captionCueRate.forget(String(streamId));
+        captionsOut.stop(streamId);
 
         // Close broadcaster WS
         if (room.broadcaster) {
