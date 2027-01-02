@@ -462,6 +462,33 @@ Tests: `test/captions-out.test.js` (the batches, the times and languages, no ses
 the feed attaching during the lookup, captions off, browser voices switched off before their batch, a failure, a hanging OpenRestream under the broadcast
 socket, and the real client against a fake OpenRestream).
 
+### Each place's switch, in the Restream tab
+
+For a person whose places are on OpenRestream, each place's card says "Captions: on, in English" or "Captions: off",
+and its form has **Captions** (openvibe-shared's switch): "Your words show under the video there, for people who switch
+captions on", the language you speak (the channel's language first), and for YouTube the optional caption address
+(YouTube Studio, "POST captions to URL"). Off for every place until its person turns it on.
+
+- **Shown only while captions are on at OpenRestream:** it answers a destination's `captions`, `captions_lang` and
+  `has_captions_url` only with `OPENRE_CAPTIONS` on, so that is the one field Live reads; no change there was needed.
+  `GET /api/restream/destinations` passes them on, with `captions: { lang, langs }` for the form while any place has them.
+- **Saved there:** `PUT`/`POST /api/restream/destinations` take `captions` (boolean), `captions_lang` (a BCP 47 tag,
+  read as OpenRestream reads it: up to three subtags such as `zh-Hant-TW`, sent in its usual form, `pt-br` as `pt-BR`;
+  turned on without one, the channel's language, the one Live sends its lines in) and `captions_url` (`null` removes
+  it, blank keeps it). A new place added with the switch off keeps the language and address chosen for it, still off.
+  They go to OpenRestream as its fields (`server/openre/destinations.js`); the address is sealed
+  there, never kept, answered or logged by Live. A place that takes none (Kick, an unknown server) is refused there
+  with the reason (`400 openre.captions_not_here`), and the form says it. Anything else (Live's own restreaming, or
+  captions off there) is left out, as before.
+- **Not yet:** whether captions reached a place after a stream. OpenRestream's outputs say nothing of it today (its
+  docs/captions.md, "Not yet"): the YouTube POST only writes a line in the place's log, the captions in the video none.
+
+Tests: `test/openre-restream-captions.test.js` (the routes over a fake OpenRestream that answers and refuses as it
+does, captions on and off there, a rename keeping `zh-Hant-TW`, a place added off with its language and address, and a
+person on Live's own restreaming) and `test/restream-captions-chrome.test.js` (the cards and the form at 390 and 1280 px,
+light and dark: the switch's 44 px row, no layout jump when it turns, the address never shown again; and a YouTube place
+added with the switch turned on and off again, kept off with its language and address).
+
 ## Tests
 
 - `test/openre-hold-rtmp.test.js`: the real RTMP server and a real RTMP publisher: killed without a goodbye (held, not

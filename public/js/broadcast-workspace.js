@@ -4976,6 +4976,7 @@ async function _wsLoadRestreamDests(managedStreamId) {
         ]);
         if (_wsState.selectedId !== managedStreamId || !container.isConnected) return;
         _wsRestreamDests = data.destinations || [];
+        window.ovRestreamCaptions?.took(data);   // the languages, while OpenRestream has captions on
         _wsRenderRestreamList(container);
         _wsShowRestreamPlaces(container, places);
         if (window.ovRestreamWhere) window.ovRestreamWhere.show(container, managedStreamId, { count: _wsRestreamDests.length, limit: places && places.limit, isCurrent: () => _wsState.selectedId === managedStreamId });
@@ -5114,6 +5115,7 @@ function _wsRenderRestreamList(container) {
             ${d.page_there && window.ovPageThere && window.ovPageThere.titles[d.platform] ? `<button type="button" class="ovk-btn ovk-btn--quiet bc-ws-page-there" onclick="ovPageThere.openSite(_wsState.selectedId, '${d.platform}')">${esc(window.ovPageThere.titles[d.platform])}</button>` : ''}
         </div>`;
     }).join('');
+    window.ovRestreamCaptions?.mark(container, _wsRestreamDests);   // "Captions: on, in English", on OpenRestream
     if (window.ovRestreamWhere) window.ovRestreamWhere.mark(container);   // "OpenVibe's server took over", kept on a redraw
 }
 
@@ -5384,6 +5386,9 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         </footer>
     </div>`;
 
+    // Captions on the place (restream-captions.js): only while OpenRestream answers its switch.
+    const captionsPart = window.ovRestreamCaptions?.part(existing) || null;
+    if (captionsPart) overlay.querySelector('#ws-rs-rtmp-fields > details')?.before(captionsPart);
     _wsShowOverlay(overlay);
     const field = (id) => document.getElementById(id);
     const platformField = field('ws-rs-platform');
@@ -5435,6 +5440,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
         tiles.forEach(item => item.setAttribute('aria-pressed', String(item === tile)));
         _wsSetRestreamStatus('');
         _wsRestreamPlatformChanged();
+        window.ovRestreamCaptions?.sync(captionsPart, next);
         _wsSyncRestreamTransport();
         _wsSyncKeyByAccount();
         syncSave();
@@ -5493,6 +5499,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
             srt_latency_ms: parseInt(document.getElementById('ws-rs-srt-latency')?.value) || null,
         };
         if (!isEdit) body.managed_stream_id = slot;
+        if (captionsPart) Object.assign(body, window.ovRestreamCaptions.fields(captionsPart, platform));
         const keepTitle = document.getElementById('ws-rs-keep-title');
         if (keepTitle) body.keep_title = keepTitle.checked;
         // Passphrase: blank keeps the saved one; the checkbox removes it; text replaces it.

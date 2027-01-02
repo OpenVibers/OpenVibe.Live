@@ -105,17 +105,20 @@ function liveRow(d, ref) {
         // plain words; never the key. Only when there is something to say, so a typed key's answer is Live's row shape.
         ...(d.stream_key_from === 'account' ? { stream_key_from: 'account' } : {}),
         ...(typeof d.stream_key_note === 'string' && d.stream_key_note ? { stream_key_note: d.stream_key_note.slice(0, 300) } : {}),
+        // Captions on the place (OpenRestream OPENRE_CAPTIONS): it answers these three only while captions are on there,
+        // so the Restream tab shows the switch only then. YouTube's caption address itself never comes back.
+        ...(typeof d.captions === 'boolean' ? { captions: d.captions, captions_lang: d.captions_lang || null, has_captions_url: Boolean(d.has_captions_url) } : {}),
     };
 }
 
 const OWN = ['channel_url', 'chat_relay', 'keep_title', 'powerchat_relay', 'powerchat_count_views', 'connection_id'];
 const THERE = ['name', 'server_url', 'stream_key', 'quality_preset', 'custom_video_bitrate', 'custom_audio_bitrate', 'custom_fps',
-    'custom_encoder_preset', 'srt_latency_ms', 'srt_passphrase'];
+    'custom_encoder_preset', 'srt_latency_ms', 'srt_passphrase', 'captions_lang', 'captions_url'];
 /** Live's fields → OpenRestream's patch (its on/off are booleans) and the ref's own columns. */
 function split(fields) {
     const there = {}, own = {};
     for (const k of THERE) if (fields[k] !== undefined) there[k] = fields[k];
-    for (const k of ['enabled', 'auto_start']) if (fields[k] !== undefined) there[k] = Boolean(Number(fields[k]));
+    for (const k of ['enabled', 'auto_start', 'captions']) if (fields[k] !== undefined) there[k] = Boolean(Number(fields[k]));
     for (const k of OWN) if (fields[k] !== undefined) own[k] = k === 'channel_url' || k === 'connection_id' ? fields[k] : bit(Number(fields[k]));
     return { there, own };
 }
