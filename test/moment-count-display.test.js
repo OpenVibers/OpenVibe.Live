@@ -68,7 +68,7 @@ console.log('moment-count-display: all synthetic display checks passed');
             return new Promise(resolve => { pending = () => resolve({ items: [{ ...item, key: opts.body.keys[0] }] }); });
         },
     });
-    vm.runInContext(app.slice(app.indexOf('const ovWatchMoment ='), app.indexOf('// OpenVibeViews arrives')), ctx);
+    vm.runInContext(app.slice(app.indexOf('const ovWatchMoment ='), app.indexOf('function handleLinkClick(')), ctx);
     const show = () => report([{ target: card, isIntersecting: true, intersectionRatio: .5 }]);
     const hide = () => report([{ target: card, isIntersecting: false, intersectionRatio: 0 }]);
     ctx.homeMomentsPicks(row, [{ title: 'Frame', href: '/example', thumbnail: undefined }]);
@@ -91,4 +91,55 @@ console.log('moment-count-display: all synthetic display checks passed');
     show();
     assert.equal(timers.size, 0);
     console.log('moment visibility: held reply, on-screen grant, withdrawal and opt-out passed');
+
+    // A direct, cold visit to /moments: no card carries a marker yet (AI clip cards have none of their own), so the
+    // navbar fetches Shared's ov-views.js only after Live arms one. Shared counts a marker that stays in sight for one
+    // second from when it is there; Live's marker must outlast that second and still leave a parked page.
+    optedOut = false;
+    let clock = 0, seq = 0;
+    const queue = [];
+    ctx.Date = class extends Date { static now() { return clock; } };
+    ctx.setTimeout = (fn, delay) => { queue.push({ id: ++seq, at: clock + (delay || 0), fn }); return seq; };
+    ctx.clearTimeout = id => { const i = queue.findIndex(t => t.id === id); if (i >= 0) queue.splice(i, 1); };
+    ctx.api = async (path, opts) => ({ items: opts.body.keys.map(key => ({ ...item, key })) });
+    async function visit(lateMs, steps) {
+        delete window.OpenVibeViews;
+        clock = 0;
+        queue.length = 0;
+        let impressions = 0, sharedTimer = 0;
+        const c = ctx.homeMomentCard({ ...item, key: 'late:' + lateMs, href: '/late/' + lateMs, title: 'Late' });
+        document.body.append(c);
+        // Shared (ov-views.js track): one second in sight after it has loaded, cancelled when the marker goes.
+        const shared = () => {
+            if (!window.OpenVibeViews) return;
+            const marked = c.getAttribute('data-ov-view') === ref;
+            if (marked && !sharedTimer) sharedTimer = ctx.setTimeout(() => { sharedTimer = -1; impressions++; }, 1000);
+            else if (!marked && sharedTimer > 0) { ctx.clearTimeout(sharedTimer); sharedTimer = 0; }
+        };
+        const see = on => { report([{ target: c, isIntersecting: on, intersectionRatio: on ? 1 : 0 }]); shared(); };
+        ctx.setTimeout(() => { window.OpenVibeViews = {}; }, lateMs);
+        const until = async end => {
+            while (queue.length) {
+                queue.sort((a, b) => a.at - b.at || a.id - b.id);
+                if (queue[0].at > end) break;
+                const t = queue.shift();
+                clock = t.at;
+                await t.fn();
+                shared();
+            }
+            clock = end;
+        };
+        see(true);
+        for (const [at, on] of steps || []) { await until(at); see(on); }
+        await until(lateMs + 20000);
+        assert.equal(c.hasAttribute('data-ov-view'), false, 'no marker is left on a parked page');
+        see(false); see(true);
+        await until(clock + 20000);
+        assert.equal(c.hasAttribute('data-ov-view'), false, 'a card already counted is not armed again');
+        c.remove();
+        return impressions;
+    }
+    for (const late of [0, 300, 800, 5000]) assert.equal(await visit(late), 1, `Shared ${late} ms after the marker: one impression`);
+    assert.equal(await visit(800, [[400, false], [1000, true]]), 1, 'out of sight before Shared came: the next sight counts once');
+    console.log('moment visibility: Shared loaded after the marker still counts one impression');
 })().catch(err => { console.error(err); process.exitCode = 1; });

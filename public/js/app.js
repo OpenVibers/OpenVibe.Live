@@ -1403,8 +1403,9 @@ const ovWatchMoment = (() => {
     function clear(card, c) {
         clearTimeout(c.timer);
         c.pending = false;
-        if (c.since && Date.now() - c.since >= 1000) seen.add(card);
-        c.since = 0;
+        if (c.live && Date.now() - c.live >= 1000) seen.add(card);
+        c.since = c.live = 0;
+        c.arm = null;
         card.removeAttribute('data-ov-view');
         c.draw(null);
     }
@@ -1437,13 +1438,19 @@ const ovWatchMoment = (() => {
                 if (!ovMomentCountPlace(item)) continue;
                 c.draw(item);
                 if (!seen.has(card)) {
+                    const arm = c.arm = {};
                     c.since = Date.now();
                     card.setAttribute('data-ov-view', item.view_ref);
-                    // Shared counts once after one second. Don't leave a marker on a parked page.
-                    c.timer = setTimeout(() => {
-                        seen.add(card);
-                        card.removeAttribute('data-ov-view');
-                    }, 1500);
+                    // Shared counts once after one second in sight. Don't leave a marker on a parked page, but on a cold
+                    // visit the navbar only fetches ov-views.js once this marker is there: its second starts then, so ours does too.
+                    whenOpenVibeViews(() => {
+                        if (cards.get(card) !== c || c.arm !== arm) return;
+                        c.live = Date.now();
+                        c.timer = setTimeout(() => {
+                            seen.add(card);
+                            card.removeAttribute('data-ov-view');
+                        }, 1500);
+                    });
                 }
             }
         }
@@ -1476,7 +1483,7 @@ const ovWatchMoment = (() => {
         if (cards.get(card)?.key === key) return;
         if (cards.has(card)) { forget(card); seen.delete(card); }
         if (!io) init();
-        cards.set(card, { key, draw, since: 0, pending: false });
+        cards.set(card, { key, draw, since: 0, live: 0, arm: null, pending: false });
         io.observe(card);
     };
 })();
