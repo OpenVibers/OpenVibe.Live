@@ -3571,6 +3571,8 @@ html[data-ov-motion="off"] .gl-slot-live-dot { animation: none; }
 .gl-wait-dot { flex: none; width: 10px; height: 10px; margin-top: 6px; border-radius: 50%; background: var(--accent);
     box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent); animation: gl-breathe 2.4s var(--ov-ease-in-out, ease-in-out) infinite; }
 @keyframes gl-breathe { 50% { opacity: 0.4; } }
+/* Captions for an encoder's stream (broadcast-workspace.js _glCaptionsHTML): one switch row, the whole row its target. */
+.gl-captions { margin-bottom: 12px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg-secondary); }
 /* The AI card for someone who has never streamed (broadcast-workspace.js _glAiIntroLoad): before Go live, in the flow,
    never over it. One column on a phone, two once there is room (a phone sideways, a laptop). Theme tokens only. */
 .gl-ai-intro { margin: 12px 0; padding: 14px; border-radius: 14px; min-width: 0;

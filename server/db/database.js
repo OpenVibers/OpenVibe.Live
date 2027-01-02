@@ -2400,6 +2400,7 @@ async function updateManagedStream(managedStreamId, userId, fields) {
         'slot_clip_notify_enabled', 'slot_powerchat_relay', 'slot_powerchat_count_rs_views',
         'weather_zip', 'weather_detail', 'weather_show_location', 'mic_only_image',
         'pip_source_msid', 'pip_defaults', 'content_labels', 'bot_attach', 'unlisted', 'where_from', 'chat_moments', 'everybody_plays',
+        'encoder_captions',
     ]);
     const updates = [];
     const params = [];
