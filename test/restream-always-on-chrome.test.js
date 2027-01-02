@@ -24,21 +24,33 @@ const view = {
 };
 const page = (theme) => `<!doctype html><html lang="en" data-theme="${theme}" data-theme-mode="${theme}" class="${theme === 'light' ? 'theme-light' : ''}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="/css/style.css"><link rel="stylesheet" href="/css/features/broadcast.css"><title>Always on</title>${theme === 'light' ? '<style>:root{--bg-primary:#f6f7fb;--bg-card:#fff;--text-primary:#14161c;--text-secondary:#4a5060;--text-muted:#5f6675;color-scheme:light}body{background:#f6f7fb!important;color:#14161c}</style>' : ''}</head><body style="padding:16px">
-<div style="max-width:640px"><div id="a"><div id="list-a"></div></div><div id="b"><div id="list-b"></div></div><div id="c"><div id="list-c"></div></div></div>
+<div style="max-width:640px"><div id="a"><div id="list-a"></div></div><div id="b"><div id="list-b"></div></div><div id="c"><div id="list-c"></div></div><div id="d"><div id="list-d"></div></div><div id="e"><div id="list-e"></div></div></div>
 <script>
 window.calls = [];
 window.view = ${JSON.stringify(view)};
-window.fail = null;
-window.api = async (p, o) => {
-    calls.push(((o && o.method) || 'GET') + ' ' + p + (o && o.body ? ' ' + JSON.stringify(o.body) : ''));
-    if (p.includes('managed_stream_id=2')) return { always_on: { ...view, choices: [], recordings: [], places: [], now: { plays: false, why: 'Choose a recording to play.' } } };
-    if (p.includes('managed_stream_id=3')) return { always_on: null };
-    if (o && o.method === 'PUT') {
-        if (fail) throw new Error(fail);
-        const b = o.body;
-        view = { ...view, on: b.on, recordings: b.recordings, hours: b.hours, time_zone: b.time_zone, now: b.on ? { plays: true, why: 'Up next: the first one on one place.' } : { plays: false, why: 'Always on is off.' } };
-    }
-    return { always_on: JSON.parse(JSON.stringify(view)) };
+window.fail = null;       // a PUT throws these words
+window.readFail = null;   // a GET throws this, as api() does ({ status, message, data })
+window.holdNext = null;   // 'GET' or 'PUT': that next call waits for release()
+window.release = null;
+window.lastPut = null;
+window.api = (p, o) => {
+    const method = (o && o.method) || 'GET';
+    calls.push(method + ' ' + p + (o && o.body ? ' ' + JSON.stringify(o.body) : ''));
+    const held = holdNext === method ? (holdNext = null, new Promise((r) => { release = r; })) : null;
+    const answer = (async () => {
+        if (held) await held;
+        if (method === 'GET' && readFail) throw readFail;
+        if (p.includes('managed_stream_id=2')) return { always_on: { ...view, choices: [], recordings: [], places: [], now: { plays: false, why: 'Choose a recording to play.' } } };
+        if (p.includes('managed_stream_id=3')) return { always_on: null };
+        if (method === 'PUT') {
+            if (fail) throw new Error(fail);
+            const b = o.body;
+            view = { ...view, on: b.on, recordings: b.recordings, hours: b.hours, time_zone: b.time_zone, now: b.on ? { plays: true, why: 'Up next: the first one on one place.' } : { plays: false, why: 'Always on is off.' } };
+        }
+        return { always_on: JSON.parse(JSON.stringify(view)) };
+    })();
+    if (method === 'PUT') lastPut = answer;
+    return answer;
 };
 window.toasts = [];
 window.toast = (m, k) => toasts.push(k + ': ' + m);
@@ -140,10 +152,62 @@ const json = async (p, expr) => JSON.parse(await p.evaluate(`JSON.stringify(${ex
             assert.ok(await p.evaluate(`until(() => toasts.some((t) => t.startsWith('error: Always on could not be reached')), 3000)`), `${at}: the error in plain words`);
             assert.strictEqual(await p.evaluate(`document.querySelector('#a [role=switch]').getAttribute('aria-checked')`), 'true', `${at}: still on after the failed change`);
             fit(await json(p, 'look()'), 'switched on');
+
+            // Unsaved edits and the switch: it sends the saved plan with only the switch turned, and the edits stay edits.
+            await p.evaluate(`fail = null; document.querySelector('#a .rs-ao-rec:nth-child(2) .rs-ao-tick').click();
+                for (let i = 0; i < 7; i++) document.querySelector('#a .rs-ao-day[aria-pressed=true]').click()`);
+            const edits = `JSON.stringify([!!document.querySelector('#a .rs-ao-save'), document.querySelectorAll('#a .rs-ao-rec.is-on').length, document.querySelectorAll('#a .rs-ao-day[aria-pressed=true]').length])`;
+            assert.strictEqual(await p.evaluate(edits), '[true,1,0]', `${at}: one recording unticked and no day: not saved yet`);
+            const zoneSaved = await p.evaluate('view.time_zone');
+            await p.evaluate(`document.querySelector('#a [role=switch]').click()`);
+            assert.ok(await p.evaluate(`until(() => toasts.includes('success: Always on is off.'), 3000)`), `${at}: switched off`);
+            const flip = await p.evaluate(`calls.filter((c) => c.startsWith('PUT')).pop()`);
+            assert.deepStrictEqual(JSON.parse(flip.slice(flip.indexOf('{'))), { managed_stream_id: 1, on: false, recordings: ['rec_1', 'rec_2'], hours: [{ days: [1, 2, 3, 4, 5, 6, 7], from: '18:00', to: '23:00' }], time_zone: zoneSaved },
+                `${at}: the switch saved the saved plan, not the edits`);
+            assert.strictEqual(await p.evaluate(`document.querySelector('#a [role=switch]').getAttribute('aria-checked')`), 'false');
+            assert.strictEqual(await p.evaluate(edits), '[true,1,0]', `${at}: after the switch the edits are still there, with Save`);
+
+            // The places reload mid-edit (broadcast-workspace asks show() again): the edits stay.
+            await p.evaluate(`ovRestreamAlwaysOn.show(document.getElementById('list-a'), 1, {})`);
+            assert.strictEqual(await p.evaluate(edits), '[true,1,0]', `${at}: a reload keeps the edits`);
+
+            // A read that fails says why, with Try again; the last plan and the edits stay on a card already drawn.
+            const away = 'Always on could not be reached right now. Nothing changed. Try again soon.';
+            await p.evaluate(`readFail = { status: 502, message: ${JSON.stringify(away)}, data: { error: ${JSON.stringify(away)}, code: 'always_on.away' } };
+                ovRestreamAlwaysOn.show(document.getElementById('list-a'), 1, {})`);
+            assert.strictEqual(await p.evaluate(`document.querySelector('#a .rs-ao-trouble span').textContent`), away, `${at}: the reason a read failed`);
+            assert.strictEqual(await p.evaluate(edits), '[true,1,0]', `${at}: a failed read keeps the plan and the edits`);
+            fit(await json(p, 'look()'), 'a read failed');
+            await p.evaluate(`ovRestreamAlwaysOn.show(document.getElementById('list-d'), 1, {})`);
+            assert.deepStrictEqual(await json(p, `[document.querySelector('#d .rs-ao-trouble span') && document.querySelector('#d .rs-ao-trouble span').textContent, !!document.querySelector('#d [role=switch]')]`),
+                [away, false], `${at}: no card yet: one that says why, no switch`);
+            await p.evaluate(`readFail = { status: 502, message: 'Request failed', data: {} }; ovRestreamAlwaysOn.show(document.getElementById('list-e'), 1, {})`);
+            assert.strictEqual(await p.evaluate(`document.querySelectorAll('#e .rs-ao').length`), 0, `${at}: a failure Always on did not answer, with nothing drawn: still nothing`);
+            await p.evaluate(`readFail = null; document.querySelector('#d [data-k=retry]').click()`);
+            assert.ok(await p.evaluate(`until(() => document.querySelector('#d [role=switch]'), 3000)`), `${at}: Try again draws the card`);
+            await p.evaluate(`document.querySelector('#a [data-k=retry]').click()`);
+            assert.ok(await p.evaluate(`until(() => !document.querySelector('#a .rs-ao-trouble'), 3000)`), `${at}: Try again clears the reason`);
+            assert.strictEqual(await p.evaluate(edits), '[true,1,0]', `${at}: and the edits are still there`);
+            await p.evaluate(`document.querySelector('#a [data-k=undo]').click()`);
+
+            // Another slot while a change is on its way: its error is not said over the new slot's card.
+            await p.evaluate(`holdNext = 'PUT'; fail = 'The old slot said no.'; document.querySelector('#a [role=switch]').click()`);
+            await p.evaluate(`ovRestreamAlwaysOn.show(document.getElementById('list-a'), 2, {})`);
+            await p.evaluate(`(async () => { release(); await lastPut.catch(() => {}); })()`);
+            assert.deepStrictEqual(await json(p, `[toasts.filter((t) => t.includes('old slot')), document.querySelector('#a .rs-ao-now').textContent, document.querySelector('#a [role=switch]').disabled]`),
+                [[], 'Choose a recording to play.', false], `${at}: the old slot's answer stays with the old slot`);
+            // While another slot's card is still loading, the old card is gone: no click can send it to the new slot.
+            const puts = await p.evaluate(`fail = null; calls.filter((c) => c.startsWith('PUT')).length`);
+            await p.evaluate(`window.pending = (holdNext = 'GET', ovRestreamAlwaysOn.show(document.getElementById('list-a'), 1, {})); true`);
+            const loading = await json(p, `(() => { const sw = document.querySelector('#a [role=switch]'); if (sw) sw.click(); return !!sw; })()`);
+            await p.evaluate(`(async () => { release(); await pending; })()`);
+            assert.strictEqual(loading, false, `${at}: no card while the new slot loads`);
+            assert.strictEqual(await p.evaluate(`calls.filter((c) => c.startsWith('PUT')).length`), puts, `${at}: nothing sent while it loads`);
+            assert.strictEqual(await p.evaluate(`document.querySelectorAll('#a .rs-ao-rec').length`), 3, `${at}: slot 1's card again`);
             await p.close();
             await ctx.dispose();
         }
-        console.log('restream-always-on-chrome: switch, sentence, now, recordings (picture, title or day, length, why not) to tick and order, hours on days, places with reasons, empty state; saves in order; errors in plain words; 390/1280 dark/light inside the screen, own controls, 44 px on touch');
+        console.log('restream-always-on-chrome: switch, sentence, now, recordings (picture, title or day, length, why not) to tick and order, hours on days, places with reasons, empty state; saves in order; the switch saves only the switch and edits stay through it and a reload; a failed read says why with Try again; each slot keeps its own answers; errors in plain words; 390/1280 dark/light inside the screen, own controls, 44 px on touch');
     } finally {
         await browser.close().catch(() => {});
         server.close();

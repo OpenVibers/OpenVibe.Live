@@ -3816,6 +3816,8 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .rs-ao-places .is-off > [data-ov-icon] { color: var(--text-muted); }
 .rs-ao-add { justify-self: start; }
 .rs-ao-save { justify-content: flex-end; }
+.rs-ao-trouble { flex-wrap: wrap; align-items: center; }
+.rs-ao-trouble > span { flex: 1 1 12em; min-width: 0; }
 @media (pointer: coarse) { .rs-ao-tick, .rs-ao-move, .rs-ao-day, .rs-ao-opt, .rs-ao-switch, .rs-ao .btn, .rs-ao-time { min-height: 44px; min-width: 44px; } .rs-ao-switch { width: 56px; } .rs-ao-knob { top: 11px; } .rs-ao-switch[aria-checked="true"] .rs-ao-knob { transform: translateX(28px); } }
 /* A place whose key comes from the connected account, or what that account could not do (OpenRestream stream_key_note). */
 .bc-ws-restream-keynote { margin: 6px 0 0; font-size: .78rem; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }

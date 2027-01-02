@@ -2,13 +2,14 @@
  * under the places: one switch, what it does in one sentence, what it would do right now and why not (OpenRestream's
  * own words), the stream's finished recordings to tick and put in order, Any time or hours on days, and which places
  * carry it and which do not, with the reason. Nothing is drawn while the server answers null (switch off, the slot not
- * on OpenRe.Stream). The switch saves at once; the other choices save with Save. Built with DOM nodes only, our own
- * controls (no native checkbox or select) and icons (data-ov-icon).
+ * on OpenRe.Stream). The switch saves at once, the saved plan with only the switch turned; the other choices save with Save,
+ * and stay while the places reload or the switch is turned. A read that fails says why, with Try again. Built with DOM
+ * nodes only, our own controls (no native checkbox or select) and icons (data-ov-icon).
  */
 (function () {
     'use strict';
     const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-    const state = new WeakMap();   // container → { slotId, saved, draft, isCurrent, asked, busy }
+    const state = new WeakMap();   // container → { shown (the slot drawn), saved, draft, error, isCurrent, asked, busy }
     const el = (tag, attrs, ...kids) => {
         const n = document.createElement(tag);
         for (const [k, v] of Object.entries(attrs || {})) {
@@ -31,66 +32,102 @@
     const plan = (v) => ({ on: v.on, recordings: [...v.recordings], hours: v.hours.map((h) => ({ days: [...h.days], from: h.from, to: h.to })), time_zone: v.time_zone });
     const zone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; } };
 
+    // Edits the person made and has not saved: the draft against the saved plan, the switch left out (it saves at once).
+    const edited = (s) => Boolean(s.saved && s.draft) && JSON.stringify(plan({ ...s.saved, on: s.draft.on })) !== JSON.stringify(s.draft);
+    const AWAY = 'Always on could not be read right now. Try again soon.';
+
     async function show(container, slotId, { isCurrent = () => true } = {}) {
         if (!container || !container.parentElement) return;
-        const s = state.get(container) || { asked: 0 };
-        s.slotId = slotId; s.isCurrent = isCurrent;
-        const mine = ++s.asked;
+        const s = state.get(container) || { asked: 0, shown: null, busy: 0 };
         state.set(container, s);
-        let a = null;
-        try { a = (await api(`/restream/always-on?managed_stream_id=${encodeURIComponent(slotId)}`)).always_on; } catch { a = null; }
-        if (s.asked !== mine || !isCurrent() || !container.isConnected) return;
-        took(container, a);
-    }
-
-    function took(container, a) {
-        const s = state.get(container);
-        s.saved = a;
-        s.draft = a ? plan(a) : null;
-        draw(container);
-    }
-
-    async function save(container, draft, done) {
-        const s = state.get(container);
-        if (s.busy) return;
-        s.busy = true;
+        s.isCurrent = isCurrent;
         const mine = ++s.asked;
-        draw(container);
-        const body = { managed_stream_id: s.slotId, ...draft, time_zone: draft.hours.length ? zone() : draft.time_zone };
+        // Another slot: the old card goes at once, so no click on it can reach this slot, and its edits are not carried over.
+        if (s.shown !== slotId) { Object.assign(s, { shown: null, saved: null, draft: null, error: null, busy: 0 }); draw(container); }
+        let a = null, error = null;
         try {
-            const r = await api('/restream/always-on', { method: 'PUT', body });
-            s.busy = false;
-            if (s.asked !== mine || !s.isCurrent()) return;
-            took(container, r.always_on);
+            a = (await api(`/restream/always-on?managed_stream_id=${encodeURIComponent(slotId)}`)).always_on;
+        } catch (e) {
+            // Said only when Always on answered (its own code: the switch is on here) or a card is already drawn for this
+            // slot; any other failure with nothing drawn draws nothing, as before, so a switch that is off stays unseen.
+            const ours = e && e.data && typeof e.data.code === 'string' && e.data.code.startsWith('always_on.');
+            if (ours || (s.shown === slotId && s.saved)) error = (ours && e.message) || AWAY;
+        }
+        if (s.asked !== mine || !isCurrent() || !container.isConnected) return;
+        took(container, slotId, a, { error });
+    }
+
+    // fresh: the answer to Save, the draft starts again from it. Otherwise edits not yet saved on this slot's card are kept
+    // (places reloading, the switch), with the switch as it now is. An error keeps the last plan and edits and says why.
+    function took(container, slotId, a, { fresh = false, error = null } = {}) {
+        const s = state.get(container);
+        const keep = !fresh && s.shown === slotId && edited(s) ? s.draft : null;
+        s.shown = slotId;
+        if (error) { s.error = error; draw(container); return; }
+        s.error = null;
+        s.saved = a;
+        s.draft = !a ? null : keep ? { ...keep, on: a.on } : plan(a);
+        draw(container);
+    }
+
+    async function save(container, body, done, { fresh = false } = {}) {
+        const s = state.get(container);
+        if (s.busy || !s.saved) return;
+        const slot = s.shown, isCurrent = s.isCurrent;   // the slot of the card that was clicked, never one still loading
+        const mine = ++s.asked;
+        s.busy = mine;
+        draw(container);
+        const here = () => s.shown === slot && isCurrent() && container.isConnected;
+        try {
+            const r = await api('/restream/always-on', { method: 'PUT', body: { managed_stream_id: slot, ...body } });
+            if (s.busy === mine) s.busy = 0;
+            if (!here()) return;
+            ++s.asked;   // the plan as saved is the newest: a read still on its way is older
+            took(container, slot, r.always_on, { fresh });
             say(done, 'success');
         } catch (e) {
-            s.busy = false;
+            if (s.busy === mine) s.busy = 0;
+            if (!here()) return;   // another slot is drawn now: the old one's error is not said over it
             draw(container);
             say((e && e.message) || 'That was not saved. Try again soon.', 'error');
         }
+    }
+
+    function trouble(container, s) {
+        return el('p', { class: 'rs-ao-now rs-ao-trouble', role: 'alert' }, icon('info'), el('span', { text: s.error }),
+            el('button', { type: 'button', class: 'btn btn-small btn-outline', 'data-k': 'retry', on: () => show(container, s.shown, { isCurrent: s.isCurrent }) }, icon('retry'), ' Try again'));
     }
 
     function draw(container) {
         const s = state.get(container);
         const parent = container.parentElement;
         const old = parent && parent.querySelector(':scope > .rs-ao');
-        if (!s || !s.saved || !parent) { if (old) old.remove(); return; }
+        if (!s || (!s.saved && !s.error) || !parent) { if (old) old.remove(); return; }
         const focus = document.activeElement && old && old.contains(document.activeElement) ? document.activeElement.dataset.k : null;
-        const a = s.saved, d = s.draft;
-        const dirty = JSON.stringify(plan({ ...a, on: d.on })) !== JSON.stringify(d);
-        const redraw = () => draw(container);
-        const sw = el('button', { type: 'button', class: 'rs-ao-switch', role: 'switch', 'aria-checked': String(a.on), 'aria-labelledby': 'rs-ao-title', 'data-k': 'switch', disabled: s.busy,
-            on: () => save(container, { ...d, on: !a.on }, a.on ? 'Always on is off.' : 'Always on is on.') }, el('span', { class: 'rs-ao-knob' }));
-        const card = el('section', { class: 'rs-ao', 'aria-labelledby': 'rs-ao-title' },
-            el('div', { class: 'rs-ao-head' }, el('h3', { id: 'rs-ao-title' }, icon('history'), ' Always on'), sw),
-            el('p', { class: 'rs-ao-lede', text: 'While you are not live, your channel plays recordings you choose. Viewers see that it is a rerun.' }),
-            a.now.why ? el('p', { class: 'rs-ao-now', role: 'status' }, icon(a.now.plays ? 'check-circle' : 'info'), el('span', { text: a.now.why })) : null,
-            el('h4', { text: 'What plays' }), recordings(a, d, redraw),
-            el('h4', { text: 'When' }), hours(d, redraw),
-            a.places.length ? el('h4', { text: 'Where it plays' }) : null, a.places.length ? places(a.places) : null,
-            dirty ? el('div', { class: 'rs-ao-save' },
-                el('button', { type: 'button', class: 'btn btn-small btn-outline', 'data-k': 'undo', on: () => { s.draft = plan(a); redraw(); } }, 'Undo'),
-                el('button', { type: 'button', class: 'btn btn-small btn-primary', 'data-k': 'save', disabled: s.busy, on: () => save(container, d, 'Saved.') }, 'Save')) : null);
+        const head = (sw) => el('div', { class: 'rs-ao-head' }, el('h3', { id: 'rs-ao-title' }, icon('history'), ' Always on'), sw);
+        let card;
+        if (!s.saved) {
+            card = el('section', { class: 'rs-ao', 'aria-labelledby': 'rs-ao-title' }, head(null), trouble(container, s));
+        } else {
+            const a = s.saved, d = s.draft;
+            const dirty = edited(s);
+            const redraw = () => draw(container);
+            // The switch sends the saved plan with only the switch turned: edits not yet saved stay edits, with Save and Undo.
+            const sw = el('button', { type: 'button', class: 'rs-ao-switch', role: 'switch', 'aria-checked': String(a.on), 'aria-labelledby': 'rs-ao-title', 'data-k': 'switch', disabled: Boolean(s.busy),
+                on: () => save(container, { ...plan(a), on: !a.on }, a.on ? 'Always on is off.' : 'Always on is on.') }, el('span', { class: 'rs-ao-knob' }));
+            card = el('section', { class: 'rs-ao', 'aria-labelledby': 'rs-ao-title' },
+                head(sw),
+                el('p', { class: 'rs-ao-lede', text: 'While you are not live, your channel plays recordings you choose. Viewers see that it is a rerun.' }),
+                s.error ? trouble(container, s) : null,
+                a.now.why ? el('p', { class: 'rs-ao-now', role: 'status' }, icon(a.now.plays ? 'check-circle' : 'info'), el('span', { text: a.now.why })) : null,
+                el('h4', { text: 'What plays' }), recordings(a, d, redraw),
+                el('h4', { text: 'When' }), hours(d, redraw),
+                a.places.length ? el('h4', { text: 'Where it plays' }) : null, a.places.length ? places(a.places) : null,
+                dirty ? el('div', { class: 'rs-ao-save' },
+                    el('button', { type: 'button', class: 'btn btn-small btn-outline', 'data-k': 'undo', on: () => { s.draft = plan(a); redraw(); } }, 'Undo'),
+                    el('button', { type: 'button', class: 'btn btn-small btn-primary', 'data-k': 'save', disabled: Boolean(s.busy),
+                        on: () => save(container, { ...d, time_zone: d.hours.length ? zone() : d.time_zone }, 'Saved.', { fresh: true }) }, 'Save')) : null);
+        }
         if (old) old.replaceWith(card); else parent.append(card);
         const back = focus && card.querySelector(`[data-k="${CSS.escape(focus)}"]`);
         if (back) back.focus();
