@@ -1201,6 +1201,7 @@ function _applyChatHistoryLinks(username) {
 }
 
 async function loadChannelPage(username, managedStreamRef = null, legacySessionId = null) {
+    if (typeof activatePrintedPasteCounts === 'function') activatePrintedPasteCounts(document.getElementById('ch-pastes-grid'));
     _restoreChannelChat();
     _watchTabsClip();
     let offlineBlocks = null;
