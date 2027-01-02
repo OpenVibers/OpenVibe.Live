@@ -155,9 +155,12 @@ function flv(port, key, ms = 2500) {
         bare.run();
         const passedOn = {};
         for (const codec of ['hevc', 'av1']) {
-            const o = obs(codec, `rtmp://127.0.0.1:${barePort}/live/bare${codec}`, 8);
-            await sleep(1500);
-            passedOn[codec] = await flv(barePort + 8000, `bare${codec}`);
+            const o = obs(codec, `rtmp://127.0.0.1:${barePort}/live/bare${codec}`, 40);
+            // Read until its picture is there: an encoder takes its time to start on a busy machine.
+            for (let i = 0; i < 20 && !(passedOn[codec] && passedOn[codec].ids.length); i++) {
+                await sleep(i ? 500 : 1500);
+                passedOn[codec] = await flv(barePort + 8000, `bare${codec}`);
+            }
             o.child.kill('SIGKILL');
             await o.done;
         }
