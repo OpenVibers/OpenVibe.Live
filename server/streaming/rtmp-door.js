@@ -7,7 +7,8 @@
  *
  *   ask({ key, address })   POST /internal/openre/rtmp-key: the checks a publish gets (the key, a banned person, a
  *                           banned address, the slot, the account) → { status: 200 | 403 | 404, body }. A yes gives a
- *                           one-time name for the key: rtmp://127.0.0.1:<door port>/live/<name>.
+ *                           one-time name for the key: rtmp://127.0.0.1:<door port>/live/<name>, and the video Live
+ *                           takes (obs-refused.js TAKES): OpenRestream refuses any other in words (the refused route).
  *   load()                  at start: the names still good (they survive a restart; kept as a SHA-256 only)
  *   take(name, from)        the RTMP server, at a publish on the door port: → { streamKey, address, … } or null.
  *                           Only from 127.0.0.1. Synchronous: the publish path is rewritten before it is registered.
@@ -74,7 +75,7 @@ async function ask({ key, address } = {}) {
     const userRef = `live:user:${person.id}`;
     const slotRef = slot ? `live:managed_stream:${slot.id}` : null;
     return { status: 200, body: { stream_ref: slotRef || userRef, slot_ref: slotRef, user_ref: userRef,
-        live_url: `rtmp://127.0.0.1:${port()}/live/${name}`, hold_s: HOLD_S } };
+        live_url: `rtmp://127.0.0.1:${port()}/live/${name}`, hold_s: HOLD_S, video: [...require('./obs-refused').TAKES] } };
 }
 
 /** The names still good, with the key each stands for today (a renewed key: the name is gone). */
@@ -178,5 +179,5 @@ function soon(start) {
     else go();
 }
 
-module.exports = { enabled, port, ask, load, take, carry, fromLoopback, refOf, endRef, endStream, endForUser, endForAddress, renewed, soon,
+module.exports = { enabled, port, owner, ask, load, take, carry, fromLoopback, refOf, endRef, endStream, endForUser, endForAddress, renewed, soon,
     HOLD_S, AFTER_MS, END_WAIT_MS };

@@ -68,11 +68,12 @@ async function wrap(what, fn) {
     }
 }
 
-/** A raw call, for anything the SDK client does not name yet. */
-async function request(method, path, { body, subject, timeoutMs = TIMEOUT_MS } = {}) {
+/** A raw call, for anything the SDK client does not name yet. `deadlineMs` bounds the whole call (the token, each try
+ *  and the wait between them), for a read a page waits on. */
+async function request(method, path, { body, subject, timeoutMs = TIMEOUT_MS, deadlineMs } = {}) {
     openre();
     return await wrap(`${method} ${path}`, () => sdk.client.json({ service: 'openre', audience: 'openvibe.openre', method, path, json: body, timeoutMs,
-        headers: subject ? { 'X-OV-Subject': subject } : {} }));
+        ...(deadlineMs ? { deadlineMs } : {}), headers: subject ? { 'X-OV-Subject': subject } : {} }));
 }
 
 /** The OpenRestream stream definition serving a Live slot, or null. */
@@ -123,6 +124,19 @@ async function announceFeed(body, { subject }) {
         json: body, timeoutMs: 15000, headers: { 'X-OV-Subject': subject } }));
     return { status: r.status, feed: r.data && r.data.feed };
 }
+/**
+ * The session OpenRestream's RTMP door feeds a Live slot's places from (OpenRestream docs/rtmp-door.md, "The stream's
+ * own places": media_info.source 'door'), or null: no stream there for the slot, or no door session open. Grant
+ * openre.session.read; `subject` is the person. Errors as the other calls.
+ */
+async function doorSession(managedStreamId, { subject } = {}) {
+    const def = await streamForSlot(managedStreamId);
+    if (!def || typeof def.id !== 'string' || !def.id) return null;
+    const r = await wrap('sessions', () => openre().sessions.list({ streamId: def.id, limit: 10, subject }));
+    const open = ((r && r.sessions) || []).find((s) => s && s.media_info && s.media_info.source === 'door' && !s.rerun
+        && s.stream_id === def.id && !['ended', 'failed'].includes(s.state));
+    return open ? String(open.id) : null;
+}
 const endSession = async (sessionId, { subject, reason } = {}) => await wrap('session end', () => openre().sessions.end(sessionId, { subject, reason }));
 
 /** A person's destinations and their outputs there (the Restream tab on OpenRestream, server/openre/destinations.js).
@@ -143,4 +157,4 @@ function manageUrl(streamId) {
 
 function _reset() { sdk = null; }
 
-module.exports = { enabled, settings, request, streamForSlot, createStreamForSlot, updateStream, rotateKey, getStream, getSession, playback, destinationViewers, NO_DESTINATION_DEFINITION, announceFeed, endSession, outputs, manageUrl, OpenReError, _reset };
+module.exports = { enabled, settings, request, streamForSlot, createStreamForSlot, updateStream, rotateKey, getStream, getSession, playback, destinationViewers, NO_DESTINATION_DEFINITION, announceFeed, doorSession, endSession, outputs, manageUrl, OpenReError, _reset };
