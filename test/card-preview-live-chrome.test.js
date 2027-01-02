@@ -71,7 +71,12 @@ const STATE = `(() => {
             const st = () => p.evaluate(STATE);
             const centre = async (id) => p.evaluate(`(() => { const r = document.querySelector('#${id} .stream-card-thumb').getBoundingClientRect(); return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }; })()`);
             const move = async (pt) => p.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y });
-            // The live card plays by itself with Live's hls.js; its playlist does not come, so it keeps its picture.
+            // A live card on screen plays nothing by itself (the owner, 2027-01-01: the thumbnail, and the live picture for
+            // somebody who points at it): no playlist and no hls.js until then.
+            await new Promise((r) => setTimeout(r, 1500));
+            assert.ok(!asked.includes('/live/dvr.m3u8') && !asked.includes('/js/vendor/hls-1.7.4.min.js'), `the live card waits for a hand (${asked.join(' ')})`);
+            // Pointed at, it asks for its playlist with Live's hls.js; the playlist does not come, so it keeps its picture.
+            await move(await centre('l'));
             assert.ok(await until(() => asked.includes('/live/dvr.m3u8')), `the live card asked for its DVR playlist (${asked.join(' ')})`);
             assert.ok(asked.includes('/js/vendor/hls-1.7.4.min.js'), 'with Live\'s hls.js');
             let s = await until(async () => { const x = await st(); return !x.l ? x : null; });

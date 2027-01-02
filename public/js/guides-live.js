@@ -24,14 +24,14 @@
     const TASK_ICON = { slot: 'fa-tower-broadcast', method: 'fa-sliders', restream: 'fa-satellite-dish', golive: 'fa-play', profile: 'fa-user', offline: 'fa-image', emote: 'fa-face-grin-squint-tears', sound: 'fa-volume-high', goal: 'fa-bullseye', powerchat: 'fa-hand-holding-dollar', panels: 'fa-table-columns', share: 'fa-share-nodes', mods: 'fa-user-shield', requests: 'fa-list-ol', moderation: 'fa-gavel', robot: 'fa-robot', aibot: 'fa-robot', paste: 'fa-code' };
 
     // ── Shared stream state (slot / endpoint / restreams) ─────
-    const D = { slots: [], slot: null, key: null, rtmpUrl: null, whipBase: null, dests: [], rs: null, oauth: {}, linkProof: {}, method: null, mode: 'camera', poll: null };
+    const D = { slots: [], slot: null, key: null, rtmpUrl: null, whipBase: null, dests: [], oauth: {}, linkProof: {}, method: null, mode: 'camera', poll: null };
     const LINK = () => window.OVRestreamLink || null;
     const meId = () => ((typeof currentUser !== 'undefined' && currentUser) ? currentUser.id : null);
     /** A sign-in that came back in this page, still matching the account as it is now (restream-link-proof.js). */
     function freshLink(platform) { const L = LINK(); const st = D.oauth && D.oauth[platform]; return L && st ? L.current(D.linkProof[platform], { platform, ...st }, meId()) : null; }
     async function loadSlots() { try { const d = await api('/streams/managed'); D.slots = d.managed_streams || []; } catch { D.slots = []; } return D.slots; }
     async function loadEndpoint() { if (!D.slot) return; try { const d = await api(`/streams/managed/${D.slot.id}/profile`); D.key = d.stream_key || D.slot.stream_key || null; D.rtmpUrl = d.rtmp_url || 'rtmp://openvibe.live/live'; D.whipBase = (d.whip_url_base || location.origin).replace(/\/$/, ''); } catch { D.key = D.slot.stream_key || null; D.rtmpUrl = 'rtmp://openvibe.live/live'; D.whipBase = location.origin; } }
-    async function loadDests() { if (!D.slot) return; try { const d = await api(`/restream/destinations?managed_stream_id=${D.slot.id}`); D.dests = (d.destinations || []).filter(x => !x.managed_stream_id || x.managed_stream_id === D.slot.id); } catch { D.dests = []; } try { const r = await api(`/robotstreamer/integration?managed_stream_id=${D.slot.id}&settings_only=1`); D.rs = r && r.integration && (r.integration.robot_id || r.integration.stream_name) ? r.integration : null; } catch { D.rs = null; } await loadOAuth(); }
+    async function loadDests() { if (!D.slot) return; try { const d = await api(`/restream/destinations?managed_stream_id=${D.slot.id}`); D.dests = (d.destinations || []).filter(x => !x.managed_stream_id || x.managed_stream_id === D.slot.id); } catch { D.dests = []; } await loadOAuth(); }
     /** Which platforms this server can do OAuth for, and which the reader has already linked. */
     let oauthFeed = null; // an older /oauth/status answer never replaces a newer one (restream-link-proof.js)
     async function loadOAuth() {
@@ -222,11 +222,10 @@
         render: async () => {
             if (!D.slot) await pickDefaultSlot(); if (!D.slot) return ui.lead('Create a stream first.');
             if (!D.oauth || !Object.keys(D.oauth).length) await loadOAuth();
-            const added = [...(D.rs ? [`<li class="on"><i class="fa-solid fa-robot" style="color:#4a9eff"></i> RobotStreamer · ${esc(D.rs.stream_name || ('robot ' + D.rs.robot_id))}<i class="fa-solid fa-check ovg-ok"></i></li>`] : []), ...D.dests.map(d => `<li class="on"><i class="${(PLAT[d.platform] || PLAT.custom)[1]}" style="color:${(PLAT[d.platform] || PLAT.custom)[2]}"></i> ${esc(d.name || (PLAT[d.platform] || PLAT.custom)[0])}<i class="fa-solid fa-check ovg-ok"></i></li>`)];
+            const added = [...D.dests.map(d => `<li class="on"><i class="${(PLAT[d.platform] || PLAT.custom)[1]}" style="color:${(PLAT[d.platform] || PLAT.custom)[2]}"></i> ${esc(d.name || (PLAT[d.platform] || PLAT.custom)[0])}<i class="fa-solid fa-check ovg-ok"></i></li>`)];
             return `${ui.lead(`Go live here once and the same stream goes out to every platform you add — while your chat, emotes, sound commands and controls stay on OpenVibe.${added.length ? ` <b>${added.length} already set up for "${esc(D.slot.title)}"</b> — add more, or move on.` : ' Add what you want, or skip.'}`)}
                 ${added.length ? `<ul class="ovg-added">${added.join('')}</ul>` : ''}
                 ${ui.grid([
-                    ui.pick({ id: 'robotstreamer', icon: 'fa-solid fa-robot', title: 'RobotStreamer', sub: 'log in once, pick your robot', color: '#4a9eff' }),
                     ...Object.entries(PLAT).map(([id, [name, icon, color]]) => {
                         const o = (D.oauth && D.oauth[id]) || null;
                         const slotDest = id !== 'custom' ? (D.dests || []).find(d => d.platform === id) : null;
@@ -247,22 +246,6 @@
     function platForm(el, plat) {
         const f = el.querySelector('#ovg-plat-form'); if (!f) return;
         const rerender = () => G.goTo('restream', 1);
-        if (plat === 'robotstreamer') {
-            f.innerHTML = ui.box('RobotStreamer', `<p>Your RobotStreamer login is used once to fetch your token and robot list — the password is never stored.</p><div class="ovg-row"><input class="form-input" id="ovg-rs-user" placeholder="RobotStreamer username" autocomplete="username"><input class="form-input" id="ovg-rs-pass" type="password" placeholder="Password" autocomplete="current-password"></div><div id="ovg-rs-robots"></div><div class="ovg-row"><button type="button" class="btn btn-primary" id="ovg-rs-go"><i class="fa-solid fa-right-to-bracket"></i> Log in &amp; fetch robots</button><span class="muted" id="ovg-rs-status"></span></div>`, 'fa-robot');
-            f.querySelector('#ovg-rs-go').onclick = async () => {
-                const u = f.querySelector('#ovg-rs-user').value.trim(), p = f.querySelector('#ovg-rs-pass').value; if (!u || !p) return say('Enter your RobotStreamer username and password', 'error');
-                const st = f.querySelector('#ovg-rs-status'); st.textContent = 'Logging in…';
-                try {
-                    const d = await api('/robotstreamer/integration/login', { method: 'POST', body: { user_name: u, password: p, managed_stream_id: D.slot.id } });
-                    const robots = d.available_robots || [];
-                    if (!robots.length) { st.textContent = 'Logged in, but no robots on that account yet.'; return; }
-                    if (robots.length === 1) { D.rs = d.integration || { robot_id: robots[0].robot_id, stream_name: robots[0].stream_name || robots[0].name }; say(`RobotStreamer connected — ${D.rs.stream_name || 'robot ' + D.rs.robot_id}`, 'success'); return rerender(); }
-                    f.querySelector('#ovg-rs-robots').innerHTML = `${ui.chips(robots.map(r => [String(r.robot_id), r.stream_name || r.name || r.robot_id, 'fa-robot']), 'robot')}<p class="muted ovg-fine">Pick the robot this stream drives.</p>`; ui.wire(f); st.textContent = `Logged in as ${u}. Pick a robot.`;
-                    f.querySelectorAll('[data-chip]').forEach(b => b.addEventListener('click', async () => { try { const v = await api('/robotstreamer/integration/validate', { method: 'POST', body: { robot_input: b.dataset.chip, managed_stream_id: D.slot.id } }); D.rs = v.integration || { robot_id: b.dataset.chip }; say('RobotStreamer connected', 'success'); rerender(); } catch (e) { say((e && e.message) || 'Could not select that robot', 'error'); } }));
-                } catch (e) { st.textContent = ''; say((e && e.message) || 'RobotStreamer login failed', 'error'); }
-            };
-            return;
-        }
         const [name, icon] = PLAT[plat] || PLAT.custom; const needsUrl = plat === 'custom' || plat === 'kick';
         const oauth = (D.oauth && D.oauth[plat]) || null;
         const canConnect = !!(oauth && oauth.configured);
@@ -345,7 +328,7 @@
         render: async () => {
             if (!D.slot) await pickDefaultSlot(); if (!D.slot) return ui.lead('Create a stream first.');
             const m = D.method || D.slot.streaming_method || 'browser'; const mname = { browser: 'Browser', rtmp: 'OBS / RTMP', whip: 'OBS / WHIP' }[m] || m;
-            const dests = [...(D.rs ? ['RobotStreamer'] : []), ...D.dests.map(d => d.name || (PLAT[d.platform] || PLAT.custom)[0])];
+            const dests = [...D.dests.map(d => d.name || (PLAT[d.platform] || PLAT.custom)[0])];
             const u = me() || {};
             return `<div class="ovg-summary">
                 <div class="ovg-sum-row"><i class="fa-solid fa-tower-broadcast"></i><span><b>${esc(D.slot.title)}</b><small>${esc(D.slot.category || 'no category yet')} · openvibe.live/@${esc(u.username || '')}${D.slot.slug ? '/' + esc(D.slot.slug) : ''}</small></span></div>
@@ -366,7 +349,7 @@
     };
     function celebrate(el, slot) {
         const u = me() || {}; const path = `/@${u.username || ''}${slot && slot.slug ? '/' + slot.slug : ''}`;
-        el.innerHTML = `<div class="ovg-live"><div class="ovg-live-badge">LIVE</div><h3>You're live!</h3><p>Your stream is on OpenVibe${D.dests.length || D.rs ? ' and heading out to your restreams' : ''}. Go say hi to chat.</p><a class="btn btn-primary btn-lg" href="${path}" onclick="OVGuide.close(true); return handleLinkClick(event, '${path}')"><i class="fa-solid fa-eye"></i> Open my channel</a></div>`;
+        el.innerHTML = `<div class="ovg-live"><div class="ovg-live-badge">LIVE</div><h3>You're live!</h3><p>Your stream is on OpenVibe${D.dests.length ? ' and heading out to your restreams' : ''}. Go say hi to chat.</p><a class="btn btn-primary btn-lg" href="${path}" onclick="OVGuide.close(true); return handleLinkClick(event, '${path}')"><i class="fa-solid fa-eye"></i> Open my channel</a></div>`;
         ui.confetti();
     }
     G.register('golive', { title: 'Go Live setup', kicker: 'Go Live setup', steps: [streamStep, methodStep, restreamStep, goLiveStep], onOpen: async (ctx, opts) => { D.slot = null; if (opts.step && opts.step !== 'stream') await pickDefaultSlot(); }, onClose: () => { clearInterval(D.poll); try { if (typeof _wsLoadManagedStreams === 'function') _wsLoadManagedStreams().then(() => { if (typeof _wsRenderSidebar === 'function') _wsRenderSidebar(); }); } catch { /* */ } } });
@@ -444,7 +427,7 @@
     G.register('tour', {
         title: 'What OpenVibe can do', kicker: 'Quick tour', requiresUser: false,
         steps: [
-            tourStep('stream', 'fa-tower-broadcast', 'One stream, everywhere', `${ui.lead('Go live from your browser, OBS or a robot, and mirror the same stream to Twitch, YouTube, Kick, RobotStreamer or any RTMP server at once. Chat from every platform lands in one place.')}<ul class="ovg-tips"><li>Sub-second WebRTC latency for viewers here.</li><li>Every stream is recorded; clips and AI moments are cut for you.</li></ul>`),
+            tourStep('stream', 'fa-tower-broadcast', 'One stream, everywhere', `${ui.lead('Go live from your browser, OBS or a robot, and mirror the same stream to Twitch, YouTube, Kick or any RTMP server at once. Chat from every platform lands in one place.')}<ul class="ovg-tips"><li>Sub-second WebRTC latency for viewers here.</li><li>Every stream is recorded; clips and AI moments are cut for you.</li></ul>`),
             tourStep('chat', 'fa-comments', 'Chat is the show', `${ui.lead('7TV, BTTV, FFZ and custom emotes; sound commands like <b>!boom</b> that play on stream; server-rendered TTS with collectible voices; auto-translation both ways for non-English streamers.')}<ul class="ovg-tips"><li>Type <b>.</b> before a message to keep it out of TTS.</li><li>Viewers earn OpenCoins for watching and chatting, plus channel points on each channel.</li></ul>`),
             tourStep('rundown', 'fa-newspaper', 'The Rundown', `${ui.lead('What streamers talk about, written up: topics, their takes in their own words, and every stream as an episode.')}`),
             tourStep('after', 'fa-clipboard-list', 'After every stream', `${ui.lead('An after-show report with a grade, the viewer curve, the loudest chatters, mic moments and clips — plus a daily AI-picked Star of OpenVibe and a fresh daily secret to crack.')}`),

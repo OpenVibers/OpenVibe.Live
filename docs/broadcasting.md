@@ -138,7 +138,7 @@ whoever has that slot's link.
 
 ### Viewer counts across platforms
 A live stream's viewers are counted wherever it goes out (`server/streaming/viewer-places.js`): OpenVibe itself (the
-larger of Chat's count and the player sockets'), RobotStreamer, and each restream destination of the stream's slot
+larger of Chat's count and the player sockets') and each restream destination of the stream's slot
 (Twitch through Helix, Kick through its API, YouTube with a `youtube_api_key` site setting; a platform that gives no
 number is listed as live without one). `GET /api/streams/channel/:username` gives each live stream these
 `viewer_places`. The channel player's count and the broadcaster's (the go-live page, the OBS/JSMPEG/WHIP panels and the

@@ -5,8 +5,6 @@
  *   check(field, value)         [{ at, words }]: the problems in plain words and where they are, or []
  *   read(connection)            the page as it is there now
  *   write(connection, changes, before)  [{ field, words }]: what the site refused, in its words, or []
- *   prepare(field, value, before, { trusted })  optional: what is written for what was sent (the button rows keep the
- *                               fields we do not know from the button each one came from; a kept version is trusted)
  *   view(field, value)          optional: what is compared ("the same", "did it keep it")
  *   account(connection), pageKey(connection, page), connection(userId, slotId)
  *   pageMoves                   optional: the page there is not always the same one (YouTube's live or next broadcast):
@@ -15,19 +13,18 @@
  *   noApi                       optional: one line on what the site has no API for ("Twitch has no way to edit panels …")
  * What every site shares is here:
  *  - only the slot's owner reads or writes its page;
- *  - one write at a time per account there (two slots on one RobotStreamer account write the same account);
+ *  - one write at a time per account there (two slots on one account write the same account);
  *  - read, change only what differs, write back, read again and compare; nothing is written when nothing differs;
  *  - a refused field is an error in the site's own words; a save that changed some fields there before one was
  *    refused keeps what stood there before each changed field, so Take back undoes what people already see;
  *  - the last five versions of each field are kept (page_elsewhere_versions, migration 0098) so a change can be taken
  *    back after a restart too; they are the slot owner's rows and go with the account (server/auth/account-data.js);
- *  - at most one save a minute per account; the title mirror is outside it (every new title reaches the robot, as before);
+ *  - at most one save a minute per account; the title mirror is outside it (every new title goes there);
  *  - a field that needs a scope the link was not given is refused before any call (needsScope), so a link keeps
  *    working without it until the person switches that field on;
  *  - tokens stay on the server: answers carry the fields only, and an error never names a token.
  */
 const SITES = {
-    robotstreamer: require('./robotstreamer'),
     twitch: require('./twitch'), youtube: require('./youtube'), kick: require('./kick'),
 };
 const { hasScope } = require('./linked');
@@ -71,7 +68,7 @@ const same = (site, field, a, b) => (site.same ? site.same(field, a, b) : viewOf
 
 // The kept versions of one field of one page, newest first: [{ id, value }].
 const db = () => require('../db/database');
-// ref: site.pageKey(connection, page), the page there the versions are filed under (one YouTube broadcast, one robot).
+// ref: site.pageKey(connection, page), the page there the versions are filed under (one YouTube broadcast).
 const pageOf = (site, connection, ref) => [Number(connection.user_id), site.label.toLowerCase(), ref];
 async function keptOf(site, connection, ref, field) {
     const rows = await db().all(`SELECT id, value FROM page_elsewhere_versions WHERE user_id = ? AND site = ? AND page_ref = ? AND field = ?
@@ -103,7 +100,7 @@ async function keepChanged(site, connection, ref, before, diff) {
  * pageRef: the page the owner was shown (read's page_ref). Given, the page there must still be that one; a site whose
  * page moves (pageMoves) needs it for the owner's own writes. A title mirror names none: it goes to the page there now.
  */
-async function writeChanges(site, connection, changes, { source = 'owner', throttle = true, remember = true, trusted = false, pageRef, presses } = {}) {
+async function writeChanges(site, connection, changes, { source = 'owner', throttle = true, remember = true, pageRef } = {}) {
     const rules = site.fields();
     const problems = [];
     for (const [field, value] of Object.entries(changes || {})) {
@@ -129,46 +126,27 @@ async function writeChanges(site, connection, changes, { source = 'owner', throt
             if (pageRef != null && String(pageRef) !== ref) {
                 throw new PageError(`What you were shown on ${site.label} is not there any more. Read it again and then save.`, 409, { code: 'page-moved' });
             }
-            const wanted = Object.fromEntries(Object.entries(changes).map(([k, v]) => [k, site.prepare ? site.prepare(k, v, before, { trusted }) : v]));
-            diff = Object.fromEntries(Object.entries(wanted).filter(([k, v]) => !same(site, k, v, before[k])));
-            const moved = Object.keys(diff).length > 0;
-            if (!moved && !presses) return { changed: false, page: shown(site, before) };
+            diff = Object.fromEntries(Object.entries(changes).filter(([k, v]) => !same(site, k, v, before[k])));
+            if (!Object.keys(diff).length) return { changed: false, page: shown(site, before) };
             const wait = (lastWrite.get(account) || 0) + GAP_MS - clock();
-            if (moved && throttle && wait > 0) {
+            if (throttle && wait > 0) {
                 const s = Math.ceil(wait / 1000);
                 throw new PageError(`One save a minute on ${site.label}. Try again in ${s} seconds.`, 429, { retryAfter: s });
             }
-            let after = before, choice;
-            const publish = async (saved) => {
-                if (saved && (saved.token !== connection.token || site.pageKey(saved) !== ref)) {
-                    throw new PageError('Read your RobotStreamer page again before saving.', 409, { code: 'page-moved' });
-                }
-                if (!moved) return;
-                if (throttle) lastWrite.set(account, clock());
-                sent = true;
-                try {
-                    const refused = await site.write(connection, diff, before);
-                    if (refused.length) throw new PageError(`${site.label} refused it: ${refused[0].words}`, 422, { refused });
-                    after = await site.read(connection);
-                } catch (err) {
-                    // The reply may have been lost after the rows landed. Verify, never send them twice.
-                    if (!presses || err instanceof PageError) throw err;
-                    after = await site.read(connection);
-                    if (!same(site, 'panels', after.panels, diff.panels)) throw err;
-                }
-                const lost = Object.keys(diff).filter(k => !same(site, k, after[k], diff[k]));
-                if (lost.length) throw new PageError(`${site.label} did not keep your ${lost.join(' and ')}.`, 502, { lost });
-            };
-            if (presses) {
-                choice = await require('../integrations/rs-presses').save(connection.user_id, connection.managed_stream_id, presses, publish);
-            } else await publish();
+            if (throttle) lastWrite.set(account, clock());
+            sent = true;
+            const refused = await site.write(connection, diff, before);
+            if (refused.length) throw new PageError(`${site.label} refused it: ${refused[0].words}`, 422, { refused });
+            const after = await site.read(connection);
+            const lost = Object.keys(diff).filter(k => !same(site, k, after[k], diff[k]));
+            if (lost.length) throw new PageError(`${site.label} did not keep your ${lost.join(' and ')}.`, 502, { lost });
             if (remember) {
                 for (const k of Object.keys(diff)) {
                     // The page has changed already: a version that could not be kept is said in the log, not as a failure.
                     await keep(site, connection, ref, k, before[k]).catch((err) => console.warn('[PagesElsewhere] version not kept:', err.message));
                 }
             }
-            return { changed: true, page: shown(site, after), ...(choice ? { presses: choice } : {}) };
+            return { changed: true, page: shown(site, after) };
         } catch (err) {
             if (sent && remember) await keepChanged(site, connection, ref, before, diff);
             if (err instanceof PageError) throw err;
@@ -195,10 +173,9 @@ async function read({ site: name, userId, slotId }) {
 }
 
 /** The owner's own typing, saved: { changed, page }. */
-async function save({ site: name, userId, slotId, changes, pageRef, presses }) {
+async function save({ site: name, userId, slotId, changes, pageRef }) {
     const site = siteOf(name);
-    return writeChanges(site, await ownConnection(site, userId, slotId), changes, { pageRef: pageRef || undefined,
-        presses: name === 'robotstreamer' ? presses : undefined });
+    return writeChanges(site, await ownConnection(site, userId, slotId), changes, { pageRef: pageRef || undefined });
 }
 
 /** Back to the version before the last change of one field, on the page the owner was shown (pageRef). */
@@ -214,7 +191,7 @@ async function takeBack({ site: name, userId, slotId, field, pageRef }) {
     const [last] = await keptOf(site, connection, ref, field);
     if (!last) throw new PageError('There is nothing to take back.', 409);
     // Our own copy of what was there: written back as it was, the fields we do not know with it.
-    const out = await writeChanges(site, connection, { [field]: last.value }, { remember: false, trusted: true, pageRef: ref });
+    const out = await writeChanges(site, connection, { [field]: last.value }, { remember: false, pageRef: ref });
     await db().run('DELETE FROM page_elsewhere_versions WHERE id = ?', [last.id]);
     return out;
 }
@@ -226,28 +203,29 @@ function check({ site: name, field, value }) {
     return { problems: site.check(field, value) };
 }
 
-/** A stream title, mirrored to the page's name (never to anything drawn as HTML), as often as titles change. */
-async function mirrorTitle(name, connection, title) {
-    return writeChanges(siteOf(name), connection, { name: title }, { source: 'title', throttle: false });
-}
-
 /**
- * A title the streamer saved on OpenVibe, to each other site switched on for the slot (restream_destinations
- * keep_title, off to begin with). by: who set it. Only the slot's owner's own title (theirs, or their Auto title)
+ * A title the streamer saved on OpenVibe, to each other site switched on for the slot (the destination's
+ * keep_title, off to begin with; on OpenRestream for a person restreaming there: server/openre/destinations.js). by: who set it.
+ * With their One title everywhere on (server/openre/one-title.js, `category` goes with it) the title goes to Twitch and
+ * Kick that way, and Keep title rests there: never two writers for one channel. Only the slot's owner's own title (theirs, or their Auto title)
  * goes there: staff who edit someone's slot change it on OpenVibe, never on the streamer's account elsewhere, which
  * the page editor does not let them change either. Each site alone: its result is written on its own row (page_error, null when it
- * took it), and one failing stops no other. RobotStreamer is not in this list: syncRobotName mirrors it as before.
+ * took it), and one failing stops no other.
  * → [{ platform, destination_id, error }]
  */
 const titleTurn = new Map();   // slot → the newest keepTitle call: an older one still looking up its link stands down
-async function keepTitle(slot, title, { by } = {}) {
-    const db = require('../db/database');
+async function keepTitle(slot, title, { by, category } = {}) {
     const text = String(title || '').trim();
     if (!slot?.id || !slot.user_id || !text || by == null || Number(by) !== Number(slot.user_id)) return [];
     const turn = (titleTurn.get(slot.id) || 0) + 1;
     titleTurn.set(slot.id, turn);
-    const rows = (await db.getRestreamDestinationsForSlot(slot.user_id, slot.id) || [])
-        .filter(d => Number(d.keep_title) === 1 && d.connection_id != null && d.platform !== 'robotstreamer' && Object.hasOwn(SITES, d.platform));
+    const oneTitle = require('../openre/one-title');
+    const rests = await oneTitle.rests(slot.user_id).catch(() => []);
+    if (rests.length) oneTitle.send(slot, { title: text, category }, { by }).catch((err) => console.warn('[OneTitle]', err.message));
+    // The person's own store: Live's rows, or what the Restream tab saved for a person on OpenRestream.
+    const store = await require('../openre/destinations').forUser(slot.user_id);
+    const rows = (await store.forSlot(slot.user_id, slot.id) || [])
+        .filter(d => Number(d.keep_title) === 1 && d.connection_id != null && Object.hasOwn(SITES, d.platform) && !rests.includes(d.platform));
     return Promise.all(rows.map(async (d) => {
         const site = SITES[d.platform];
         let error = null;
@@ -262,9 +240,9 @@ async function keepTitle(slot, title, { by } = {}) {
             // No YouTube broadcast yet is not a failure: going live makes one with the slot's title.
             if (err?.code !== 'no-broadcast') error = String(err?.message || err).slice(0, 300);
         }
-        try { await db.setRestreamDestinationPageError(d.id, error); } catch { /* the row shows the last one */ }
+        try { await store.setPageError(d, error); } catch { /* the row shows the last one */ }
         return { platform: d.platform, destination_id: d.id, error };
     }));
 }
 
-module.exports = { read, save, takeBack, check, mirrorTitle, keepTitle, PageError, GAP_MS, sites: SITES, _setClock: (fn) => { clock = fn; } };
+module.exports = { read, save, takeBack, check, keepTitle, PageError, GAP_MS, sites: SITES, _setClock: (fn) => { clock = fn; } };

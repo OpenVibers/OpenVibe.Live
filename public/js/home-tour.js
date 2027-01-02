@@ -14,7 +14,7 @@
  *   1. You send: every way in, labelled, its mark at the end of the row (a column of marks under their names on a
  *      phone). One is live at a time; it turns by itself and a tap holds it.
  *   2. The hub: OpenVibe.Live, an arc turning round it, a burst as each trip of the stream arrives.
- *   3. It lands on: every site OpenRestream sends to (its server/ui/platforms.js), RobotStreamer and any RTMP server, on
+ *   3. It lands on: every site OpenRestream sends to (its server/ui/platforms.js) and any RTMP server, on
  *      an arc (to the right of the hub, or under it on a phone), the arc measured from the page and bent by the flow's
  *      --tour-orbit-* properties; and the line on what carries it: openre.stream, with your OpenVibe account.
  *   4. What comes with it: the features as tiles.
@@ -37,8 +37,7 @@
         { id: 'robot', icon: 'fa-solid fa-robot', label: 'Robot', sub: 'a robot your chat drives', color: '#fbbf24' },
         { id: 'encoder', icon: 'fa-solid fa-microchip', label: 'Encoder', sub: 'hardware, Larix, drones', color: '#fb923c' },
     ];
-    // Where OpenRestream sends it today (OpenRestream server/ui/platforms.js) and RobotStreamer; any RTMP server closes
-    // the list. A new site is one more row.
+    // Where OpenRestream sends it today (OpenRestream server/ui/platforms.js); any RTMP server closes the list. A new site is one more row.
     const DST = [
         { id: 'twitch', icon: 'fa-brands fa-twitch', label: 'Twitch', color: '#a970ff' },
         { id: 'youtube', icon: 'fa-brands fa-youtube', label: 'YouTube', color: '#ff3b3b' },
@@ -47,7 +46,6 @@
         { id: 'tiktok', icon: 'fa-brands fa-tiktok', label: 'TikTok', color: '#fe2c55' },
         { id: 'facebook', icon: 'fa-brands fa-facebook', label: 'Facebook', color: '#3b8df2' },
         { id: 'linkedin', word: 'in', label: 'LinkedIn', color: '#3a8fd9' },
-        { id: 'rs', icon: 'fa-solid fa-robot', label: 'RobotStreamer', color: '#7dd3fc' },
         { id: 'rtmp', icon: 'fa-solid fa-plus', label: 'Any RTMP', color: '#cbd5e1' },
     ];
     // What comes with it. Restreaming itself is the diagram above, so it is not said again here. Each its own colour.

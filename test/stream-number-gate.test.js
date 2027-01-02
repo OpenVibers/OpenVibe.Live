@@ -3,13 +3,17 @@
 // schema and the real routes:
 //   - the RTMP picture, GET /api/streams/rtmp-proxy/<number>.flv, of a named unlisted slot opens with its name only
 //     (?slot=<name>), and to its streamer and staff; the link the channel page, the stream read and the studio hand out
-//     carries the name; a listed stream's and a not-yet-named unlisted slot's play by the number as before;
+//     carries the name; a listed stream's plays by the number as before;
+//   - an unlisted slot made so before the save named it (and not saved since) has no name: its number opens it to its
+//     streamer and staff only, never to a stranger counting numbers; migration 0106 names it, and by that name it plays;
 //   - the picture of a session kept unlisted after its slot was deleted (migration 0079), and of a private agent stream,
 //     goes to its streamer and staff only;
 //   - the channel's reads, /live?stream=<number> and ?slot=null, open a kept session to nobody; its streamer's own read
 //     (?mine=1) still has it.
 //   node test/stream-number-gate.test.js
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
 const http = require('http');
 const express = require('express');
 
@@ -104,14 +108,38 @@ const db = require('../server/db/database');
         assert.strictEqual(studio.status, 200);
         assert.strictEqual(await picture(studio.body.endpoint.flvUrl.replace(/^\/api/, '')), 'plays', 'and the studio\'s');
 
-        // Listed, and unlisted before it had a name: the number plays, as before.
+        // Listed: the number plays, as before.
         const open = await slot(bob, `open${run}`, 'Open');
         const openSid = await live(bob, open, 'Open stream');
         assert.strictEqual(await picture(flv(openSid)), 'plays', 'a listed stream plays by its number');
+        // Unlisted before it had a name (made so before the save named it, not saved since): the number counts up, so it
+        // opens nothing of it to a stranger, not its picture, nor its reads, nor the slot by its number.
         const old = await slot(ann, null, 'Old room');
         const oldSid = await live(ann, old, 'Old room stream');
+        const bare = await slot(bob, null, 'Bare listed');   // a listed slot with no name: the migration leaves it so
         await db.run('UPDATE managed_streams SET unlisted = true WHERE id = ?', [old]);
-        assert.strictEqual(await picture(flv(oldSid)), 'plays', 'an unlisted slot with no name yet plays by its number, its only link');
+        for (const as of [null, bob]) {
+            const who = as ? 'another account' : 'signed out';
+            assert.strictEqual(await picture(flv(oldSid), as), 404, `${who}: an unlisted slot with no name does not play by its stream's number`);
+            assert.strictEqual(await picture(flv(oldSid, `?slot=${old}`), as), 404, `${who}: nor with the slot's number`);
+            for (const p of ['', '/pips', '/health', '/history']) assert.strictEqual((await call('GET', `/streams/${oldSid}${p}`, { as })).status, 404, `${who}: /streams/<number>${p}`);
+            assert.ok(!liveIds((await call('GET', `/streams/channel/${A}?slot=${old}`, { as })).body).includes(oldSid), `${who}: the channel page by the slot's number`);
+            assert.ok(!liveIds((await call('GET', `/streams/channel/${A}/live?stream=${oldSid}`, { as })).body).includes(oldSid), `${who}: the pop-out by the stream's number`);
+            assert.strictEqual((await call('GET', `/streams/channel/${A}/resolve/${old}`, { as })).status, 404, `${who}: /resolve by the slot's number`);
+        }
+        assert.strictEqual(await picture(flv(oldSid), ann), 'plays', 'its streamer plays it by the number');
+        assert.strictEqual(await picture(flv(oldSid), staff), 'plays', 'and staff');
+        // Migration 0106 names every such slot as the save would, so it has an address again; listed slots keep theirs.
+        const sql = fs.readFileSync(path.join(__dirname, '..', 'migrations', '0107_unlisted_slots_named.sql'), 'utf8');
+        assert.match(sql, /^-- phase: migrate\n/, 'a migrate-phase migration');
+        await db.run(sql.split('\n').filter((l) => !l.startsWith('--')).join('\n'));
+        const oldName = (await db.get('SELECT slug FROM managed_streams WHERE id = ?', [old])).slug;
+        assert.match(String(oldName), /^u[a-h2-9]{24}$/, `named nobody can guess: ${oldName}`);
+        assert.ok(db.isValidManagedStreamSlug(oldName), 'a name the studio accepts');
+        assert.strictEqual((await db.get('SELECT slug FROM managed_streams WHERE id = ?', [bare])).slug, null, 'a listed slot with no name keeps none');
+        assert.strictEqual((await db.get('SELECT slug FROM managed_streams WHERE id = ?', [ms])).slug, name, 'a named unlisted slot keeps its name');
+        assert.strictEqual(await picture(flv(oldSid)), 404, 'the number still opens nothing');
+        assert.strictEqual(await picture(flv(oldSid, `?slot=${oldName}`)), 'plays', 'by its new name it plays');
 
         // A private agent stream's picture: its streamer and staff only (its page hands the others a view ticket).
         const agent = await slot(ann, `agent${run}`, 'Agent', 'agent');
@@ -138,8 +166,6 @@ const db = require('../server/db/database');
         assert.ok(liveIds((await call('GET', `/streams/channel/${A}?mine=1`, { as: ann })).body).includes(keptSid), 'its streamer still finds it in their own read');
         assert.strictEqual(await picture(flv(keptSid), ann), 'plays', 'and plays it');
         assert.strictEqual(await picture(flv(keptSid), staff), 'plays', 'and staff');
-        // An unnamed unlisted slot's pop-out by its stream still opens (that is its only link).
-        assert.deepStrictEqual(liveIds((await call('GET', `/streams/channel/${A}/live?stream=${oldSid}`)).body), [oldSid], 'an unnamed slot\'s stream opens by its number as before');
 
         quiet('stream-number-gate: a stream\'s picture and its other reads by number ask the same question');
         process.exit(0);

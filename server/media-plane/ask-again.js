@@ -1,9 +1,9 @@
 'use strict';
 /**
  * The database reads Live makes when it (re)attaches to a media plane (webrtc-sfu.js _adoptPlane): is the stream still
- * live, is the restream's destination or the RobotStreamer setting still on? A read that fails (a hiccup: the pool
- * restarting, a timeout) is not an answer, so it never stops what the plane carries. The caller leaves the FFmpeg, the
- * relay or the recording alone and asks again here, after 1 s, 2 s, 4 s and then every 5 s, until the database answers
+ * live, is the restream's destination still on? A read that fails (a hiccup: the pool restarting, a timeout) is not
+ * an answer, so it never stops what the plane carries. The caller leaves the FFmpeg or the recording alone and asks
+ * again here, after 1 s, 2 s, 4 s and then every 5 s, until the database answers
  * or nobody waits for it any more (a later attach lists the object again, a stop, Live's shutdown).
  */
 const DELAYS_MS = [1000, 2000, 4000, 5000];

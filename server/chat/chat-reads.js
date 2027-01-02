@@ -639,7 +639,7 @@ function userHistory(userId, { limit = 50, offset = 0 } = {}) {
 }
 
 // A relay row's username is stored prefixed: "[Label] name". The labels are the ones the relay
-// services write (PLATFORM_LABELS in chat-relay-service.js, "[RS] " in robotstreamer-service.js).
+// service writes (PLATFORM_LABELS in chat-relay-service.js); `rs` names rows kept from before.
 const RELAY_LABELS = { twitch: 'Twitch', kick: 'Kick', youtube: 'YT', rs: 'RS' };
 function relayUsername(platform, username) {
     const label = RELAY_LABELS[String(platform || '').toLowerCase()] || platform;
@@ -724,6 +724,18 @@ function recentChatters(streamId, sinceSec = 30, limit = 200) {
             .filter(Boolean));
         return people.size;
     }, () => null);
+}
+
+/** A stream's newest `limit` lines as Chat answers them (newest first), for the moments of all chats
+ *  (server/ai/chat-moments.js): the same read as recentChatters, asked in the same check, cached like the rest. */
+function recentStreamLines(streamId, limit = 500) {
+    const id = Number(streamId) || 0;
+    if (!id) return Promise.resolve([]);
+    return load(`rsl:${id}:${limit}`, async () => {
+        const out = await client.readMessages({ stream_id: id, limit: Math.min(500, Math.max(1, Number(limit) || 500)) });
+        if (!out || !Array.isArray(out.messages)) throw unavailable('recent messages');
+        return out.messages;
+    }, () => []);
 }
 
 /** The busiest `bucketSec` time-buckets of a stream between `sinceMs` and `untilMs` (default now), as offsets from
@@ -903,7 +915,7 @@ function soundByCommand(ownerId, command) {
     return load(`sbc:${id}:${cmd}`, async () => await remoteSoundByCommand(id, cmd), () => null)
         .then((v) => (v && v !== false ? v : null));   // false / null: Chat's none, or unreachable
 }
-/** The synchronous form (the RobotStreamer !sound lookup): the cached Chat answer, else null. */
+/** The synchronous form: the cached Chat answer, else null. */
 function soundByCommandPeek(ownerId, command) {
     const id = Number(ownerId) || 0;
     const cmd = normalizeCommand(command);
@@ -983,7 +995,7 @@ module.exports = {
     siteStats, siteStatsPeek, homeCounts, topChatters, homeSeries, homeSeriesPeek,
     windowStats, windowStatsPeek, knownWindowStats, confirmedWindowStats, firstChats, streamStats, streamStatsPeek, channelMaxId, channelMaxIdPeek, userMessageCountPeek,
     moderationMessageScope, guestLineAuthor, channelMessages, channelMessagesPeek, streamMessagesInWindow, userHistory, relayHistory, channelSamples, searchMessages,
-    liveChatBuckets, recentChatText, recentChatters, spikeOffsets, firstChat, firstChatPeek,
+    liveChatBuckets, recentChatText, recentChatters, recentStreamLines, spikeOffsets, firstChat, firstChatPeek,
     pendingIp, relayUsers, relayUser, ttsOverride, ttsOverridePeek, isRelayUserHidden,
     soundCount, soundByCommand, soundByCommandPeek, dmBlocked, pendingSounds, recordSoundAsset, invalidate,
     _reset, _age, _size, _cacheMax, CACHE_TTL_MS, CACHE_KEEP_MS,

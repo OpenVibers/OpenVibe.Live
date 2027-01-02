@@ -608,12 +608,13 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
 .dvr-preview.no-pic .dvr-preview-thumb { display: none; }
 /* A finger drag on a short player (a phone's 16:9 player is ~220 px): the card above the finger is smaller, and where
    even that does not fit the time shows alone (stream-player.js _dvrPreviewPaint). */
-.dvr-preview.is-small { width: 128px; margin-left: -64px; }
+.dvr-preview:is(.is-small, .is-tight) { width: 128px; margin-left: -64px; }
 .dvr-preview.is-small .dvr-preview-thumb { height: 72px; }
-.dvr-preview.is-small .dvr-preview-t { padding: 4px 8px 5px; }
+.dvr-preview:is(.is-small, .is-tight) .dvr-preview-t { padding: 4px 8px 5px; }
 /* Its two lines stay one line each, whatever the font or the words ("−1:01:35 behind live", a marker's label): a
-   wrapped line made the card too tall for the player, and the picture went. */
-.dvr-preview.is-small .dvr-preview-t b, .dvr-preview.is-small .dvr-preview-t span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+   wrapped line made the card too tall for the player, and the picture went. Keep this size when the picture goes,
+   even if there was no picture to begin with. */
+.dvr-preview:is(.is-small, .is-tight) .dvr-preview-t :is(b, span) { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dvr-preview.is-tight .dvr-preview-thumb { display: none; }
 .dvr-preview-thumb.is-empty svg { width: 34px; height: 34px; opacity: .55; }
 .dvr-preview-thumb:not(.is-empty) svg { display: none; }
@@ -896,13 +897,6 @@ button.viewer-badge:focus-visible { outline: 2px solid #93c5fd; outline-offset: 
 .ch-viewer-total {
     font-size: 0.78rem; color: var(--text-muted);
     display: inline-flex; align-items: center; gap: 5px;
-}
-.ch-rs-badge {
-    font-size: .75rem; font-weight: 600;
-    color: #4fc3f7; background: rgba(79, 195, 247, 0.08);
-    padding: 2px 8px; border-radius: 10px;
-    display: inline-flex; align-items: center; gap: 5px;
-    text-decoration: none; transition: all var(--ov-dur-2, 0.15s);
 }
 .ch-restream-badge {
     font-size: .75rem; font-weight: 600;
@@ -1762,11 +1756,12 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
 }
 #page-channel .video-container #video-element,
 #page-channel .video-container #video-canvas { max-height: none; object-fit: contain; }
-.player-shape-glow {
-    position: absolute; inset: 0; width: 100%; height: 100%; z-index: -1; pointer-events: none;
-    opacity: 0; transform: scale(1.25); filter: blur(32px) saturate(1.25) brightness(0.5);
-    transition: opacity 0.9s var(--ov-ease-out, ease);
-}
+.player-shape-glow { position: absolute; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; opacity: 0; transition: opacity 0.9s var(--ov-ease-out, ease); }
+/* Two samples of the picture, one melting into the other for as long as the next one takes to come (player-shape.js
+   STEP_MS), at an even pace: the sides flow and never jump. No blur filter: each is 96 px wide and shown this large. */
+.player-shape-glow canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.player-shape-glow .is-over { opacity: 0; transition: opacity 1.2s linear; }
+.player-shape-glow .is-over.is-in { opacity: 1; }
 .player-shape-glow.is-on { opacity: 0.8; }
 #page-channel .video-container:fullscreen { aspect-ratio: auto; max-height: none; width: 100%; height: 100%; }
 
@@ -1796,6 +1791,9 @@ a.ai-tl-cm:hover .ai-tl-cm-go { opacity: 1; }
     @media (max-width: 1180px) and (orientation: landscape) {
         body.mobile-chat-visible #page-channel .video-container,
         body.mobile-chat-visible #page-channel .video-container.is-vertical { width: calc(100% - var(--chat-ow, min(420px, 44vw))); }
+        /* Offline uses a guttered picture inside its main column: size the column, so the header and container query
+           for the most-watched cards follow the picture's edge as well. */
+        body.mobile-chat-visible #page-channel .ch-offline-area .stream-main { max-width: calc(100% - var(--chat-ow, min(420px, 44vw))); }
         /* The picture is then 492 px wide (878x321) or 414 (740x300), and Live's row ran 4 px past its edge. Both rows, Live's
            own and the shared one (its slot is .video-controls too), leave out the time live, the least used and the first a
            narrow phone leaves out, and wrap rather than run over. Full screen has the whole width again. */
@@ -2350,8 +2348,6 @@ html[data-ov-motion=off] #page-channel .ch-tab-panel{scroll-margin-top: calc(var
     #page-channel.ch-is-live.ch-bot-keys .stream-layout:not(.has-vertical-video, .ov-never.ov-never) .video-container:not(:fullscreen) .ch-bot-overlay-slot { bottom: calc(-1 * var(--ch-bot-keys-h, 190px)); }
     #page-channel.ch-is-live.ch-bot-keys:not(.ch-bot-typing) .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .stream-main > .video-container:not(:fullscreen) {
         overflow: visible; clip-path: inset(0 0 calc(-1 * var(--ch-bot-keys-h, 190px)) 0); }
-    /* The glow behind a picture of another shape stays in the player's box (scale 1.25 × inset 10% = the box). */
-    #page-channel.ch-is-live.ch-bot-keys .stream-layout:not(.has-vertical-video, .ov-never.ov-never) .video-container:not(:fullscreen) .player-shape-glow { clip-path: inset(10%); }
     #page-channel.ch-is-live.ch-bot-keys:not(.ch-bot-typing) .stream-layout:not(.has-vertical-video, .ov-never.ov-never) > .stream-main > .ch-bot-keys-room {
         display: block; order: 0; flex: none; height: var(--ch-bot-keys-h, 190px); background: var(--bg-primary);
         border-bottom: 1px solid var(--border); touch-action: none; overscroll-behavior: contain; }

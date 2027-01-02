@@ -591,10 +591,6 @@
     flex-shrink: 0;
 }
 
-/* Legacy RS control panel (kept for backward compat) */
-.bc-rs-status i { font-size: 0.7rem; }
-.bc-rs-live i  { animation: restream-pulse 1.5s var(--ov-ease-in-out, ease-in-out) infinite; }
-
 /* ── Settings Rows ────────────────────────────────────────────── */
 
 .bc-setting-control select {

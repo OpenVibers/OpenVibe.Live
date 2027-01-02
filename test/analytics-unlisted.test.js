@@ -4,7 +4,7 @@
 //   - GET /api/analytics/channel/:u and /channel/:u/streams leave out the streams of an unlisted slot and the ones kept
 //     unlisted, in their rows, counts and totals, signed out and as another account; the streamer and staff see them;
 //   - GET /api/analytics/stream/<n> of such a stream answers 404 by its number alone, named slot or not; the streamer,
-//     staff and a read naming its slot (?slot=<name>, or its number while it has no name) get it;
+//     staff and a read naming its slot (?slot=<name>) get it; an unlisted slot with no name opens by no number;
 //   - a slot made unlisted while one stream's figures were being read answers 404, not the figures;
 //   - with ANALYTICS_SOURCE=network, Network's figures reach a public read only when every stream in them is listed.
 //   node test/analytics-unlisted.test.js
@@ -93,12 +93,12 @@ const db = require('../server/db/database');
                 assert.strictEqual((await call(`/stream/${listedSid}`, as)).status, 200, 'a listed stream reads as before');
             });
         }
-        await check('a read naming the slot gets that stream\'s figures (its number, while it has no name)', async () => {
+        await check('a read naming the slot gets that stream\'s figures (a slot with no name: not by its number)', async () => {
             const r = await call(`/stream/${hiddenSid}?slot=${name}`);
             assert.strictEqual(r.status, 200);
             assert.strictEqual(r.body.stream.title, 'Secret room show');
             assert.ok(Array.isArray(r.body.viewer_chart));
-            assert.strictEqual((await call(`/stream/${unnamedSid}?slot=${unnamedSlot}`)).status, 200);
+            assert.strictEqual((await call(`/stream/${unnamedSid}?slot=${unnamedSlot}`)).status, 404, 'an unnamed unlisted slot\'s number opens nothing');
             assert.strictEqual((await call(`/stream/${keptSid}?slot=main`)).status, 200, 'kept unlisted: its slot\'s name');
         });
         for (const [who, as] of [['the streamer', ann], ['staff', staff]]) {

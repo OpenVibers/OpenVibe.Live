@@ -12,15 +12,11 @@
  *        keycode …) it keeps; a new button (no `from`) takes its keycode and alt_keycodes from what is sent
  *   POST /managed/:id/elsewhere/:site/take-back  { field, page_ref } → { changed, page }
  *   POST /managed/:id/elsewhere/:site/check      { field, value } → { problems }: the site's rules as you type (no call there)
- *   GET  /managed/:id/elsewhere/robotstreamer/presses → { on, cooldown, commands: { <command>: { label, does, sound?, say?, stage? } } }
- *   PUT  /managed/:id/elsewhere/robotstreamer/presses   the same → the same, or { error, problems } (400): what a press does
- *   PUT  /managed/:id/elsewhere/robotstreamer/panels-and-presses { panels, page_ref, presses } → { changed, page, presses }
- *   POST /managed/:id/elsewhere/robotstreamer/presses/check   the same → { problems: [words] }: its rules, nothing saved
  *
- * :site is robotstreamer, twitch, youtube or kick. A refusal answers { error, problems | refused, retry_after } with
+ * :site is twitch, youtube or kick; any other site answers 404 like any unknown address. A refusal answers { error, problems | refused, retry_after } with
  * 400 (our check), 403 (not your slot; or needs_scope and relink_url: the link lacks that field's permission), 409,
  * 422 (the site refused it), 429 (one save a minute) or 502. With LIVE_PAGES_ELSEWHERE off (the default) they answer
- * 404 as if they did not exist; the title mirrors (RobotStreamer, and keep_title on a destination) work either way.
+ * 404 as if they did not exist; the title mirror (keep_title on a destination) works either way.
  */
 'use strict';
 
@@ -53,23 +49,6 @@ function answer(req, res, work) {
 
 const who = (req) => ({ site: req.params.site, userId: req.user.id, slotId: req.params.id });
 const pageRefOf = (req) => (typeof req.body?.page_ref === 'string' && req.body.page_ref ? req.body.page_ref.slice(0, 300) : undefined);
-
-// What a press on a RobotStreamer button does on the stream (server/integrations/rs-presses.js).
-const presses = require('../integrations/rs-presses');
-router.get('/managed/:id/elsewhere/robotstreamer/presses', on, requireAuth, (req, res) => answer(req, res, presses.read(req.user.id, req.params.id)));
-router.put('/managed/:id/elsewhere/robotstreamer/presses', on, requireAuth, (req, res) => answer(req, res, presses.save(req.user.id, req.params.id, req.body)));
-router.put('/managed/:id/elsewhere/robotstreamer/panels-and-presses', on, requireAuth, (req, res) => {
-    const { panels, presses: choice } = req.body || {};
-    if (!Array.isArray(panels) || !choice || typeof choice !== 'object' || Array.isArray(choice)
-        || !choice.commands || typeof choice.commands !== 'object' || Array.isArray(choice.commands)) {
-        return res.status(400).json({ error: 'Send the button rows and what each press does.' });
-    }
-    answer(req, res, pages.save({ site: 'robotstreamer', userId: req.user.id, slotId: req.params.id,
-        changes: { panels }, pageRef: pageRefOf(req), presses: choice }));
-});
-// The same rules, nothing saved: the screen asks before it writes the rows on RobotStreamer, so a choice that would be
-// refused never leaves the rows there and the presses here apart.
-router.post('/managed/:id/elsewhere/robotstreamer/presses/check', on, requireAuth, (req, res) => answer(req, res, (async () => ({ problems: presses.check(req.body).problems || [] }))()));
 
 router.get('/managed/:id/elsewhere/:site', on, requireAuth, (req, res) => answer(req, res, pages.read(who(req)).then((out) => (out.missing.length
     ? { ...out, relink_url: relink(req, [...new Set(out.missing.map((m) => m.scope))]) } : out))));

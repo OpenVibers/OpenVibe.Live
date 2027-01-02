@@ -284,6 +284,17 @@ Live's old `comments` table is read-only (`test/frozen-tables.test.js` fails if 
 
 VODs include synchronized chat replay. Messages are stored in the database with timestamps relative to the stream start. Deleted messages are automatically excluded from replay (soft-delete with `is_deleted` flag).
 
+## Moments from all chats
+
+With `LIVE_CHAT_MOMENTS=1` on the server and **Clip when chats jump at once** on in a slot's Recording fold (off to begin with, `managed_streams.chat_moments`), the automatic clipper has one more reason to cut: two or more chats (OpenVibe and each outside platform, by `source_platform`) jumped within the same 20 seconds ([server/ai/chat-moments.js](../server/ai/chat-moments.js)). It reads the same Chat messages read in the same 90-second check, and counts:
+
+- people, not lines: one person or one bot typing much is one, and known bots, AI viewers and the streamer's own lines are none;
+- each line once: a relay copy stored twice counts once, and our own copy of a line sent out to another place ("alex: hello") is left out;
+- each place against its own usual 20 seconds, so a quiet stream's jump counts as much as a loud one's;
+- the same word or emote from many different people makes it stronger. One place alone is never this reason.
+
+The moment starts 6 seconds before the first reaction. The clip is titled in plain words ("Three chats jumped at once") unless the AI names it, and its description starts with them. Everything else is the same as any automatic clip: the streamer's AI Moments and Allow Clips switches, unlisted slots left out, three an hour and twelve minutes apart, the AI's no, the sexual-content guard, the moment registry and the recording's visibility.
+
 ## AI moments: pastes and clips never overlap
 
 Two jobs turn stream moments into content: `server/ai/ai-moments-job.js` (image **pastes** for the home hero + pastes tab, every 6 h) and `server/ai/auto-clip-job.js` (live chat-spike **clips** + a VOD backfill). They used to pick the same second of the same VOD with the same title. Now:

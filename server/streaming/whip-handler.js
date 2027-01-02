@@ -18,8 +18,6 @@ const recorder = require('./recorder');
 let chatRelayService;
 try { chatRelayService = require('../integrations/chat-relay-service'); } catch {}
 
-let robotStreamerService;
-try { robotStreamerService = require('../integrations/robotstreamer-service'); } catch {}
 
 let sdpTransform;
 try {
@@ -328,7 +326,6 @@ async function endLiveWhipStream(streamId, reason, { replaced = null } = {}) {
         restreamManager.stopAllForStream(streamId);
     } catch (err) { /* ignore */ }
 
-    try { if (robotStreamerService) robotStreamerService.stopForStream(streamId); } catch (err) { /* ignore */ }
     try { if (chatRelayService) chatRelayService.stopForStream(streamId); } catch (err) { /* ignore */ }
     try { require('../integrations/ai-chatbot-service').stopForStream(streamId); } catch (err) { /* ignore */ }
     try { require('./broadcast-server').endStream(streamId); } catch (err) { /* ignore */ }
@@ -1358,20 +1355,11 @@ function watchWhipTransport(session, transport) {
                 webrtcSFU.emit('whip-ice-connected', { streamId, roomId, resourceId });
                 console.log(`[WHIP] ICE connected for stream ${streamId} — notifying broadcast server`);
 
-                // Media is flowing — start the RS integration (chat mirror +
-                // native video publish) and ALL enabled restream destinations.
+                // Media is flowing — start ALL enabled restream destinations.
                 // WHIP broadcasters have no browser session to start these
                 // manually, so an enabled destination means "run it when live".
                 const liveStream = await db.getStreamById(streamId);
                 if (liveStream?.is_live) {
-                    if (robotStreamerService) {
-                        // We're in the WHIP ICE-connected handler → this is a browserless
-                        // WHIP ingest. Tell RS to publish natively regardless of the
-                        // stored streaming_method (which can be stale/misconfigured).
-                        robotStreamerService.startForStream(liveStream, { ingest: 'whip' }).catch((err) => {
-                            console.warn(`[WHIP] RS start failed for stream ${streamId}:`, err.message);
-                        });
-                    }
                     try {
                         const restreamManager = require('./restream-manager');
                         restreamManager.resumeForStream(streamId, liveStream.user_id, {

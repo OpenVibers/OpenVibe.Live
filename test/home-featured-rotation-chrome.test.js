@@ -135,6 +135,8 @@ app.use('/api/home', async (req, _res, next) => {
             await wait(v => assert.equal(v.id, '1'));
             assert.equal(switches(), 0);
             await hover(false);
+            assert.ok(await p.evaluate(`!document.querySelector('.hf-media video') && !!document.querySelector('.hf-frame')`), 'a picture until somebody asks for more');
+            await click('.hf-peek');
             await wait(v => assert.equal(v.sound, 'false', 'the relay has a picture and offers Unmute'));
             await click('.hf-sound');
             await wait(v => assert.equal(v.sound, 'true'));

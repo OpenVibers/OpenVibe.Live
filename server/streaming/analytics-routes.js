@@ -8,6 +8,7 @@
  *
  * Streamer-only:
  * GET /api/analytics/channel/:username/dashboard - Detailed dashboard (owner only)
+ * GET /api/analytics/where-from?stream=&tzo=     - Who came from where: the signed-in streamer's own streams only
  */
 'use strict';
 
@@ -15,13 +16,13 @@ const express = require('express');
 const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
 const { can, isStaff } = require('../auth/permissions');
-const { optionalAuth } = require('../auth/auth');
+const { optionalAuth, requireAuth } = require('../auth/auth');
 
 const router = express.Router();
 
 // Unlisted streams (migration 0078) are on no public list, so not on these either: the channel's summary, history and
 // counts leave them out (db.listedSql) for everybody but the streamer and staff, and one stream's figures and chart
-// open to them, or to a read that names its slot (?slot=<name>, or its number while it has no name). Stricter than
+// open to them, or to a read that names its slot (?slot=<name>). Stricter than
 // the stream routes' unlistedStreamClosed: a stream's number alone opens none of these, named slot or not.
 const seesAll = (req, userId) => !!(req.user && (Number(req.user.id) === Number(userId) || isStaff(req.user)));
 // A private or unlisted agent stream's session (getStreamById's agent_hidden) opens to its streamer and staff only.
@@ -111,6 +112,23 @@ router.get('/channel/:username/streams', optionalAuth, async (req, res) => {
     } catch (err) {
         console.error('[Analytics] Stream history error:', err.message);
         res.status(500).json({ error: 'Failed to load stream history' });
+    }
+});
+
+// ── Streamer-only: who came from where (server/analytics/where-from.js) ──
+// Only the streamer's own streams: another's stream number answers 404 as if it had none. tz is the browser's
+// time zone by name, so "by hour" is the streamer's own clock on the day of each stream.
+router.get('/where-from', requireAuth, async (req, res) => {
+    try {
+        const stream = req.query.stream != null ? parseInt(req.query.stream, 10) : null;
+        if (stream != null && !(stream > 0)) return res.status(400).json({ error: 'Invalid stream' });
+        const data = await require('../analytics/where-from').report(req.user.id, stream, { timeZone: typeof req.query.tz === 'string' ? req.query.tz : 'UTC' });
+        if (!data) return res.status(404).json({ error: 'Stream not found' });
+        res.set('Cache-Control', 'private, no-store');
+        res.json(data);
+    } catch (err) {
+        console.error('[Analytics] where-from error:', err.message);
+        res.status(500).json({ error: 'Failed to load who came from where' });
     }
 });
 

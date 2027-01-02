@@ -86,6 +86,10 @@ const recapReport = (headline) => ({
 });
 let recapUpstream = async () => recapReport('Alice builds a recap desk');
 recap.getRecap = (id) => recapUpstream(id);
+// The readers take the report with what it was read from (recap.storedRecap) and serve it only while it is still stored
+// so after their waits (recap.unchangedSince): this stand-in is never rewritten.
+recap.storedRecap = async (id) => { const report = await recap.getRecap(id); return report ? { id: Number(id), json: 'stand-in', report } : null; };
+recap.unchangedSince = async () => true;
 recap.shownToEveryone = async () => true;
 
 // A channel, /@carol (her account 5; the signed-in visitor below is account 3, someone else), and the home's live list.

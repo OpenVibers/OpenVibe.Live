@@ -249,7 +249,7 @@ const TOKEN_DENIED_PREFIXES = ['/api/admin', '/api/mod', '/api/funds', '/api/pay
     '/api/restream/places/buy', '/api/restream/places/stop'];
 const TOKEN_WRITE_SCOPES = [
     ['/api/chat', ['chat']], ['/api/dm', ['chat']], ['/api/emotes', ['chat']], ['/api/sounds', ['chat']], ['/api/tts', ['chat']],
-    ['/api/streams', ['stream']], ['/api/restream', ['stream']], ['/api/robotstreamer', ['stream']], ['/api/thumbnails', ['stream']],
+    ['/api/streams', ['stream']], ['/api/restream', ['stream']], ['/api/thumbnails', ['stream']],
     ['/api/vods', ['stream']], ['/api/clips', ['stream']], ['/api/media', ['stream', 'chat']],
 ];
 /** The path Express routes by, as its parseurl finds it: a plain `/…` target up to its `?`, anything else through

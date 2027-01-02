@@ -41,11 +41,14 @@ context.nodeEvent.on('donePublish', onDone);
     assert.deepEqual(stamped, []);
     p.send(9, video.frame);
     assert.deepEqual(stamped, [30], 'a genuine incoming IDR counts');
-    assert.equal(Object.hasOwn(p.session, 'rtmpHandler'), false, 'normal dispatch is restored after evidence');
+    assert.equal(watch.flow.count, 1, 'the watch goes on after evidence: it counts media messages (flow)');
     assert.equal(p.session.socket.listenerCount('close'), 1, 'the epoch remains registered until unpublish or socket close');
     assert.equal(await first.watchRtmpSession(p.nms, p.session.id).bind(39), undefined, 'a duplicate publish cannot reacquire the active socket after first media');
     p.send(8, audio.frame);
+    p.send(8, audio.config);
+    assert.equal(watch.flow.count, 2, 'coded audio counts as media, its configuration does not');
     p.close();
+    assert.equal(Object.hasOwn(p.session, 'rtmpHandler'), false, 'normal dispatch is restored when the publication ends');
     assert.equal(p.session.socket.listenerCount('close'), 0, 'no residual watcher after close');
     assert.deepEqual(stamped, [30]);
 
