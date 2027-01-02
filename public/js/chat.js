@@ -2961,6 +2961,7 @@ function _applyChatEdited(evt) {
         text.removeAttribute('data-chat-terms');
         _chatLinkTerms(text);
         _chatEditedMark(el, m.edited_at);
+        if (el._ovPaid && window.OVRelayLines) OVRelayLines.decorate(el, text, el._ovPaid[0], el._ovPaid[1]);   // its chip stays
         el._ovRaw = raw;
         if (el._ovMsg) el._ovMsg.message = chatReplySnippet(raw);
         if (el._ovReply) el._ovReply.message = chatReplySnippet(raw);
@@ -3039,6 +3040,9 @@ function handleChatMessage(msg) {
             break;
         case 'chat_embeds':
             _applyChatEmbeds(msg);
+            break;
+        case 'line-person':
+            _applyLinePerson(msg);
             break;
         case 'live-card':
             _chatEvLiveNews(msg.message);
@@ -3550,7 +3554,9 @@ if (typeof document !== 'undefined') _chatLinkTerms(document);
 /* ── end term chips ── */
 
 /* ── A message for who moderates the room (`held`) ── a red row with its reason and the two things to do with it. */
-const _HELD_WHY = { word: 'Anti-Slur Nudge', name: 'Anti-Slur Nudge, for the name it was said under', sender: 'Anti-Slur Nudge, they kept trying' };
+// `banned`: a linked person banned or timed out in this room, writing from Twitch, Kick or YouTube (OpenVibe.Chat linked-acts.js).
+const _HELD_WHY = { word: 'Anti-Slur Nudge', name: 'Anti-Slur Nudge, for the name it was said under', sender: 'Anti-Slur Nudge, they kept trying',
+    banned: 'banned or timed out here' };
 const _chatIsAdmin = () => !!currentUser && (currentUser.role === 'admin' || currentUser.role === 'owner');
 /** An admin who turned them off in the chat's settings (chat-core.js showHeldMessages); for anybody else the switch means nothing. */
 const _heldOff = () => chatSettings.showHeldMessages === false && _chatIsAdmin();
@@ -3597,6 +3603,81 @@ function _chatMarkHeld(el, why) {
         bar.appendChild(btn);
     }
     el.appendChild(bar);
+}
+
+/*
+ * A line from Twitch, Kick, YouTube and the others: what was paid (metadata.paid, gift, member_months) and the OpenVibe
+ * person behind a linked account (`line_person` on a history row, Chat's `line-person` frame), drawn by openvibe-shared's
+ * ov-relay-lines, the same as OpenVibe.Chat draws them. Only a relayed line is read: nothing typed here is ever shown as
+ * paid. Without the shared file (an older openvibe-shared) every line looks as before.
+ */
+const _RELAY_NAME = '.chat-user, .chat-name';
+const _RELAY_ROWS = { rows: '.chat-msg', id: 'data-msg-id', name: _RELAY_NAME, mark: '.chat-relay-badge', picture: 'img.chat-avatar' };
+const _relayPeopleBy = new WeakMap();   // chat list → its OVRelayLines.people
+function _relayPeople(box) {
+    let p = _relayPeopleBy.get(box);
+    if (!p) { p = window.OVRelayLines.people({ ..._RELAY_ROWS, root: box }); _relayPeopleBy.set(box, p); }
+    return p;
+}
+// A linked name keeps what the platform's name carried: its classes, colour and the relay identity the menu acts on.
+function _relayPersonWire(scope) {
+    const rows = scope.matches && scope.matches('.chat-msg') ? [scope] : scope.querySelectorAll('.chat-msg');
+    rows.forEach((row) => {
+        const was = row._ovName, link = row.querySelector(':scope a.ovln-person:not([data-ov-wired])');
+        if (!was || !link) return;
+        was.classList.forEach((c) => link.classList.add(c));
+        for (const a of ['style', 'data-username', 'data-core-username', 'data-user-id', 'data-anon']) if (was.hasAttribute(a)) link.setAttribute(a, was.getAttribute(a));
+        link.setAttribute('data-ov-wired', '1');
+    });
+}
+function _chatRelayLine(el, msg) {
+    const R = window.OVRelayLines;
+    if (!R || el.dataset.isRelay !== '1') return;
+    el._ovPaid = [msg.metadata, relayColorFor(msg) || ''];
+    R.decorate(el, el.querySelector('.chat-text'), el._ovPaid[0], el._ovPaid[1]);
+    el._ovName = el.querySelector(_RELAY_NAME);
+    const lp = msg.line_person;
+    if (lp && typeof lp === 'object' && R.person(el, lp.person, lp.as, _RELAY_ROWS)) _relayPersonWire(el);
+}
+function _applyLinePerson(frame) {
+    if (!window.OVRelayLines || !frame || !Array.isArray(frame.ids)) return;
+    const sel = frame.ids.slice(0, 500).map(String).filter((id) => /^[A-Za-z0-9_-]{1,80}$/.test(id)).map((id) => `.chat-msg[data-msg-id="${id}"]`);
+    if (/^[0-9a-f]{16,64}$/.test(String(frame.account || ''))) sel.push(`.chat-msg[data-linked-account="${frame.account}"]`);
+    const boxes = new Set();
+    if (sel.length) document.querySelectorAll(sel.join(',')).forEach((row) => { if (row.parentElement) boxes.add(row.parentElement); });
+    boxes.forEach((box) => { _relayPeople(box).frame(frame); _relayPersonWire(box); });
+}
+// The line's menu for a linked name: who they are on OpenVibe, where they write as whom, and their profile.
+function _relayPersonMenu(menu, target) {
+    const link = target && target.closest && target.closest('a.ovln-person');
+    if (!link) return;
+    const name = menu.querySelector('.ctx-name'), meta = menu.querySelector('.ctx-info .ctx-meta');
+    const shown = link.querySelector('.ovln-name');
+    if (name && shown) name.textContent = shown.textContent;
+    if (meta && link.dataset.writesAs) meta.textContent = link.dataset.writesAs;
+    const acts = menu.querySelector('.ctx-actions');
+    if (!acts) return;
+    const a = document.createElement('a');
+    a.className = 'ctx-btn'; a.href = link.href; a.target = '_blank'; a.rel = 'noopener';
+    a.textContent = 'Their profile';
+    acts.prepend(a);
+}
+// A plain press on a linked name opens the line's menu, as the platform's name did; a middle or modified press follows
+// the link to the person's profile.
+if (typeof document !== 'undefined' && document.addEventListener && !window._chatLinkedNameWired) {
+    window._chatLinkedNameWired = true;
+    const linked = (e) => (e.target.closest ? e.target.closest('.chat-msg a.ovln-person[data-username]') : null);
+    const open = (e, link) => showChatContextMenu({ currentTarget: link, target: e.target, clientX: e.clientX, clientY: e.clientY, preventDefault() {}, stopPropagation() {} });
+    document.addEventListener('click', (e) => {
+        const link = linked(e);
+        if (!link || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        e.preventDefault();
+        open(e, link);
+    });
+    document.addEventListener('contextmenu', (e) => {
+        const link = linked(e);
+        if (link) { e.preventDefault(); open(e, link); }
+    });
 }
 
 /**
@@ -3938,6 +4019,7 @@ function buildChatMessageEl(msg, opts = {}) {
     if (Array.isArray(msg.embeds) && msg.embeds.length) _chatDrawEmbeds(el, msg.embeds);
     _applyKnownDecor(el);
 
+    _chatRelayLine(el, msg);
     if (msg.held && msg.held.why) _chatMarkHeld(el, msg.held.why);
     return el;
 }
@@ -6024,11 +6106,11 @@ function _renderGlobalHistoryMessages(msgs) {
     window._chatUsernameMiddleClickWired = true;
     // Suppress the browser's middle-click autoscroll when starting on a username.
     document.addEventListener('mousedown', (e) => {
-        if (e.button === 1 && e.target.closest && e.target.closest('.chat-user[data-username]')) e.preventDefault();
+        if (e.button === 1 && e.target.closest && e.target.closest('.chat-user[data-username]:not(.ovln-person)')) e.preventDefault();
     });
     document.addEventListener('auxclick', (e) => {
         if (e.button !== 1) return; // middle button only
-        const target = e.target.closest && e.target.closest('.chat-user[data-username]');
+        const target = e.target.closest && e.target.closest('.chat-user[data-username]:not(.ovln-person)');   // a linked name is a link
         if (!target) return;
         e.preventDefault();
         const username = target.dataset.username;
@@ -6123,6 +6205,7 @@ function showChatContextMenu(event) {
         renderSystemContextMenu(menu, username);
     } else if (isRelay) {
         renderRelayContextMenu(menu, username, sourcePlatform);
+        _relayPersonMenu(menu, target);
     } else {
         loadContextMenuProfile(menu, coreUsername, userId, isAnon);
     }
@@ -7674,6 +7757,7 @@ function _buildCrossfeedEl(msg) {
     }
     if (msg.id) _chatRowReply(el, _chatMessageReply(msg, rawText));
     const eventQuote = _chatNewQuote(msg.reply_to); if (eventQuote) el.prepend(eventQuote);
+    _chatRelayLine(el, msg);
     if (msg.held && msg.held.why) _chatMarkHeld(el, msg.held.why);   // the same marks as in its own room (buildChatMessageEl)
     _applyKnownDecor(el);
     return el;

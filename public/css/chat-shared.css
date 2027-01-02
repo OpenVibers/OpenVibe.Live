@@ -559,3 +559,7 @@ html.chat-hide-held .chat-msg.chat-msg-held { display: none; }
     font-size: 0.8em; font-weight: 700; letter-spacing: 0.03em;
     vertical-align: 0.05em;
 }
+
+/* A linked person's name (openvibe-shared ov-relay-lines): its 44 px touch target stays above the next line, which is
+   positioned too (.chat-msg). */
+.chat-msg a.ovln-person { z-index: 1; }
