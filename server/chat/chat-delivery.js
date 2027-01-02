@@ -118,8 +118,32 @@ async function event(target, frame, { key, outcome = false, once = false } = {})
     return await client.event(body);
 }
 
+// The optional native id can arrive before Chat understands it. Give it its own
+// compatibility rest, without changing the existing owns_channel handling.
+let relayIdRest = 0;
+function withoutRelayId(body) { const { platform_message_id: _, ...rest } = body; return rest; }
+async function relayIdOutcome(body) {
+    const b = relayIdRest > Date.now() ? withoutRelayId(body) : body;
+    const r = await client.moderationOutcome(b);
+    const error = r && r.data && typeof r.data.error === 'string' ? r.data.error : '';
+    if ('platform_message_id' in b && r && !r.ok && r.status === 400 && (error === 'Invalid fields' || /\bplatform_message_id\b/.test(error))) {
+        relayIdRest = Date.now() + OWNS_REST_MS;
+        return await client.moderationOutcome(withoutRelayId(b));
+    }
+    return r;
+}
+async function relayIdPlain(body) {
+    if (typeof client.moderationOutcome !== 'function') return await client.moderation(withoutRelayId(body));
+    const r = await relayIdOutcome(body);
+    return r && r.ok ? (r.data || { ok: true }) : null;
+}
+
 async function moderate(action, fields, { key } = {}) {
     const b = ints({ ...defined(fields), action, key: key ? client.key('moderation', key) : undefined });
+    if (action === 'relay-log' && typeof b.platform_message_id === 'string') {
+        if (!b.key) b.key = client.key('moderation');
+        return await sendOwns('moderation', b, client.moderationOutcome && relayIdOutcome, relayIdPlain);
+    }
     if (b.owns_channel !== true) return await client.moderation(withoutOwns(b));
     if (!b.key) b.key = client.key('moderation');
     return await sendOwns('moderation', b, client.moderationOutcome, client.moderation);
