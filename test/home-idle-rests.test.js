@@ -17,7 +17,7 @@ const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'css', 'home-fx
 const live = /@keyframes hfxLive \{([^\n]*)\}\n/.exec(css)[1];
 assert.ok(!/filter|shadow/.test(live), `the dot only scales: ${live}`);
 assert.ok(/@keyframes hfxLiveGlow \{ 0%,100% \{ opacity: 0; \} 50% \{ opacity: 1; \} \}/.test(css), 'its glow only fades');
-assert.ok(/#page-home \.section-header h2 \.live-dot::after \{[^}]*animation: hfxLiveGlow [^;]*infinite;/.test(css), 'the glow is the dot\'s own layer');
+assert.ok(/#page-home \.section-header h2 \.live-dot::after \{[^}]*animation: hfxLiveGlow [^;]* 7;/.test(css), 'the glow is the dot\'s own layer, and ends after seven beats (2027-01-01)');
 
 assert.ok(!/hb(Wave|Pulse|Spark|Orbit)/.test(css), 'the five tiles and their waves are gone (12-21: one row of apps, which rests off screen)');
 console.log('home-idle-rests: the live dot glows on its own layer');
