@@ -87,7 +87,16 @@ function toCommunity(subPath, whenDown = null) {
                 const v = upstream.headers.get(h);
                 if (v) res.set(h, v);
             }
-            res.send(Buffer.from(await upstream.arrayBuffer()));
+            const bytes = Buffer.from(await upstream.arrayBuffer());
+            if (req.method === 'GET' && upstream.ok && p.startsWith('/by-user/')) {
+                const training = require('../auth/ai-training-lists');
+                if (require('../auth/ai-training').enabled()) {
+                    let authors = [null];
+                    try { const body = JSON.parse(bytes); if (Array.isArray(body.pastes)) authors = body.pastes.map(training.pasteSubject); } catch { /* unknown response */ }
+                    training.signal(res, authors);
+                }
+            }
+            res.send(bytes);
         } catch (err) {
             console.warn('[Pastes to Community]', err.message);
             if (!res.headersSent) {

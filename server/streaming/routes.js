@@ -707,7 +707,7 @@ async function channelPage(req, res) {
         // Always on (LIVE_RERUNS): OpenRestream plays recordings again while the streamer is not live. Never a stream.
         const rerun = liveStreams.length ? null : await require('../openre/reruns').forChannel(channel.user_id);
 
-        res.json({
+        const response = {
             videos_tab_hidden,
             clips_tab_hidden,
             pasteTotal,
@@ -761,7 +761,9 @@ async function channelPage(req, res) {
             ...require('../raid/routes').raidsOf(liveStreams),   // a raid counting here: the page loads its bar (LIVE_RAID)
             // The player's buttons are the shared player's for this viewer (LIVE_SHARED_PLAYER, off by default)
             ...(await require('./shared-player').sharedPlayerFor(req.user) ? { shared_player: true } : {}),
-        });
+        };
+        await require('../auth/ai-training-lists').signalMedia(res, [['vod', vods], ['clip', clips], ['clip', clipsOfStreams], ['clip', aiClips]], [{ id: channel.user_id }]);
+        res.json(response);
     } catch (err) {
         console.error('[Channels] Get error:', err.message);
         res.status(500).json({ error: 'Failed to get channel' });
@@ -853,6 +855,7 @@ router.get('/channel/:username/clips-taken', optionalAuth, async (req, res) => {
         })));
         const total = r?.total ?? clips.length;
         const facets = (r?.facets || []).map(f => ({ ...f, is_self: f.streamer_id === user.id }));
+        await require('../auth/ai-training-lists').signalMedia(res, [['clip', clips]], [{ id: user.id }]);
         res.json({ clips, total, facets, limit, offset, hasMore: offset + clips.length < total, sort: orderBy, of: sourceStreamerId, includeSelf });
     } catch (err) {
         console.error('[Channels] clips-taken error:', err.message);
@@ -938,12 +941,16 @@ router.get('/channel/:username/live', optionalAuth, async (req, res) => {
             const policy = await moderation.getChannelModeration(channel.id);
             chatLimits = publicChatLimits(policy.settings || {});
         }
+        // Always on (LIVE_RERUNS): the offline page's poll learns here that a rerun plays now (or no longer does) and starts
+        // or drops it in place, with the day of the recording that plays. A real stream always wins: no rerun beside one.
+        const rerun = liveStreams.length ? null : await require('../openre/reruns').forChannel(channel.user_id);
         res.json({
             channel: { username: channel.username, display_name: channel.display_name, user_id: channel.user_id,
                 subject_id: await require('../auth/identity-sync').subjectOf(channel.user_id),
                 is_nsfw: Number(channel.is_nsfw) ? 1 : 0,   // marked mature while a stream runs: the stream's own flag is from its start
                 ...(chatLimits ? { chat_limits: chatLimits } : {}) },
             streams: liveStreams,
+            ...(rerun ? { rerun } : {}),
         });
     } catch (err) {
         console.error('[Channels] Live-only error:', err.message);
@@ -3553,8 +3560,8 @@ async function toggleFollow(req, res, streamerId) {
         // Award OpenCoins for following
         try {
             const openvibeCoins = require('../monetization/opencoins');
-            openvibeCoins.awardFollow(req.user.id, streamerId);
-        } catch { /* non-critical */ }
+            openvibeCoins.awardFollow(req.user.id, streamerId).catch(() => console.warn('[Streaming] follow award failed'));
+        } catch { console.warn('[Streaming] follow award failed'); /* non-critical */ }
         // Fire a PowerChat follow alert for the streamer (follows:write).
         try {
             const follower = await db.getUserById(req.user.id);

@@ -7850,6 +7850,14 @@ html[data-ov-motion=off] body.fabs-tucked .floating-chat-fab,html[data-ov-motion
     .chat-sidebar.mobile-chat-open {
         transform: translateX(0);
     }
+    /* The tall side panel sits above the app bar just as the upright sheet does.
+       Short sideways channel pages retain their full-height treatment. */
+    @media (height > 540px) {
+        .chat-sidebar {
+            bottom: var(--ovnav-appbar-h, 0px);
+            height: calc(100vh - var(--navbar-h) - var(--ovnav-appbar-h, 0px));
+        }
+    }
 }
 @media (max-width: 1180px) and (orientation: portrait) {
     .chat-sidebar {
@@ -9880,6 +9888,8 @@ label.staff-inline-toggle.aiv-field { flex-direction:row; align-items:center; }
     opacity: 0; transform: translate3d(-50%, 12px, 0) scale(0.98);
     transition: opacity var(--motion-normal) var(--ease-standard), transform var(--motion-slow) var(--ease-emphasized);
 }
+/* Live's strong glass is dark; light-theme status text needs its own solid card. */
+html[data-theme-mode="light"] .ov-conn-pill { background: var(--bg-card); }
 .ov-conn-pill.is-shown { opacity: 1; transform: translate3d(-50%, 0, 0) scale(1); }
 .ov-conn-pill .ov-conn-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warning); flex: none; }
 .ov-conn-pill[data-state="reconnecting"] .ov-conn-dot, .ov-conn-pill[data-state="updating"] .ov-conn-dot { animation: ovConnPulse 1.1s var(--ov-ease-in-out, ease-in-out) infinite; }

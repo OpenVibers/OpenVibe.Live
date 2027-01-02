@@ -1201,6 +1201,7 @@ function _applyChatHistoryLinks(username) {
 }
 
 async function loadChannelPage(username, managedStreamRef = null, legacySessionId = null) {
+    if (typeof activatePrintedPasteCounts === 'function') activatePrintedPasteCounts(document.getElementById('ch-pastes-grid'));
     _restoreChannelChat();
     _watchTabsClip();
     let offlineBlocks = null;
@@ -1367,6 +1368,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         if (liveStreams.length > 0) {
             // ── LIVE STATE ──
             if (window.ChannelRerun) ChannelRerun.stop(); // a real stream always wins over the rerun
+            _offlineView = null; // and an offline status answer still on its way starts no rerun behind it
             document.getElementById('ch-live-area').style.display = '';
             document.getElementById('ch-offline-area').style.display = 'none';
             _setChannelLive(true);
@@ -2499,7 +2501,12 @@ const STREAM_POLL_INTERVAL = 15000; // 15 seconds
 // poll to notice it came back.
 const STREAM_POLL_FAST_INTERVAL = 2000;
 
+// Bumped by every stop: a check whose answer comes after its poll was stopped (the viewer went Home, or the page was
+// drawn again) changes nothing.
+let _streamPollGen = 0;
+
 function stopStreamStatusPoll() {
+    _streamPollGen++;
     if (_streamPollTimer) { clearInterval(_streamPollTimer); _streamPollTimer = null; }
     _streamPollFast = false;
 }
@@ -5074,14 +5081,50 @@ function _lastLive(data) {
 }
 
 
+// Always on: what the offline screen was drawn from, so the status check can draw it again with or without the rerun.
+let _offlineView = null;
+
+/**
+ * Always on: the offline page's status check (startOfflineStatusPoll) says whether a rerun plays now. One that began
+ * after the page opened starts here, one that is over is dropped for the ordinary offline screen, and one that goes on
+ * keeps the day of the recording that plays now. No reload, and a feed that failed a moment ago is not tried again yet.
+ */
+// One channel, whatever the spelling: the route keeps the address as typed (/@Rewinder), the channel answer says the
+// name as it is (rewinder), and the server finds the channel by either (lower(username)).
+const _sameChannelName = (a, b) => Boolean(a && b) && String(a).toLowerCase() === String(b).toLowerCase();
+
+function _followRerun(username, answer) {
+    const view = _offlineView;
+    if (!window.ChannelRerun || !view || !view.ch || !_sameChannelName(view.ch.username, username) || !_sameChannelName(currentChannelUsername, username)) return;
+    if (typeof currentPage === 'string' && currentPage !== 'channel') return; // the channel page is not shown: no picture behind another
+    // The player, its retry minute and its end are kept under the channel's own name (ChannelRerun.show takes ch.username).
+    const name = view.ch.username;
+    const rerun = answer && answer.rerun && answer.rerun.rerun === true ? answer.rerun : null;
+    if (ChannelRerun.playing(name)) {
+        // The same rerun goes on: its lines follow it in place. Another one (a newer session, or one on another slot) is
+        // another feed: the picture starts again, so the lines always say what plays. None: the ordinary offline screen.
+        if (rerun && ChannelRerun.update(name, rerun)) return;
+        _renderOfflineScreen(view.ch, { ...view.data, rerun });
+    } else if (rerun && ChannelRerun.mayPlay(name)) {
+        _renderOfflineScreen(view.ch, { ...view.data, rerun });
+    }
+}
+
+// The rerun's feed ended (it is over, or the streamer went live): the ordinary offline screen, and the status check
+// asked again in a moment (it opens a live stream, or a rerun that still plays once its minute has passed).
+function _rerunGone(ch, data) {
+    if (!_sameChannelName(currentChannelUsername, ch && ch.username)) return;
+    _renderOfflineScreen(ch, { ...data, rerun: null });
+    if (typeof _accelerateStreamStatusPoll === 'function') _accelerateStreamStatusPoll();
+}
+
 function _renderOfflineScreen(ch, data) {
     const host = document.getElementById('ch-offline-screen');
     if (!host) return;
+    _offlineView = { ch, data: data || {} };
     _stopOfflineCycler(); // clear any prior offline cycler before re-rendering
-    // Always on: the channel plays its rerun here (channel-rerun.js); when it ends, the channel is loaded again.
-    if (window.ChannelRerun && data && data.rerun && ChannelRerun.show(host, ch, data.rerun, () => {
-        if (currentChannelUsername === ch.username) loadChannelPage(ch.username);
-    })) return;
+    // Always on: the channel plays its rerun here (channel-rerun.js) while the answer carries it.
+    if (window.ChannelRerun && data && data.rerun && ChannelRerun.show(host, ch, data.rerun, () => _rerunGone(ch, data))) return;
     if (window.ChannelRerun) ChannelRerun.stop();
     const type = ch && ch.offline_screen_type;
     const url = ch && ch.offline_screen_url;
@@ -5362,10 +5405,12 @@ function startStreamStatusPoll(stream) {
         if (currentChannelUsername !== username) { stopStreamStatusPoll(); return; }
         // Drop back to the lazy cadence once the burst window has expired.
         if (_streamPollFast && Date.now() >= _streamPollFastUntil) arm();
+        const gen = _streamPollGen;
         try {
             // pollOnly=1 skips the heavy VOD/clip listing queries — the poll only needs
             // live status + viewer counts + restream info.
             const data = await api(`/streams/channel/${_channelRecordKey(username)}?pollOnly=1${_slotAsk('&')}`);
+            if (gen !== _streamPollGen || currentChannelUsername !== username) return; // this poll was stopped meanwhile
             const streams = data.streams || (data.stream ? [data.stream] : []);
             const liveStreams = streams.filter(s => s && s.is_live);
 
@@ -5432,21 +5477,31 @@ function startStreamStatusPoll(stream) {
 
 function startOfflineStatusPoll(username) {
     stopStreamStatusPoll();
+    // Checks can overlap (a slow answer and the next beat): only the newest answer in counts, a late older one is dropped.
+    let asked = 0;
+    let answered = 0;
 
     const tick = async () => {
         if (currentChannelUsername !== username) { stopStreamStatusPoll(); return; }
         // Drop back to the lazy cadence once the burst window has expired.
         if (_streamPollFast && Date.now() >= _streamPollFastUntil) arm();
+        const gen = _streamPollGen;
+        const seq = ++asked;
         try {
             // Lightweight live-only endpoint — offline viewers only need to detect go-live,
             // not refetch VODs/clips/counts every 15s (the heavy channel endpoint).
             const data = await api(_profileSubject(username) ? `/streams/channel/${_channelRecordKey(username)}?pollOnly=1${_slotAsk('&')}` : `/streams/channel/${username}/live${_slotAsk('?')}`);
+            // Stopped meanwhile (the viewer left, or the page was drawn again), or a newer answer is already in: nothing.
+            if (gen !== _streamPollGen || currentChannelUsername !== username || seq <= answered) return;
+            answered = seq;
             const liveStreams = (data.streams || []).filter(s => s && s.is_live);
             if (liveStreams.length > 0) {
                 stopStreamStatusPoll();
                 loadChannelPage(username);
                 toast(`${username} is now live!`, 'success');
+                return;
             }
+            _followRerun(username, data);
         } catch { /* silent */ }
     };
 
