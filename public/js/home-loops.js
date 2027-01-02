@@ -25,7 +25,7 @@
         head.className = 'section-header';
         const h = document.createElement('h2');
         const icon = document.createElement('i');
-        icon.className = 'fa-solid fa-repeat';
+        icon.setAttribute('data-ov-icon', 'history');
         icon.setAttribute('aria-hidden', 'true');
         const kicker = document.createElement('small');
         kicker.className = 'section-kicker';
