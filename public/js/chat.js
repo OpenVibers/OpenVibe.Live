@@ -8939,7 +8939,7 @@ function toggleMobileChat() {
     if (!sidebar) return;
 
     // The FAB can always reopen the on-page chat, even if a popout hid it.
-    sidebar.classList.remove('chat-popped-out');
+    _setChatPoppedOut(sidebar, false);
 
     const fab = document.getElementById('mobile-chat-toggle');
 
@@ -9347,9 +9347,9 @@ function _fcwAddMessage(msg) {
 /** Dragging support for the floating widget header */
 function fcwStartDrag(e) {
     if (e.button !== 0 || e.target.closest('button')) return;
-    _fcwDragging = true;
     const widget = document.getElementById('floating-chat-widget');
-    if (!widget) return;
+    if (!widget || !_fcwHeaderCanDrag(widget)) return;
+    _fcwDragging = true;
     widget.classList.add('is-moving');
     const rect = widget.getBoundingClientRect();
     _fcwDragOffset.x = e.clientX - rect.left;
@@ -9359,10 +9359,16 @@ function fcwStartDrag(e) {
     e.preventDefault();
 }
 
+// The stylesheet owns whether the header is a grip or part of a pinned panel.
+function _fcwHeaderCanDrag(widget) {
+    const header = widget.querySelector('.fcw-header');
+    return !!header && getComputedStyle(header).cursor === 'move';
+}
+
 function _fcwDrag(e) {
     if (!_fcwDragging) return;
     const widget = document.getElementById('floating-chat-widget');
-    if (!widget) return;
+    if (!widget || !_fcwHeaderCanDrag(widget)) { _fcwStopDrag(); return; }
     const x = Math.max(0, Math.min(window.innerWidth - 100, e.clientX - _fcwDragOffset.x));
     const y = Math.max(0, Math.min(window.innerHeight - 80, e.clientY - _fcwDragOffset.y));
     widget.style.left = x + 'px';
@@ -9484,6 +9490,13 @@ let _popoutChatWindows = new Map(); // key → Window reference
  * Return the on-page chat container(s) that should be hidden while a popout
  * of the given mode is open (and re-shown when it closes).
  */
+// The on-page chat hidden while it has its own window, and its layout told so by a class of its own (channel.css gives the
+// sidebar's width back; asking the layout with :has() made phones recalculate the whole page).
+function _setChatPoppedOut(el, on) {
+    el.classList.toggle('chat-popped-out', on);
+    const layout = el.closest('.stream-layout');
+    if (layout) layout.classList.toggle('has-chat-popped-out', on);
+}
 function _getChatPopoutContainers(mode) {
     if (mode === 'global') {
         return [document.querySelector('.global-chat-main')].filter(Boolean);
@@ -9536,14 +9549,14 @@ function popoutChat(mode = 'global', streamId = null, username = null, slot = nu
     _popoutChatWindows.set(key, popup);
 
     // Hide the on-page chat surface while it's popped out.
-    _getChatPopoutContainers(mode).forEach(el => el.classList.add('chat-popped-out'));
+    _getChatPopoutContainers(mode).forEach(el => _setChatPoppedOut(el, true));
 
     // Clean up on popup close — and re-show the on-page chat.
     const checkClosed = setInterval(() => {
         if (popup.closed) {
             clearInterval(checkClosed);
             _popoutChatWindows.delete(key);
-            _getChatPopoutContainers(mode).forEach(el => el.classList.remove('chat-popped-out'));
+            _getChatPopoutContainers(mode).forEach(el => _setChatPoppedOut(el, false));
         }
     }, 1000);
 }

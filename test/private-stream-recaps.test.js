@@ -165,7 +165,9 @@ const db = require('../server/db/database');
     assert.deepStrictEqual([mine.status, mine.cache, mine.text.includes('SECRET headline')], [200, 'private, no-store', true], 'the owner\'s copy stays private');
     const theirs = await read(`/api/recap/${ids.closed}`);
     assert.deepStrictEqual([theirs.status, theirs.cache, theirs.text.includes('SECRET')], [404, 'no-store', false], 'a stranger is told nothing, and nothing is kept');
-    assert.strictEqual((await read(`/api/recap/${ids.open}`, 81)).cache, 'public, max-age=120', 'a report everybody may read is still cached');
+    assert.strictEqual((await read(`/api/recap/${ids.open}`)).cache, 'public, max-age=120', 'a report everybody may read is still cached');
+    // The streamer's own copy of it says `mine` and their Share sheet: never cached (review of a1b7ec59, C1).
+    assert.strictEqual((await read(`/api/recap/${ids.open}`, 81)).cache, 'private, no-store', 'but not the streamer\'s own copy');
 
     // A recording's page carries the report's grade and headline: a public part of a broadcast with a private part, or of a
     // stream with a private recording Live never heard of, shows strangers none of it (review of 22208d40, point 2).

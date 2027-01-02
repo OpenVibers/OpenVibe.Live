@@ -14,7 +14,7 @@ html:not([data-ov-motion="off"]) .floating-chat-widget.is-chat-app { animation: 
 @keyframes fcw-open { from { opacity: 0; transform: translateY(calc(14px * var(--ov-move, 1))) scale(calc(1 - 0.03 * var(--ov-move, 1))); } }
 @media (max-width: 600px) {
     .floating-chat-widget.is-chat-app { inset: auto 0 0 0 !important; width: 100% !important; max-width: none; height: min(78dvh, 640px) !important; max-height: none; border-radius: 18px 18px 0 0; }
-    .floating-chat-widget.is-chat-app .fcw-header { min-height: 44px; }
+    .floating-chat-widget.is-chat-app .fcw-header { min-height: 44px; cursor: default; }
     .floating-chat-widget.is-chat-app .fcw-header-btns button { min-width: 44px; min-height: 44px; }
     .floating-chat-widget.is-chat-app .fcw-resize-handle { display: none; }
 }

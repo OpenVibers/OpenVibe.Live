@@ -378,9 +378,11 @@ router.get('/:streamId', optionalAuth, async (req, res) => {
             if (!owner && Number(r.stream && r.stream.id) !== reportId) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No report for this stream' }); }
             // Asked again right before it is sent: a report built on first view takes a while, and the episode, its
             // recording or its agent stream may have been made stricter meanwhile. Stricter now than the gate above: nothing.
+            let finalEff = gate.eff;
             if (!owner) {
                 const again = await mayRead(reportId, reportStream.user_id, reader);
                 if (!again.ok || visibility.stricter(again.eff.audience, gate.eff.audience) !== gate.eff.audience) { res.set('Cache-Control', 'no-store'); return res.status(404).json({ error: 'No report for this stream' }); }
+                finalEff = again.eff;
             }
             // The clips as Media lists them now: one deleted or made private, link-only or people-only since is not shown,
             // and the write-up does not name it either.
@@ -405,8 +407,26 @@ router.get('/:streamId', optionalAuth, async (req, res) => {
             // Media's answer for the picture just sent says Everyone too. The streamer gets the picture at whatever audience the
             // recording has, and one made private meanwhile has a signed private name that no stranger's cache may hold.
             const pictureShared = !r.vod || picture.audience === 'public';
-            res.set('Cache-Control', everyone && complete && pictureShared ? 'public, max-age=120' : 'private, no-store');
-            return res.json({ recap: r, more });
+            // Who may see this report, as this read decided it (the episode page answers the same): the report page
+            // shows its owner who sees it and the Share sheet that changes it, and every other reader's copy-carrying
+            // page (Report's /after-show among them) can say the same of the answer it re-reads here. The owner's
+            // first read registers the episode's share row with the audience it already has, as the episode page
+            // does, so the sheet has a row to change even when the stream was never written up as an episode.
+            const eff = owner ? await visibility.effective(reportId) : finalEff;
+            if (owner) {
+                const own = await visibility.ownAudience(reportId);
+                if (own) {
+                    let subject = reader.subject;
+                    if (!subject) { try { subject = await require('../auth/identity-sync').subjectOf(reportStream.user_id); } catch { subject = null; } }
+                    if (subject) await sharing.register(reportId, subject, own);
+                }
+            }
+            // The streamer's answer is theirs alone (mine, the registered row, their Share sheet): never kept by any cache,
+            // or a browser that holds it shows the old audience after the sheet changes it (review of a1b7ec59, C1).
+            res.set('Cache-Control', everyone && complete && pictureShared && !owner ? 'public, max-age=120' : 'private, no-store');
+            return res.json({ recap: r, more, mine: owner, audience: eff.audience,
+                audience_chip: eff.audience === 'public' ? null : visibility.label(eff.audience, eff.member_count),
+                following_vod: !!eff.following_vod, following_vod_label: eff.following_vod ? visibility.mediaWord(eff.vod) : null });
         }
         res.set('Cache-Control', 'no-store');
         return res.status(503).json({ error: 'The report is being changed just now: try again in a moment' });
