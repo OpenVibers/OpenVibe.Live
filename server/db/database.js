@@ -373,7 +373,7 @@ async function getRecentStreams(limit = 20) {
  * kind and agent_streams.visibility of its slot. null: no such stream.
  */
 async function getStreamPictureGate(streamId) {
-    return await get(`SELECT s.id, s.user_id, s.thumbnail_url, s.is_live, s.replay_removed_at, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
+    return await get(`SELECT s.id, s.user_id, s.thumbnail_url, s.is_live, s.replay_removed_at, s.preview_hold, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
             COALESCE(ms.kind, 'normal') AS slot_kind, a.visibility AS agent_visibility
         FROM streams s
         LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id
@@ -385,11 +385,12 @@ async function getStreamPictureGate(streamId) {
  * Whether a getStreamPictureGate row is a stream anyone may find, so its pictures go to anybody: not unlisted, and not an
  * agent slot's whose agent_streams.visibility is not 'public' (no row reads as private). No row (gone, or a lookup that
  * failed) is not public. The one rule for /api/thumbnails, GET /api/streams/:id and the recording's live-picture fallback.
+ * Nor is a stream whose preview Vision sorted as sex_acts or minor_sexual (preview_hold, server/ai/live-picture-check.js).
  */
 function picturePublic(s) {
     if (!s) return false;
     const agent = s.slot_kind === 'agent' || s.agent_visibility != null;
-    return !s.unlisted && !(agent && s.agent_visibility !== 'public');
+    return !s.unlisted && !s.preview_hold && !(agent && s.agent_visibility !== 'public');
 }
 
 async function getStreamById(id) {

@@ -38,6 +38,13 @@ bar, **When people come** as a week by hour (Monday first, your clock), and **Wh
 from 5 streams on, else how many streams are missing. Nothing counted yet, OpenRestream's switch off or no answer: the
 box stays hidden. `GET /api/analytics/audience-days?stream=&tz=` answers only the streamer.
 
+## When your stream may need the 18+ mark
+
+When OpenVibe.Vision sees nudity in a picture of your public live stream and the stream has no 18+ mark, a card sits
+at the top of the dashboard, under any help notice: "Your stream may need the 18+ mark". Only you see it, once per
+stream. **Mark it 18+** marks the stream and its slot in one step; **It is fine** keeps it as it is, and staff can see
+your answer. Nothing changes until you press.
+
 ## Schedule
 
 The home tab's Schedule card lists your next streams from [OpenVibe.Today](https://openvibe.today/) and links to its

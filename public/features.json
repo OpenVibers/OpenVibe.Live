@@ -485,7 +485,8 @@
         "/js/powerchat.js",
         "/js/obs-refused.js",
         "/js/dashboard.js",
-        "/js/bench-stream-dashboard.js"
+        "/js/bench-stream-dashboard.js",
+        "/js/live-picture-note.js"
       ],
       "stubs": [
         "copyDashObsOverlayUrl",

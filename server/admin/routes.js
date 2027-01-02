@@ -422,6 +422,31 @@ router.put('/streams/:id/nsfw', async (req, res) => {
     }
 });
 
+// ── Live pictures looked at (server/ai/live-picture-check.js) ──
+// GET /api/admin/live-pictures: the switch and the last 30 days' numbers. DELETE …/hold/:id: staff show a stream's
+// preview to the public again after looking (a person decides; the machine only ever hides).
+router.get('/live-pictures', async (req, res) => {
+    try { res.json(await require('../ai/live-picture-check').summary()); } catch (err) {
+        res.status(500).json({ error: 'Failed to read the live picture numbers' });
+    }
+});
+// GET /api/admin/live-pictures/notes: each streamer's answer to the 18+ note, beside Vision's review of the picture.
+router.get('/live-pictures/notes', async (req, res) => {
+    try { res.json({ notes: await require('../ai/live-picture-note').staffList() }); } catch (err) {
+        res.status(500).json({ error: 'Failed to read the 18+ notes' });
+    }
+});
+router.delete('/live-pictures/hold/:id', async (req, res) => {
+    try {
+        const r = await db.run('UPDATE streams SET preview_hold = NULL WHERE id = ? AND preview_hold IS NOT NULL', [Number(req.params.id) || 0]);
+        if (!r.changes) return res.status(404).json({ error: 'No hidden preview on that stream' });
+        console.warn(`[Admin] ${req.user.username} showed stream ${req.params.id}'s preview again`);
+        res.json({ message: 'The preview is shown again' });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to show the preview again' });
+    }
+});
+
 // ── List Bans ────────────────────────────────────────────────
 // What the admin's Bans list needs to name each ban (UI note #308, Codex 12-09: 15 of 28 rows read "user null", and
 // "Allow access again" could not say whose): its kind (an account, a network address, a guest, or an account since

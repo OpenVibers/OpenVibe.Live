@@ -67,6 +67,37 @@ async function reportMinorSexual({ clip, text, ownerSubject = null, fetchImpl = 
     return body;
 }
 
+/**
+ * One live preview picture to Vision's free first look (OpenVibe.Vision #504; server/ai/live-picture-check.js): the
+ * picture travels as a data URL, Vision's private CLIP scores it, and only a doubtful one goes on to Vision's paid
+ * review, which keeps its sha256 and the answer (never the bytes); a minor_sexual answer makes the operator's report
+ * record there. `send: false` is the dry run: score and count, never a paid review. Vision holds the threshold, the
+ * one-review-per-stream-in-ten-minutes rule and the daily caps.
+ * → Vision's answer { first_look: { outcome, … }, review?, category?, report? }, or null when the client is off. Only
+ * outcome `reviewed` carries a review. Throws when Vision gave no usable answer, so the caller counts it as unanswered.
+ */
+const FIRST_LOOK = new Set(['ordinary', 'doubtful', 'limited', 'unavailable', 'reviewed']);
+async function reviewImage({ streamId, dataUrl, ownerSubject = null, send = true, fetchImpl = globalThis.fetch } = {}) {
+    if (!enabled() || !streamId || !/^data:image\/jpeg;base64,/.test(String(dataUrl || ''))) return null;
+    const c = configNow();
+    const res = await fetchImpl(`${c.base}/api/v1/review`, {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...(await serviceTokens(c).authHeaders()) },
+        body: JSON.stringify({
+            first_look: true, send: send !== false,
+            image: dataUrl, object_type: 'live.stream', object_id: String(streamId), owner_subject: ownerSubject || null,
+            note: 'Live preview picture check',
+        }),
+        signal: AbortSignal.timeout(30000),
+    });
+    const body = await res.json().catch(() => null);
+    const outcome = body && body.first_look && body.first_look.outcome;
+    if (!res.ok || !FIRST_LOOK.has(outcome) || (outcome === 'reviewed' && !body.review)) {
+        throw new Error(`Vision first look ${res.status}: ${(body && (body.detail || body.code)) || 'no answer'}`);
+    }
+    return body;
+}
+
 function _reset() { tokens = null; tokensAt = ''; }
 
-module.exports = { enabled, reportMinorSexual, _reset };
+module.exports = { enabled, reportMinorSexual, reviewImage, _reset };
