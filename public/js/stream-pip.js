@@ -259,6 +259,10 @@
             // not the move rather than a broken player.
             console.warn('[PiP] openvibe-shared/ov-float.js is not loaded');
             o.geom = o.geom || defaultsOf(o.pip);
+            // Size containment makes an unsized absolute box shrink to nothing. Keep this static
+            // picture at the player's lower corner, within even a smaller player.
+            const width = clamp(o.geom.w, MIN_W, MAX_W, 0.25) * 100;
+            Object.assign(el.style, { width: `min(100%, max(${MIN_PX}px, ${width}%))`, maxHeight: '100%', right: '0', bottom: '0' });
             container.appendChild(el);
         }
         wireMuteKey(o);
@@ -661,7 +665,8 @@
         placed.forEach((b, i) => {
             const x = grid ? (i % 2 ? W - b.w : 0) : b.x;
             const y = grid ? (i === 2 ? H - b.h : 0) : b.y;
-            Object.assign(b.el.style, { boxSizing: 'border-box', width: `${b.w}px`, left: `${x}px`, top: `${y}px` });
+            // build() painted the lower corner first (right/bottom); this place replaces it, not over-constrains it.
+            Object.assign(b.el.style, { boxSizing: 'border-box', width: `${b.w}px`, left: `${x}px`, top: `${y}px`, right: 'auto', bottom: 'auto' });
         });
     }
 
