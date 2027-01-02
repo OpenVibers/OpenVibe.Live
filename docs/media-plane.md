@@ -444,6 +444,16 @@ OpenRestream's `docs/rtmp-door.md` (`OPENRE_RTMP_DOOR=on` there); Live's half is
   number, the recording's next part, the same viewers (the players get the repeat `stream-live` and come back), no
   second go-live. The row is kept by the usual 5 minutes of heartbeat after a restart, longer than `hold_s`.
 - **`restart_cuts`** does not count a stream that came through the door.
+- **The places of a door stream** (OpenRestream's `OPENRE_RTMP_DOOR_PLACES`): the door's own session there feeds them
+  from OBS, so they keep running while Live restarts, and Live does not announce its copy of the stream
+  (`server/openre/live-feed.js`). Before announcing a door stream Live looks for that session
+  (`GET /api/v1/sessions`, `media_info.source: 'door'`) and, if one is open, takes it as the stream's session: nothing
+  is announced and no linked place gets a fresh key, so after a restart of Live nothing is announced twice. An
+  announce answered `409 openre.feed_in_door` is final: no retry, one journal line
+  (`… feeds its places from the RTMP door (openre.feed_in_door); Live announces no copy`), and Live looks for the
+  door's session once a second for 30 s (it opens at the door worker's next beat). The Restream tab, Start and Stop
+  work on that session as on Live's own. Live never ends or holds it: OBS leaving, or Live ending the stream at the
+  door, ends it there. With the places off there, a door stream is announced from Live as any OBS stream.
 
 - **Ending at the door.** Closing the push alone ends nothing: OpenRestream would push again 500 ms later. So End now,
   a force end by staff, a ban (the person, their alts, an address), a renewed key (a slot's or the account's), a

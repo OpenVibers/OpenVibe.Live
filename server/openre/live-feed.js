@@ -41,12 +41,21 @@
  * ends a held session when the stream is ended after all (End, staff: stop(id)), when the person goes live with
  * another slot or kind (begin), when they press Stop on one of its places, or End now in the Restream tab (endHeld).
  * Only an RTMP feed is held so far; any other is ended on a loss, as before.
+ *
+ * OBS through OpenRestream's RTMP door (LIVE_RTMP_DOOR, server/streaming/rtmp-door.js; OpenRestream's
+ * OPENRE_RTMP_DOOR_PLACES): the door's own session feeds the stream's places from OBS, and Live's copy of the stream is
+ * not announced there. Before announcing a door stream Live looks for that session; found, it is the feed's session
+ * (nothing announced, no place gets a fresh key: after a restart of Live the places are live already). Not found, the
+ * stream is announced as any OBS stream (the door's places may be off there); `409 openre.feed_in_door` is final: no
+ * retry, one log line, and Live looks for the door's session a few times (it starts at the door worker's next beat).
+ * The Restream tab, a Start and a Stop then read and act on that session, as on Live's own. Live never ends or holds a
+ * door session: OBS leaving, or Live ending the stream at the door (rtmp-door.js endStream), ends it there.
  */
 const db = require('../db/database');
 const client = require('./openre-client');
 
 const feeds = new Map();   // Live stream id → { streamId, roomId, slotId, subject, state, sessionId, transports, … }
-const settings = { retryMs: 5000, retries: 5, audioWaitMs: 3000, sfu: null, heldMs: 61 * 60000 };   // tests shorten these
+const settings = { retryMs: 5000, retries: 5, audioWaitMs: 3000, sfu: null, heldMs: 61 * 60000, doorLookMs: 1000, doorLooks: 30 };   // tests shorten these
 const sfu = () => settings.sfu || require('../streaming/webrtc-sfu');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const current = (feed) => feeds.get(feed.streamId) === feed;
@@ -81,8 +90,10 @@ async function sourceOf(stream) {
     const kind = SOURCES[stream.protocol];
     if (kind === 'flv') {
         let key = null;
-        for (const [k, info] of require('../streaming/rtmp-server').activeStreams || []) if (Number(info.streamId) === Number(stream.id)) key = k;
-        return key ? { kind, key, url: `http://127.0.0.1:${require('../config').rtmp.port + 8000}/live/${key}.flv` } : 'later';
+        // `door`: OBS came through OpenRestream's door (rtmp-server.js keeps the door's entry with the publisher).
+        let door = false;
+        for (const [k, info] of require('../streaming/rtmp-server').activeStreams || []) if (Number(info.streamId) === Number(stream.id)) { key = k; door = !!info.door; }
+        return key ? { kind, key, door, url: `http://127.0.0.1:${require('../config').rtmp.port + 8000}/live/${key}.flv` } : 'later';
     }
     if (kind === 'mpegts') {
         const relay = require('../streaming/jsmpeg-relay');
@@ -154,8 +165,14 @@ async function begin(id, run) {
     }
     if (run.cancelled || feeds.has(id)) return 'busy';
     const feed = { streamId: id, userId: stream.user_id, slotId: stream.managed_stream_id, roomId, subject, state: 'starting', sessionId: null, protocol: stream.protocol,
-        transports: [], source, announcedUrl: null, lastError: null, attempts: 0, since: Date.now(), timer: null };
+        transports: [], source, announcedUrl: null, lastError: null, attempts: 0, since: Date.now(), timer: null, door: false, looks: 0 };
     feeds.set(id, feed);
+    // Through the door: its session there may feed the places already (a restart of Live). Nothing is announced then.
+    if (source && source.door) {
+        const sid = await doorSessionOf(feed);
+        if (!current(feed)) return 'busy';
+        if (sid) return doorFed(feed, sid);
+    }
     // The places linked to an account get their fresh key (and YouTube its broadcast) before the feed makes them start.
     await require('./linked-ingest').beforeFeed(stream, subject);
     if (!current(feed)) return 'busy';
@@ -210,6 +227,7 @@ async function announce(feed) {
         feed.sessionId = null;
         await endThere(feed, sid, 'feed_failed');
         if (!current(feed)) return 'busy';
+        if (err.status === 409 && err.code === 'openre.feed_in_door') return await inDoor(feed);
         if (err.status === 409 && err.code === 'openre.feed_no_destination') { feeds.delete(feed.streamId); pending.delete(feed.streamId); return 'none'; }
         if (feed.source && refusesSource(err)) {
             feeds.delete(feed.streamId);
@@ -244,6 +262,11 @@ async function announce(feed) {
 function fed(feed, what) {
     Object.assign(feed, { state: 'fed', lastError: null, attempts: 0 });
     console.log(`[OpenRe.Stream] stream ${feed.streamId} feeds session ${feed.sessionId} (${what}); Live runs no restream for it`);
+    return settled(feed);
+}
+
+/** The feed is up (Live's own session there, or the door's): held sessions of the slot are settled, waiting Starts go out. */
+function settled(feed) {
     for (const h of [...holds.values()]) {
         if (Number(h.userId) !== Number(feed.userId) || Number(h.slotId) !== Number(feed.slotId)) continue;
         if (h.sessionId === feed.sessionId) { forgetHeld(h); console.log(`[OpenRe.Stream] held session ${h.sessionId} goes on with stream ${feed.streamId}`); }
@@ -251,6 +274,41 @@ function fed(feed, what) {
     }
     runPending(feed.streamId);
     return 'fed';
+}
+
+/** The door's open session for this feed's slot, or null (none, or OpenRestream not read: the stream is announced). */
+async function doorSessionOf(feed) {
+    try { return await client.doorSession(feed.slotId, { subject: feed.subject }); } catch { return null; }
+}
+
+/** The door's session feeds the places: Live's feed is that session, and Live announces nothing of its own. */
+function doorFed(feed, sessionId) {
+    if (feed.timer) clearTimeout(feed.timer);
+    Object.assign(feed, { door: true, sessionId, timer: null });
+    console.log(`[OpenRe.Stream] stream ${feed.streamId} came in through the RTMP door: session ${sessionId} there feeds its places; Live announces no copy and runs no restream for it`);
+    return settled(Object.assign(feed, { state: 'fed', lastError: null, attempts: 0 }));
+}
+
+/**
+ * 409 openre.feed_in_door: final. The door has the stream (or its session starts at the door worker's next beat): Live
+ * announces it no more and looks for that session, every doorLookMs up to doorLooks times. Not found by then, the feed
+ * counts as fed with no session known: Starts go there as they are, and the Restream tab shows no place running.
+ */
+async function inDoor(feed) {
+    if (!feed.door) console.log(`[OpenRe.Stream] stream ${feed.streamId}: OpenRe.Stream feeds its places from the RTMP door (openre.feed_in_door); Live announces no copy`);
+    Object.assign(feed, { door: true, sessionId: null, lastError: null, attempts: 0 });
+    const sid = await doorSessionOf(feed);
+    if (!current(feed)) return 'busy';
+    if (sid) return doorFed(feed, sid);
+    if (feed.looks >= settings.doorLooks) {
+        console.log(`[OpenRe.Stream] stream ${feed.streamId}: no door session seen there in ${feed.looks} looks; its Starts go there as they are`);
+        return settled(Object.assign(feed, { state: 'fed' }));
+    }
+    feed.looks++;
+    feed.state = 'waiting';
+    feed.timer = setTimeout(() => { if (current(feed)) inDoor(feed).catch(() => {}); }, settings.doorLookMs);
+    if (feed.timer.unref) feed.timer.unref();
+    return 'waiting';
 }
 
 // Feeds whose announce waits for its answer: an End pressed meanwhile is meant for that answer's session too (endLost).
@@ -296,7 +354,7 @@ async function stop(streamId, reason = 'stream_ended') {
     closeConsumers(feed);
     const sid = feed.sessionId;
     feed.sessionId = null;
-    await endThere(feed, sid, reason);
+    if (!feed.door) await endThere(feed, sid, reason);   // the door's session is OpenRestream's: OBS leaving ends it
     if (failed) throw failed;   // the held one is still held: End now tries again
     return true;
 }
@@ -397,6 +455,7 @@ async function release(streamId) {
     const id = Number(streamId);
     const feed = feeds.get(id);
     const flv = !!feed && !!feed.source && feed.source.kind === 'flv';
+    if (feed && feed.door) return await stop(id);   // never held, never ended: the door holds OBS, its session is its own
     if (!holdOn() || (feed && !flv) || (!feed && !holds.has(id))) return await stop(id);
     for (const run of looking.get(id) || []) run.cancelled = true;
     pending.delete(id);
@@ -436,7 +495,7 @@ async function endHeldFor(userId, slotId, reason = 'stream_ended') {
 
 function move(streamId, { sessionId } = {}) {
     const feed = feeds.get(Number(streamId));
-    if (!feed || feed.state !== 'fed') return false;
+    if (!feed || feed.state !== 'fed' || feed.door) return false;   // a door stream: Live feeds nothing to move
     if (sessionId && sessionId === feed.sessionId) return true;
     closeConsumers(feed);   // the old session ended over there ('feed_handover')
     Object.assign(feed, { sessionId: null, state: 'starting', attempts: 0 });
@@ -489,7 +548,7 @@ const sessionOf = (streamId) => { const f = feeds.get(Number(streamId)); return 
 
 /** For the admin page: who is fed, where, and the last error. */
 const list = () => [...feeds.values()].map((f) => ({ stream_id: f.streamId, user_id: f.userId, state: f.state, session_id: f.sessionId,
-    kinds: f.transports.map((t) => t.kind), source: f.source ? f.source.kind : null, last_error: f.lastError, since: new Date(f.since).toISOString() }));
+    kinds: f.transports.map((t) => t.kind), source: f.source ? f.source.kind : null, door: !!f.door, last_error: f.lastError, since: new Date(f.since).toISOString() }));
 
 /** 'fed', 'starting', 'waiting' or 'error' for a stream Live feeds or is handing over, else null. */
 const stateOf = (streamId) => { const f = feeds.get(Number(streamId)); return f ? f.state : null; };
