@@ -46,6 +46,7 @@ const ctx = {
     chatStreamId: 12,
     chatSettings: { showGlobalInStream: true, showAllStreamsInStream: false },
     _handleGlobalFeedMessage: () => {},
+    _chatEvRefreshGlobalCards: () => {},   // a socket that opened again reads the cards once more (chat.js)
 };
 vm.createContext(ctx);
 vm.runInContext([state, extract('_openGlobalFeed'), extract('_closeGlobalFeed')].join('\n'), ctx);

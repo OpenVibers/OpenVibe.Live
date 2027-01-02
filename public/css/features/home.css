@@ -2260,7 +2260,7 @@ html[data-theme-mode="light"] .hero .hero-bg-layer.active { opacity: .08; }
     color: var(--text-muted);
 }
 #hero-stats .hsd-pulse { position: relative; width: 8px; height: 8px; border-radius: 50%; background: #ff4d6d; }
-#hero-stats .hsd-pulse::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: #ff4d6d; pointer-events: none; animation: hsdPulse 2.2s var(--ov-ease-out, ease) infinite; }
+#hero-stats .hsd-pulse::after { content: ''; position: absolute; inset: 0; border-radius: 50%; background: #ff4d6d; pointer-events: none; animation: hsdPulse 2.2s var(--ov-ease-out, ease) 2 forwards; }
 @keyframes hsdPulse { 0% { opacity: .55; transform: none; } 70%, 100% { opacity: 0; transform: scale(calc(1 + 2 * var(--ov-move, 1))); } }
 html[data-ov-motion=off] #hero-stats .hsd-pulse::after { animation: none; opacity: 0; }
 #hero-stats .hsd-now-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }

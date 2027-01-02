@@ -145,7 +145,7 @@ async function client() {
         const rows = [...box.querySelectorAll('.ovk-set-row')].map((r) => [r.querySelector('b').textContent, r.querySelector('input').hasAttribute('checked')]);
         assert.deepStrictEqual(rows, [['Clips of your best moments', true], ['What they missed, written up', true], ['Searchable streams', true], ['AI viewers in a quiet chat', false]],
             'each row shows what its switch holds: AI viewers stay as they are (off), the card turns nothing on');
-        assert.match(box.textContent, /Change any time here or in your dashboard/);
+        assert.match(box.textContent, /Change any time in your dashboard/);
         assert.ok(box.querySelector('button.gl-ai-intro-ok').textContent.includes('Got it'));
         assert.strictEqual(box.querySelectorAll('input[role="switch"]').length, 4, 'a switch on every row');
     }
