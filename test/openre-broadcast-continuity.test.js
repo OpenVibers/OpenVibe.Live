@@ -17,7 +17,7 @@ const OWNER = 'usr_01J0000000000000000000000B';
     require('../server/streaming/first-media').note = async () => {};
     require('../server/openre/recording-link').linkSession = async () => {};
     db.computeAndCacheStreamAnalytics = async () => {};
-    for (const name of ['robotstreamer-service', 'chat-relay-service', 'ai-chatbot-service']) {
+    for (const name of ['chat-relay-service', 'ai-chatbot-service']) {
         require(`../server/integrations/${name}`).stopForStream = () => {};
     }
     const delivery = require('../server/chat/chat-delivery');

@@ -109,7 +109,7 @@ const ulid = () => ids.ulid();
             assert.deepStrictEqual(await uncovered(d, misnamed), ['streams'], 'an owner column the table lacks');
             const noColumns = { ...cov.exempt };
             for (const k of Object.keys(noColumns)) if (k.includes('.')) delete noColumns[k];
-            assert.deepStrictEqual(await uncovered(d, { ...cov, exempt: noColumns }), ['linked_accounts', 'robotstreamer_integrations'], 'each column exemption is needed');
+            assert.deepStrictEqual(await uncovered(d, { ...cov, exempt: noColumns }), ['linked_accounts'], 'each column exemption is needed');
             const bare = await uncovered(d, { tables: [], exempt: {} });
             assert.ok(bare.includes('streams') && (await columnsOf(d, 'app_state')).length && !bare.includes('app_state'), 'a table without a person column is never reported');
         }

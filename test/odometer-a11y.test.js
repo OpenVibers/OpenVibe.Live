@@ -20,6 +20,7 @@ const { parseHTML } = loadLinkedom();
 const { window, document } = parseHTML('<!doctype html><html><head></head><body><b id="n"></b></body></html>');
 window.requestAnimationFrame = (fn) => setTimeout(fn, 0);
 const ctx = vm.createContext({ window, document, setTimeout, requestAnimationFrame: window.requestAnimationFrame, Number, String });
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'home-hero-copy.js'), 'utf8'), ctx);
 vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'ov-odometer.js'), 'utf8'), ctx);
 
 /** The text a screen reader gets: every text node not inside an aria-hidden element. */

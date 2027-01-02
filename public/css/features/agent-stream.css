@@ -59,6 +59,8 @@
 .agent-embed-viewers[hidden] { display: none; }
 .agent-embed .agent-embed-state { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #cfd3d8; background: rgba(11, 13, 16, 0.7); text-align: center; padding: 12px; z-index: 2; }
 .agent-embed .agent-embed-state[hidden] { display: none; }
+/* The terminal message stays visible above the curtain and step overlay, never showing the last frame. */
+.agent-state.is-link-changed, .agent-embed .agent-embed-state.is-link-changed { z-index: 7; background: #07080a; }
 .agent-embed .agent-embed-curtain { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: #07080a; color: #cfd3d8; font-weight: 600; z-index: 4; }
 .agent-embed .agent-embed-curtain[hidden] { display: none; }
 

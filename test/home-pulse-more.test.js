@@ -358,29 +358,19 @@ const H = 3600_000, D = 24 * H;
     assert.equal(failed.liveNow.viewer_count_complete, false, 'no place confirmed: a floor');
     totals.totalsInfoById = async () => new Map([[9301, { native: 3, external: 0, ai: 0, total: 3, complete: true }]]);
     assert.equal((await routes._buildPulse()).liveNow.viewer_count_complete, true, 'every place reported: the count');
-    // home-pulse-more::rs-unknown (W3-USAGE-02 review): through the real totals, a stream restreaming to RobotStreamer
-    // whose count has not come back in two minutes (RobotStreamer failing or slow) is not every place counted: the card
-    // says "at least", and says the count again once RobotStreamer answers.
-    const rs = require('../server/integrations/robotstreamer-service');
-    require('../server/streaming/restream-manager').getExternalViewerCountsForUser = async () => ({ total: 0, breakdown: [] });
+    // home-pulse-more::external-unknown (W3-USAGE-02 review): through the real totals, a stream restreaming to Twitch
+    // whose count has not come back (Twitch failing or slow) is not every place counted: the card says "at least", and
+    // says the count again once Twitch answers.
+    const restreamCounts = require('../server/streaming/restream-manager');
+    let twitchComplete = false;
+    restreamCounts.getExternalViewerCountsForUser = async () => ({ total: 9, breakdown: [{ platform: 'twitch', count: 9 }], complete: twitchComplete });
     require('../server/streaming/broadcast-server').getViewerCount = () => 0;
-    const rsStartedAt = new Date(Date.now() - 60_000);
-    db.getLiveStreams = async () => [{ id: 9301, user_id: 930, managed_stream_id: 1, viewer_count: 3, started_at: rsStartedAt }];
+    db.getLiveStreams = async () => [{ id: 9301, user_id: 930, managed_stream_id: 1, viewer_count: 3, started_at: new Date(Date.now() - 60_000) }];
     totals.totalsInfoById = realTotalsInfoById;
-    rs.chatBridges = new Map([[9301, {}]]);
-    rs._activePublish = new Set();
-    rs._rsViewerCounts.set('930:1', { count: 9, fetchedAt: Date.now() - 5 * 60_000 });
     const liveText = async () => { context.render(await routes._buildPulse()); return document.querySelector('.pulse-fact-card').textContent.replace(/\s+/g, ' '); };
-    assert.match(await liveText(), /LIVE NOW.*3.*at least this many watching/, 'rs-unknown: RobotStreamer silent, the total is a floor');
-    rs.setRsViewerCount(930, 9, 1);
-    assert.match(await liveText(), /LIVE NOW.*12.*at least this many watching/, 'rs-unknown: a count not measured for this broadcast is a floor');
-    // A count is verified only when it was measured for this broadcast and the slot's saved robot (#1669).
-    const realIntegrationForStream = rs.getIntegrationForStream;
-    rs.getIntegrationForStream = async () => ({ enabled: true, token: 'pulse-fixture', robot_id: '77' });
-    rs.setRsViewerCount(930, 9, 1, { streamId: 9301, sampledAt: Date.now(), count: 9, token: 'pulse-fixture', robotId: '77' });
-    assert.match(await liveText(), /LIVE NOW.*12.*viewers watching/, 'rs-unknown: RobotStreamer answered, the total is the count');
-    rs.getIntegrationForStream = realIntegrationForStream;
-    rs.chatBridges = new Map();
+    assert.match(await liveText(), /LIVE NOW.*12.*at least this many watching/, 'external-unknown: Twitch silent, the total is a floor');
+    twitchComplete = true;
+    assert.match(await liveText(), /LIVE NOW.*12.*viewers watching/, 'external-unknown: Twitch answered, the total is the count');
     // home-pulse-more::clips-no-count (W3-USAGE-02 review): Media's clip series answering something that is no count
     // (negative, true, a fraction) is no answer: never "down 600%" or "up 400% on last week", and no card for a total
     // that is no count. A whole number, as a string too, is a count.

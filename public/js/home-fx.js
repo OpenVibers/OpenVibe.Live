@@ -93,7 +93,7 @@ self.onmessage = (e) => {
     function startSparks() {
         if (sparksStop || LITE) return;
         const hero = document.querySelector('#page-home .hero');
-        if (!hero || typeof ResizeObserver !== 'function') return;
+        if (!hero) return;
         const canvas = document.createElement('canvas');
         canvas.className = 'hfx-sparks';
         canvas.setAttribute('aria-hidden', 'true');
@@ -130,21 +130,35 @@ self.onmessage = (e) => {
         // The hero's size comes from a ResizeObserver, after the browser's own layout, and again whenever it changes: read
         // right after the canvas went in, it made the browser restyle and lay out the whole page then and there (410 ms at
         // 390 px with the processor slowed 4x, 12-29).
-        const ro = new ResizeObserver((entries) => {
-            const en = entries[entries.length - 1], box = en.borderBoxSize && en.borderBoxSize[0];
-            const w = Math.max(1, Math.round(box ? box.inlineSize : en.contentRect.width)), h = Math.max(1, Math.round(box ? box.blockSize : en.contentRect.height));
+        const size = (width, height) => {
+            const w = Math.max(1, Math.round(width)), h = Math.max(1, Math.round(height));
             if (was === w + 'x' + h) return;
             was = w + 'x' + h;
             if (control) control.size(w, h); else { begin(w, h); sync(); }
-        });
-        ro.observe(hero);
+        };
+        let stopSize;
+        if (typeof ResizeObserver === 'function') {
+            const ro = new ResizeObserver((entries) => {
+                const en = entries[entries.length - 1], box = en.borderBoxSize && en.borderBoxSize[0];
+                size(box ? box.inlineSize : en.contentRect.width, box ? box.blockSize : en.contentRect.height);
+            });
+            ro.observe(hero);
+            stopSize = () => ro.disconnect();
+        } else {
+            // Older engines also lack OffscreenCanvas. Draw on the page as before,
+            // measuring only initially and on window resize when no observer can.
+            const measure = () => size(hero.offsetWidth, hero.offsetHeight);
+            measure();
+            window.addEventListener('resize', measure);
+            stopSize = () => window.removeEventListener('resize', measure);
+        }
         const heroIo = 'IntersectionObserver' in window
             ? new IntersectionObserver((entries) => { heroOnScreen = entries[entries.length - 1].isIntersecting; sync(); })
             : null;
         if (heroIo) heroIo.observe(hero);
         document.addEventListener('visibilitychange', sync);
         hero.addEventListener('hfx-rest', sync);
-        sparksStop = () => { ro.disconnect(); if (control) control.stop(); if (heroIo) heroIo.disconnect(); document.removeEventListener('visibilitychange', sync); hero.removeEventListener('hfx-rest', sync); canvas.remove(); sparksStop = null; };
+        sparksStop = () => { stopSize(); if (control) control.stop(); if (heroIo) heroIo.disconnect(); document.removeEventListener('visibilitychange', sync); hero.removeEventListener('hfx-rest', sync); canvas.remove(); sparksStop = null; };
     }
 
     // ── Cursor spotlight + magnetic buttons ─────────────────────
@@ -189,13 +203,13 @@ self.onmessage = (e) => {
     // A section that skips its rendering while off screen (content-visibility: auto: .home-part, .home-section-lazy) is
     // placed by its own box first: placing anything inside it made the browser render the whole section to answer (1,160
     // elements, 250 ms of a slow laptop's first seconds per sweep, 11-20). Below the screen: nothing in it is shown yet;
-    // above it (passed): all of it is; on screen: each element is looked at again by the reveal's observer, whose first
-    // report shows it if it is on screen or passed. Places come from observers, worked out with the browser's next frame
-    // (12-29): getBoundingClientRect, even window.innerHeight, on a page that had just changed made it restyle and lay out
+    // above it (passed): all of it is; on screen: each element is looked at by the full-viewport observer, whose first
+    // report shows it if it is on screen or passed. A fling can still skip a report on the way past a section.
+    // Places come from observers, worked out with the browser's next frame (12-29): getBoundingClientRect, even window.innerHeight, on a page that had just changed made it restyle and lay out
     // the whole page then and there, on every sweep (the sweep timer was one 515 ms task at 390 px, processor slowed 4x).
     function revealOnScreen() {
         if (!io) return;
-        const parts = new Map(), again = (el) => { io.unobserve(el); io.observe(el); };
+        const parts = new Map(), again = (el) => { io.unobserve(el); lateIo.observe(el); };
         document.querySelectorAll('.hfx-reveal:not(.is-in)').forEach((el) => {
             const part = el.closest('.home-part, .home-section-lazy');
             if (part && part !== el) { if (!parts.has(part)) parts.set(part, []); parts.get(part).push(el); } else again(el);
@@ -233,21 +247,22 @@ self.onmessage = (e) => {
     }
 
     const REVEAL_SEL = '#page-home .section-header, #page-home .stream-card, #page-home .home-cta-banner, #page-home .home-star-section, #page-home .rs-hero-mount, #page-home .pulse-grid > *, #page-home .moments-row > *, #page-home .home-digest';
-    // Elements added after the first pass wait here for their first IntersectionObserver report,
-    // which says whether they are already on screen without forcing a layout to find out.
+    // Late additions and the safety sweep use the full viewport, without forcing a layout to find out.
     let lateIo = null;
     function attachReveal(roots) {
         if (!('IntersectionObserver' in window)) return;
         // Seen, or scrolled past before the observer caught it (a fast swipe): either way it shows. A section passed
-        // over stayed at opacity 0 until the reader came back to it, a blank band on the way down (2026-11-02).
-        if (!io) io = new IntersectionObserver((entries) => { for (const en of entries) if (en.isIntersecting || en.boundingClientRect.bottom < 0) { en.target.classList.add('is-in'); io.unobserve(en.target); } }, { rootMargin: '0px 0px -8% 0px', threshold: 0.08 });
+        // over stayed at opacity 0 until the reader came back to it, a blank band on the way down (2026-11-02). Watch the
+        // entire viewport: a resize or layout shift can bring a section just into view after the safety sweeps end.
+        if (!io) io = new IntersectionObserver((entries) => { for (const en of entries) if (en.isIntersecting || en.boundingClientRect.bottom < 0) { en.target.classList.add('is-in'); io.unobserve(en.target); } }, { rootMargin: '0px', threshold: 0 });
         if (!lateIo) lateIo = new IntersectionObserver((entries) => {
             for (const en of entries) {
                 const el = en.target; lateIo.unobserve(el);
                 // Anything already on screen when it arrives is a card the section refresh rebuilt
                 // underneath the reader — show it as it is. Only off-screen arrivals get the reveal.
-                if (en.isIntersecting) el.classList.add('hfx-reveal', 'is-in');
-                else { el.classList.add('hfx-reveal'); io.observe(el); }
+                if (en.boundingClientRect.bottom <= 0 || (en.isIntersecting && (!en.rootBounds || en.boundingClientRect.top < en.rootBounds.bottom))) {
+                    el.classList.add('hfx-reveal', 'is-in'); io.unobserve(el);
+                } else { el.classList.add('hfx-reveal'); io.observe(el); }
             }
         });
         // First pass reads the page once; after that only the nodes a mutation added are considered.

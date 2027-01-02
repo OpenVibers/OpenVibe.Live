@@ -14,22 +14,22 @@
  * behaviour: the picture and the recording stop and the publisher loses its session. A plane from before step 2
  * carries no PlainRTP: then the recorder makes no Media VOD for a WebRTC stream. Step 3, the restreams: a fake
  * destination (an RTMP ingest that takes only its key) gets the restream through both restarts from the same FFmpeg
- * (one process, the same pid), with no gap over 500 ms; the key is in nothing the plane prints or answers. Step 3b, the
- * RobotStreamer passthrough: a fake RobotStreamer (test/helpers/fake-robotstreamer.js, on 127.0.0.1) gets the stream
- * through both restarts from the same relay, over its one socket and producer, with no gap over 500 ms, and exactly one
- * relay afterwards; the token is in nothing the plane or Live prints, lists or answers. Off: RobotStreamer sees the cut.
+ * (one process, the same pid), with no gap over 500 ms; the key is in nothing the plane prints or answers.
+ *
+ * Two more process scenarios have their own files, so that each process stays well inside the runner's 120 s limit
+ * (01-01: this file took 81-87 s with them in CI and was killed at 120 s on a busy run): the plane away and Live
+ * restarted with drain (media-plane-away-drain.test.js), and step 5's ten restarts under thumbnails, AI frames and
+ * speech (media-plane-stills-restart.test.js, with ffmpeg).
  */
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
-const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn, spawnSync } = require('node:child_process');
+const { spawnSync } = require('node:child_process');
 const harness = require('openvibe-shared/browser-harness');
 const { fakeDestination, askPlane } = require('./helpers/media-plane-restream');
-const { fakeRobotStreamer } = require('./helpers/fake-robotstreamer');
-const { fakeMedia, startLive, stopLive, servePages } = require('./helpers/media-plane-scene');
+const { fakeMedia, startLive, stopLive, startPlane, servePages, freePort, sleep, vp8PayloadType, BROWSER_ARGS } = require('./helpers/media-plane-scene');
 const mediasoup = require('mediasoup');
 
 // The recorder on a media plane, without processes: a plane from before step 2 (no 'plain' in its hello) gets no
@@ -121,8 +121,8 @@ async function recorderUnderThePlane() {
 }
 
 // The plane away, without processes (docs/media-plane.md): a room made on Live's own worker stays there when the plane
-// attaches. Nothing the plane carries is asked of it (recorder, restreams, studio and player tags, stills, speech, the
-// RobotStreamer passthrough), its WHIP session is not dropped at the attach, and /api/ready counts it on Live's worker.
+// attaches. Nothing the plane carries is asked of it (recorder, restreams, studio and player tags, stills, speech),
+// its WHIP session is not dropped at the attach, and /api/ready counts it on Live's worker.
 // The plane dying drops only the plane's rooms and sessions, and keeps their streams live. One log line per change.
 async function fallbackWithoutProcesses() {
     const sfu = require('../server/streaming/webrtc-sfu');
@@ -137,7 +137,6 @@ async function fallbackWithoutProcesses() {
     const whip = require('../server/streaming/whip-handler');
     const recorder = require('../server/streaming/recorder');
     const restreams = require('../server/streaming/restream-manager');
-    const relay = require('../server/integrations/rs-passthrough-relay');
     const room = (local) => ({ local, router: { close() {}, appData: {} }, producers: new Map(), consumers: new Map(), transports: new Map() });
     const db = require('../server/db/database');
     const lines = [], warn = console.warn, startLocal = sfu._startLocal, setT = global.setTimeout, getStream = db.getStreamById;
@@ -146,7 +145,7 @@ async function fallbackWithoutProcesses() {
         db.getStreamById = async (id) => ({ id, is_live: 0 });   // a session the attach drops ends its stream as today
         sfu.local = { pid: 1 };
         sfu._startLocal = async () => sfu.local;
-        sfu.worker = { attached: true, can: ['plain', 'restream', 'broadcast', 'rs-relay', 'stills', 'capture'], spawn() {}, relay() {} };
+        sfu.worker = { attached: true, can: ['plain', 'restream', 'broadcast', 'stills', 'capture'], spawn() {} };
         sfu.ready = true;
         sfu.rooms.set('stream-50', room(true));
         sfu.rooms.set('stream-51', room(false));
@@ -159,8 +158,6 @@ async function fallbackWithoutProcesses() {
         assert.equal(recorder._planeRecords('stream-50'), false);
         assert.equal(restreams._planeRestreams('stream-50'), false);
         assert.equal(restreams._planeRestreams('stream-51'), true);
-        assert.equal(relay._plane('stream-50'), null);
-        assert.equal(relay._plane('stream-51'), sfu.worker);
         sfu._planeState = { attached: true, since: Date.parse('2026-12-29T10:00:00Z') };
         assert.deepEqual(sfu.mediaPlaneStatus(), { switch: 'on', attached: true, since: '2026-12-29T10:00:00.000Z', streams: { plane: 1, live: 1 } });
 
@@ -170,7 +167,10 @@ async function fallbackWithoutProcesses() {
         // The plane's room had a held still (its port pair kept while it lives): the plane no longer lists it, so its
         // pair is given back (before, it stayed held for the life of this Live).
         holdStill(sfu.rooms.get('stream-51'), 27398);
-        await sfu._adoptPlane([]);
+        // An older plane may still list a relay of the retired passthrough: the attach closes it and keeps nothing of it.
+        const olderRelay = { _t: 'relay', id: 'older-relay', appData: {}, closed: false, close() { this.closed = true; } };
+        await sfu._adoptPlane([olderRelay]);
+        assert.equal(olderRelay.closed, true, 'an older plane\'s relay is closed at the attach');
         assert.deepEqual(await freePair(27398), 27398, 'the still\'s port pair is free again after the attach');
         assert.deepEqual([...sfu.rooms.keys()], ['stream-50'], 'the plane\'s rooms come from its list; Live\'s own stays');
         assert.ok(whip.sessions.has('r-local'), 'the session on Live\'s own worker is not dropped at the attach');
@@ -223,20 +223,6 @@ async function fallbackWithoutProcesses() {
         assert.deepEqual([drain.switch, drain.attached, drain.streams], ['drain', true, { plane: 1, live: 1 }]);
         sfu.rooms.delete('stream-53');
         assert.deepEqual(sfu.mediaPlaneStatus().streams, { plane: 0, live: 1 }, 'nothing left on the plane: it can be stopped');
-
-        // Review of #2138: a RobotStreamer relay starts at go-live, before its stream has a room. Draining, that stream will be on
-        // Live's own worker, so its relay runs in Live too: one on the plane would wait for a producer that never comes there.
-        {
-            const relay = require('../server/integrations/rs-passthrough-relay'), was = { ready: sfu.ready, can: sfu.worker.can };
-            Object.assign(sfu.worker, { can: ['plain', 'rs-relay'], relay() {} }); sfu.ready = true;
-            assert.equal(relay._plane('stream-62'), null, 'draining: the relay of a stream not there yet runs in Live');
-            sfu.rooms.set('stream-53', room(false));
-            assert.equal(relay._plane('stream-53') === sfu.worker, true, 'draining: a stream on the plane keeps its relay there');
-            process.env.LIVE_MEDIA_PLANE = '1';
-            assert.equal(relay._plane('stream-62') === sfu.worker, true, 'the switch on: on the plane');
-            process.env.LIVE_MEDIA_PLANE = 'drain';
-            sfu.rooms.delete('stream-53'); sfu.worker.can = was.can; sfu.ready = was.ready;
-        }
 
         // Review of #2138: draining, Live's own worker died. The next new stream starts it again; it does not go to the plane.
         sfu.local = null;
@@ -420,6 +406,53 @@ async function broadcastUnderThePlane() {
         assert.ok(other.closed, 'an untagged one closes, as in step 1');
         assert.ok(room.producers.has('p1') && room.consumers.has('c1'), 'with their producer and consumer');
         assert.notEqual(room.consumers.get('c1').peerId, 'peer-1', 'held under a peer id no new socket has');
+        // Who is watching is known at once: the held player with its consumer counts before its page is back (the one
+        // who left has no consumer and does not), and its page joining before it takes the transport back is not a second.
+        assert.equal(broadcast.getViewerCount(5), 1, 'right after the attach the stream still has its one viewer, not 0');
+        // Only a held player that still watches counts, by the same test as one on its socket (_sfuViewerWatching): ICE
+        // that drops, DTLS not connected or its consumer closed take it out at once, and the studio's count is sent again
+        // then, not 30 s later at the time limit; back up, it counts again.
+        const counts = [], changed = [];
+        const studioWs = { readyState: 1, bufferedAmount: 0, send: (m) => { const x = JSON.parse(m); if (x.type === 'viewer-count') counts.push(x.count); } };
+        broadcast.rooms.set(5, { broadcaster: studioWs, viewers: new Map() });
+        const onChanged = (e) => { changed.push(`${e.roomId} ${e.role}`); broadcast._onHeldCountChanged(e); };
+        sfu.on('held-changed', onChanged);
+        const settle = () => new Promise((resolve) => setImmediate(resolve));
+        const stateTo = async (k, v) => {
+            viewerT[k] = v;
+            viewerT.emit(k === 'iceState' ? 'icestatechange' : 'dtlsstatechange', v);
+            await settle();
+            return [sfu.heldViewers('stream-5'), broadcast.getViewerCount(5)];
+        };
+        assert.deepEqual(await stateTo('iceState', 'disconnected'), [0, 0], 'a held player whose ICE dropped is not watching');
+        assert.deepEqual(await stateTo('iceState', 'completed'), [1, 1], 'its ICE back: watching again');
+        assert.deepEqual(await stateTo('dtlsState', 'connecting'), [0, 0], 'DTLS not connected: not watching');
+        assert.deepEqual(await stateTo('dtlsState', 'connected'), [1, 1], 'DTLS back: watching again');
+        consumer.closed = true;
+        consumer.observer.emit('close');
+        await settle();
+        assert.deepEqual([sfu.heldViewers('stream-5'), broadcast.getViewerCount(5)], [0, 0], 'its consumer closed: nothing to watch');
+        assert.deepEqual(counts, [0, 1, 0, 1, 0], 'the studio hears each change when it happens');
+        assert.equal(changed.length, 5, 'each state change of the held player is told');
+        assert.ok(changed.every((c) => c === 'stream-5 viewer'));
+        consumer.closed = false;
+        assert.equal(broadcast.getViewerCount(5), 1);
+        sfu.off('held-changed', onChanged);
+        broadcast.rooms.delete(5);
+        const bound = broadcast._bindSfuEvents.toString();
+        assert.ok(bound.includes("webrtcSFU.on('held-changed'") && bound.includes("webrtcSFU.on('held-released'"), 'Live recounts on both');
+        const pageWs = { readyState: 1, bufferedAmount: 0, send() {} };
+        broadcast.rooms.set(5, { broadcaster: null, viewers: new Map([['peer-1', pageWs]]) });
+        broadcast.clients.set(pageWs, { role: 'viewer', streamId: 5, peerId: 'peer-1' });
+        assert.equal(broadcast.getViewerCount(5), 1, 'its page joined and has not taken the transport back: still one');
+        broadcast.rooms.delete(5);
+        broadcast.clients.delete(pageWs);
+        // A restart now cuts neither: the studio's producer is on a tagged transport in the plane. Off: it would.
+        assert.equal(sfu.carriedThroughRestart(5), true, 'a studio held in the plane goes on through a restart');
+        assert.equal(sfu.carriedThroughRestart(6), false, 'a stream with no room in the plane (RTMP, JSMPEG) is cut');
+        process.env.LIVE_MEDIA_PLANE = '';
+        assert.equal(sfu.carriedThroughRestart(5), false, 'switch off: every stream is cut');
+        process.env.LIVE_MEDIA_PLANE = '1';
 
         assert.equal(sfu.claimTransport('stream-5', 'tv', 'wrong'.padEnd(40, 'x'), 'viewer', 'peer-9'), null, 'a wrong key gets nothing');
         assert.equal(sfu.claimTransport('stream-5', 'tv', '', 'viewer', 'peer-9'), null, 'the id alone gets nothing');
@@ -427,6 +460,13 @@ async function broadcastUnderThePlane() {
         assert.equal(sfu.claimTransport('stream-6', 'tv', keys.viewer, 'viewer', 'peer-9'), null, 'nor from another stream');
         const viewer = sfu.claimTransport('stream-5', 'tv', keys.viewer, 'viewer', 'peer-1');
         assert.ok(viewer && viewer.transport === viewerT, 'its own key takes it back');
+        assert.equal(sfu.heldViewers('stream-5'), 0, 'taken back, it counts on its socket, no longer as held');
+        const afterClaim = [];
+        const onAfterClaim = (e) => afterClaim.push(e);
+        sfu.on('held-changed', onAfterClaim);
+        viewerT.emit('icestatechange', 'connected');
+        sfu.off('held-changed', onAfterClaim);
+        assert.deepEqual(afterClaim, [], 'taken back, its state changes are its socket\'s to count, not told as held');
         assert.deepEqual(viewer.consumers.map((c) => c.id), ['c1']);
         assert.equal(room.consumers.get('c1').peerId, 'peer-1');
         assert.ok(room.transports.get('peer-1-tv') === viewerT, 'under the new socket\'s peer id');
@@ -436,8 +476,9 @@ async function broadcastUnderThePlane() {
         assert.deepEqual(studio.producers.map((p) => p.id), ['p1'], 'the studio gets the same producer back');
         assert.equal(room.producers.get('p1').peerId, 'sfu-peer-1');
 
-        const removed = [];
+        const removed = [], released = [];
         sfu.on('producer-removed', (e) => removed.push(e.producerId));
+        sfu.on('held-released', (e) => released.push(`${e.roomId} ${e.role}`));
         await sleep(250);
         assert.ok(leftT.closed, 'a transport nobody took back is closed after the time limit');
         assert.ok(!viewerT.closed && !studioT.closed, 'the ones taken back stay');
@@ -473,10 +514,14 @@ async function broadcastUnderThePlane() {
         assert.ok(router2.closed && !sfu.rooms.has('stream-7'), 'the room left empty closes its router');
         assert.equal(sfu._held.size, 0, 'nothing is held any more');
         assert.equal(sfu.getViewerCount('stream-7'), 0);
+        assert.equal(broadcast.getViewerCount(7), 0, 'the held viewer nobody took back leaves the count');
+        assert.deepEqual(released.sort(), ['stream-5 viewer', 'stream-7 studio', 'stream-7 viewer', 'stream-8 studio'],
+            'each one let go is told, so the page\'s count is sent again');
     } finally {
         console.log = quiet;
         sfu.createTransport = create;
         sfu.removeAllListeners('producer-removed');
+        sfu.removeAllListeners('held-released');
         sfu._dropHeld();
         sfu.rooms.clear();
         sfu.worker = null;
@@ -690,151 +735,6 @@ async function restreamReviewFixes() {
     }
 }
 
-// Review of #2128, the passthrough's adoption race: a start from before the attach (the boot's restore) whose restart
-// check reads the stream row across the attach starts no second relay in the plane once the plane's relay is its
-// session; a start from before the attach whose stream ended is dropped at the attach, with its timer; one for the
-// robot the setting names now stays when the plane's relay was for another robot.
-async function relayReviewFixes() {
-    const relay = require('../server/integrations/rs-passthrough-relay');
-    const service = require('../server/integrations/robotstreamer-service');
-    const sfu = require('../server/streaming/webrtc-sfu');
-    const db = require('../server/db/database');
-    const { RemoteRelay } = require('../server/media-plane/client');
-    const saved = { getStreamById: db.getStreamById, getIntegrationForStream: service.getIntegrationForStream };
-    db.getStreamById = async (id) => ({ id, user_id: 1, managed_stream_id: id, protocol: 'whip', is_live: id === 42 ? 0 : 1 });
-    service.getIntegrationForStream = async (stream) => ({ enabled: 1, token: 'tok', robot_id: String(stream.id + 100) });
-    const started = [];
-    const plane = { attached: true, can: ['plain', 'restream', 'rs-relay'], objects: new Map(),
-        relay(a) { started.push(a.streamId); return new RemoteRelay(plane, { t: 'relay', id: `new-${a.streamId}`, pid: null, state: 'starting', appData: { rsRelay: a } }); },
-        async request() { return { result: null, self: null }; } };
-    const carried = (id, streamId, robotId = String(streamId + 100)) => Object.assign(new RemoteRelay(plane, { t: 'relay', id, pid: 6000 + streamId,
-        state: 'sending', status: { state: 'live', robot_id: robotId }, appData: { rsRelay: { streamId, robotId } } }), { _held: true });
-    const ready = sfu.ready;
-    let answer = null;
-    try {
-        process.env.LIVE_MEDIA_PLANE = '1';
-        sfu.worker = plane;
-        sfu.ready = false;
-        // 41: the early start's restart check is still reading the stream row when Live takes the plane's relay back.
-        relay._sourceLiveOverride = () => new Promise((resolve) => { answer = resolve; });
-        await relay.start({ id: 41 }, { robot_id: '141', token: 'tok' });
-        await sleep(20);
-        assert.ok(answer && !relay.sessions.get(41).restartTimer, 'the restart check is in flight');
-        // 42 and 43: their early starts wait for their retry.
-        relay._sourceLiveOverride = async () => true;
-        await relay.start({ id: 42 }, { robot_id: '142', token: 'tok' });
-        await relay.start({ id: 43 }, { robot_id: '143', token: 'tok' });
-        await sleep(20);
-        assert.ok(relay.sessions.get(42).restartTimer && relay.sessions.get(43).restartTimer);
-        sfu.ready = true;
-        await relay.adoptPlaneRelays([carried('f', 41), carried('g', 42), carried('h', 43, '999')]);
-        assert.equal(relay.sessions.get(41).remote.id, 'f', 'the start from before the attach is the carried relay');
-        answer(true);
-        await sleep(20);
-        assert.equal(relay.sessions.get(41).restartTimer, null, 'the check that was in flight arms no restart');
-        assert.deepEqual(started, [], 'and starts no second relay in the plane');
-        assert.equal(relay.sessions.has(42), false, 'an early start whose stream ended is dropped at the attach, with its timer');
-        assert.ok(relay.sessions.get(43).restartTimer && !relay.sessions.get(43).remote, 'one for the robot the setting names now stays');
-    } finally {
-        delete relay._sourceLiveOverride;
-        Object.assign(db, { getStreamById: saved.getStreamById });
-        service.getIntegrationForStream = saved.getIntegrationForStream;
-        for (const s of relay.sessions.values()) { if (s.restartTimer) clearTimeout(s.restartTimer); clearInterval(s.sourceCheck); }
-        relay.sessions.clear();
-        process.env.LIVE_MEDIA_PLANE = '';
-        sfu.worker = null;
-        sfu.ready = ready;
-    }
-}
-
-// The RobotStreamer passthrough on a media plane (step 3b), without processes: the next Live takes back the relay the
-// plane runs for a stream still live (it hands the token again, and the boot's start makes no second one); it stops the
-// one whose stream ended, whose RobotStreamer setting was turned off, or which moved to another robot; Live's shutdown
-// leaves the plane's relay alone, and a stop while the plane's socket was down reaches it at the attach. On a plane
-// Live asks the plane to run a new one, with the token on the socket. Off, or a plane without 'rs-relay': in Live.
-async function relaysUnderThePlane() {
-    const relay = require('../server/integrations/rs-passthrough-relay');
-    const service = require('../server/integrations/robotstreamer-service');
-    const sfu = require('../server/streaming/webrtc-sfu');
-    const db = require('../server/db/database');
-    const { RemoteRelay } = require('../server/media-plane/client');
-    const saved = { getStreamById: db.getStreamById, getIntegrationForStream: service.getIntegrationForStream };
-    db.getStreamById = async (id) => ({ id, user_id: 1, managed_stream_id: id, protocol: 'whip', is_live: id === 32 ? 0 : 1 });
-    service.getIntegrationForStream = async (stream) => ({ enabled: stream.id === 33 ? 0 : 1, token: 'tok-now', robot_id: stream.id === 34 ? '999' : String(stream.id + 100) });
-    const asked = [], started = [];
-    const plane = { attached: true, can: ['plain', 'restream', 'rs-relay'], objects: new Map(),
-        relay(a) { started.push(a); return new RemoteRelay(plane, { t: 'relay', id: `new-${a.streamId}`, pid: null, state: 'starting', appData: { rsRelay: { streamId: a.streamId, robotId: a.robotId } } }); },
-        async request(m, a) { asked.push([a.fn, a.id, ...(a.args || [])].join(' ')); return { result: null, self: null }; } };
-    const carried = (id, streamId) => Object.assign(new RemoteRelay(plane, { t: 'relay', id, pid: 5000 + streamId, state: 'sending',
-        status: { state: 'live', robot_id: String(streamId + 100), restarts: 0 }, appData: { rsRelay: { streamId, robotId: String(streamId + 100) } } }), { _held: true });
-    const ready = sfu.ready;
-    try {
-        process.env.LIVE_MEDIA_PLANE = '1';
-        sfu.worker = plane;
-        // A start from before the attach (the boot's restore, as server/index.js does it before the SFU is up): it
-        // fails with "SFU not ready" and waits for its retry, in this process, as today.
-        sfu.ready = false;
-        await relay.start({ id: 35 }, { robot_id: '135', token: 'tok-old' });
-        await sleep(20);
-        assert.ok(relay.sessions.get(35).restartTimer, 'the early start waits for its retry');
-        sfu.ready = true;
-        assert.deepEqual(started, [], 'and asked the plane for nothing yet');
-        await relay.adoptPlaneRelays([carried('a', 31), carried('b', 32), carried('c', 33), carried('d', 34), carried('e', 35)]);
-        assert.deepEqual(relay.status(31) && relay.status(31).state, 'live', 'the relay the plane runs is a live session again');
-        assert.deepEqual(asked.filter((x) => x.startsWith('close')).sort(), ['close b', 'close c', 'close d'],
-            'stream ended, RobotStreamer turned off, another robot: stopped in the plane');
-        assert.ok(asked.includes('token a tok-now false') && asked.includes('token e tok-now false'), 'the token is handed again after the attach');
-        assert.ok(!relay.sessions.has(32) && !relay.sessions.has(33) && !relay.sessions.has(34));
-        assert.equal(relay.sessions.get(35).remote.id, 'e', 'the start from before the attach is the carried relay');
-        assert.equal(relay.sessions.get(35).restartTimer, null, 'and its retry is off');
-        assert.equal(await relay.start({ id: 31 }, { robot_id: '131', token: 'tok-now' }), true);
-        assert.deepEqual(started, [], 'the boot\'s start makes no second relay');
-        asked.length = 0;
-        assert.equal(relay.stopAll(), 0, 'Live\'s shutdown closes none of the plane\'s relays');
-        assert.deepEqual(asked, [], 'and asks the plane nothing');
-        assert.equal(relay.sessions.size, 0);
-
-        // A stop while the plane's socket was down: the relay is stopped at the next attach.
-        await relay.adoptPlaneRelays([carried('a', 31)]);
-        relay.sessions.get(31).remote.closed = true;   // client.js _lost
-        relay.stop(31);
-        asked.length = 0;
-        await relay.adoptPlaneRelays([carried('a', 31)]);
-        assert.deepEqual(asked, ['close a'], 'a relay stopped while the plane was away is stopped at the attach');
-
-        // A new start on a plane: the plane runs it, with the token on the socket, and its status is the plane's.
-        await relay.start({ id: 36 }, { robot_id: '136', token: 'tok-36' });
-        assert.deepEqual(started.map(({ streamId, robotId, roomId, token }) => [streamId, robotId, roomId, token]), [[36, '136', 'stream-36', 'tok-36']]);
-        relay.sessions.get(36).remote.emit('status', { state: 'live', robot_id: '136' });
-        assert.equal(relay.status(36).state, 'live');
-        relay.stop(36);
-
-        sfu.worker = { ...plane, can: ['plain', 'restream'] };
-        assert.equal(relay._plane(), null, 'a step-3 plane runs no relay: Live runs it, as before');
-        sfu.worker = plane;
-        sfu.ready = false;
-        assert.equal(relay._plane(), null, 'nor before Live has taken back what the plane holds');
-        sfu.ready = true;
-        process.env.LIVE_MEDIA_PLANE = '';
-        assert.equal(relay._plane(), null, 'switch off: today\'s path');
-    } finally {
-        Object.assign(db, { getStreamById: saved.getStreamById });
-        service.getIntegrationForStream = saved.getIntegrationForStream;
-        for (const s of relay.sessions.values()) if (s.restartTimer) clearTimeout(s.restartTimer);
-        for (const s of relay.sessions.values()) clearInterval(s.sourceCheck);
-        relay.sessions.clear();
-        process.env.LIVE_MEDIA_PLANE = '';
-        sfu.worker = null;
-        sfu.ready = ready;
-    }
-}
-
-const REPO = path.resolve(__dirname, '..');
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const freePort = () => new Promise((resolve) => {
-    const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
-});
-
 // Somebody else's socket after a restart: a viewer of the studio's stream asks for transports it was not given.
 async function strangerAsks(origin, streamId, asks) {
     const WebSocket = require('ws');
@@ -856,50 +756,27 @@ async function strangerAsks(origin, streamId, asks) {
 }
 
 
-async function startPlane(env) {
-    const child = spawn(process.execPath, [path.join(REPO, 'server', 'media-plane', 'server.js')], { cwd: REPO, env, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    child.stdout.on('data', (d) => { out += d; });
-    child.stderr.on('data', (d) => { out += d; });
-    for (let i = 0; i < 200 && !/ready on/.test(out); i++) await sleep(50);
-    assert.match(out, /ready on/, `the media plane did not start\n${out}`);
-    // The socket answers nobody without the secret, and nothing before the hello.
-    for (const first of [{ id: 0, m: 'hello', a: { secret: 'x'.repeat(64), protocol: 1 } }, { id: 1, m: 'state', a: {} }]) {
-        const answer = await new Promise((resolve) => {
-            const s = net.createConnection(env.LIVE_MEDIA_PLANE_SOCKET);
-            let got = '';
-            s.on('data', (d) => { got += d; });
-            s.on('close', () => resolve(got));
-            s.on('connect', () => s.write(JSON.stringify(first) + '\n'));
-        });
-        assert.equal(answer, '', `the media plane refuses ${first.m} without the secret`);
-    }
-    assert.equal(fs.statSync(env.LIVE_MEDIA_PLANE_SOCKET).mode & 0o777, 0o600, 'the socket is the service user\'s alone');
-    return { child, log: () => out };
-}
-
 async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
     const port = await freePort();
     const mediaFake = await fakeMedia();
     const key = `live_${crypto.randomBytes(12).toString('hex')}`;
     const dest = ffmpeg ? await fakeDestination(key) : null;
-    const rs = await fakeRobotStreamer(tmp);
-    const rsToken = `rs_${crypto.randomBytes(16).toString('hex')}`;
     const origin = `http://127.0.0.1:${port}`;
     const env = {
         ...process.env, PORT: String(port), DATA_DIR: path.join(tmp, 'data'), INDEXNOW_KEY: '',
         MEDIASOUP_LISTEN_IP: '127.0.0.1', MEDIASOUP_ANNOUNCED_IP: '127.0.0.1', MEDIASOUP_MIN_PORT: '46100', MEDIASOUP_MAX_PORT: '46199',
         MEDIA_URL: mediaFake.url, VOD_AUDIO_WAIT_MS: '500', OV_OAUTH_CLIENT_SECRET: '', OV_NETWORK_URL: 'http://127.0.0.1:9', OV_NETWORK_INTERNAL_URL: 'http://127.0.0.1:9',
         LIVE_MEDIA_PLANE: plane ? '1' : '', LIVE_MEDIA_PLANE_SOCKET: path.join(tmp, 'plane.sock'),
-        LIVE_MEDIA_PLANE_SECRET: crypto.randomBytes(32).toString('hex'), NODE_ENV: 'test', RS_API_TEST_ORIGIN: rs.origin,
+        LIVE_MEDIA_PLANE_SECRET: crypto.randomBytes(32).toString('hex'), NODE_ENV: 'test',
     };
     const planeProc = plane ? await startPlane(env) : null;
-    let live = startLive({ ...env, SEED: String(seed), RS_TOKEN: rsToken, ...(dest ? { DEST_URL: dest.url, DEST_KEY: key } : {}) }, 'first start');
+    let live = startLive({ ...env, SEED: String(seed), ...(dest ? { DEST_URL: dest.url, DEST_KEY: key } : {}) }, 'first start');
     const lives = [live];
     const page = await harness.openPage(browser, await browser.newContext());
     const studioPage = await harness.openPage(browser, await browser.newContext());
     const state = async () => (await fetch(`${origin}/fixture/state/${agentId}`)).json();
     const studioState = async () => (await fetch(`${origin}/fixture/studio/${studioId}`)).json();
+    const restartCuts = async () => (await (await fetch(`${origin}/api/ready`)).json()).restart_cuts;
     let agentId, studioId;
     try {
         const first = await live.ready;
@@ -915,13 +792,7 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
         assert.ok(recording.packets > 10 && recording.gap < 500 && recording.vods === 1, `the recording reaches Media before the restart: ${JSON.stringify(recording)}\n${live.log().slice(-4000)}`);
         // The restream (the WHIP ingest's resume) reaches the destination from one FFmpeg.
         for (let i = 0; dest && i < 200 && !(dest.report(Date.now() - 1000).chunks > 10); i++) await sleep(200);
-        // The RobotStreamer passthrough (WHIP's ICE-connected start) reaches the fake RobotStreamer.
-        for (let i = 0; i < 150 && !(rs.report(Date.now() - 1000).packets > 10); i++) await sleep(200);
-        const robot = rs.report(Date.now() - 1000);
-        assert.ok(robot.packets > 10 && robot.gap < 500 && robot.connections === 1 && robot.producers.length === 1,
-            `the passthrough reaches RobotStreamer before the restart: ${JSON.stringify(robot)}\n${live.log().slice(-4000)}`);
         const was = await state();
-        assert.equal(was.relay && was.relay.state, 'live');
         const restream = dest && { report: dest.report(Date.now() - 1000), pushers: dest.pushers(), sessions: was.restreams };
         if (dest) {
             assert.ok(restream.report.chunks > 10 && restream.report.gap < 500 && restream.report.connections === 1,
@@ -929,7 +800,7 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
             assert.equal(restream.sessions.length, 1);
             assert.deepEqual(restream.pushers, [restream.sessions[0].pid], 'one FFmpeg, the session\'s');
         }
-        assert.deepEqual({ ...was, stream: undefined, recording: undefined, restreams: undefined, relay: undefined, sessions: undefined }, { state: 'live', live: true, sfuReady: true, publishing: true, viewers: 1, stream: undefined, recording: undefined, restreams: undefined, relay: undefined, sessions: undefined });
+        assert.deepEqual({ ...was, stream: undefined, recording: undefined, restreams: undefined, sessions: undefined }, { state: 'live', live: true, sfuReady: true, publishing: true, viewers: 1, stream: undefined, recording: undefined, restreams: undefined, sessions: undefined });
         assert.equal(was.stream.rows, 1);
 
         // Step 4: a browser studio goes live and the site's player watches it.
@@ -945,6 +816,7 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
         assert.deepEqual({ live: studioWas.live, viewers: studioWas.viewers, broadcaster: studioWas.broadcaster, producers: studioWas.producers },
             { live: true, viewers: 1, broadcaster: true, producers: [studio.producerId] });
 
+        const cutsBefore = await restartCuts();
         const results = [];
         for (const signal of plane ? ['SIGTERM', 'SIGKILL'] : ['SIGTERM']) {
             const t0 = await page.evaluate('__now()');
@@ -957,6 +829,9 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
             live = startLive(env, `start after ${signal}`);
             lives.push(live);
             assert.equal((await live.ready).ready, true, live.log());
+            // Before the pages are back, the new Live already knows the player watching the studio's stream (not 0 until
+            // its page returns), and that a restart now would cut nothing.
+            const known = { viewers: (await studioState()).viewers, cuts: await restartCuts() };
             // Before the pages are back: somebody else's socket asks for their transports, without their keys.
             const stranger = plane ? await strangerAsks(origin, studioId, [
                 { type: 'sfu-viewer-resume', transportId: viewer.transportId, key: 'x'.repeat(32) },
@@ -965,11 +840,10 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
             ]) : null;
             await studioPage.evaluate('__b.hold = false');
             await sleep(plane ? 2500 : 8000);
-            results.push({ signal, report: await page.evaluate(`__report(${t0})`), recording: mediaFake.report(t0ms), state: await state(),
+            results.push({ signal, known, report: await page.evaluate(`__report(${t0})`), recording: mediaFake.report(t0ms), state: await state(),
                 broadcast: await studioPage.evaluate(`__breport(${b0})`), studio: await studioState(), stranger,
-                dest: dest && { report: dest.report(t0ms), pushers: dest.pushers() }, rs: rs.report(t0ms), heard: heard && {
-                    hasKey: heard.raw.includes(key), hasToken: heard.raw.includes(rsToken), hello: heard.hello,
-                    relays: heard.list.filter((o) => o.t === 'relay').map((o) => ({ pid: o.pid, state: o.status && o.status.state })),
+                dest: dest && { report: dest.report(t0ms), pushers: dest.pushers() }, heard: heard && {
+                    hasKey: heard.raw.includes(key), hello: heard.hello,
                     processes: heard.list.filter((o) => o.t === 'process').map((o) => ({ pid: o.pid, state: o.state, args: o.args })),
                 } });
         }
@@ -977,15 +851,12 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
         const deleteWhip = await fetch(new URL(whip, origin), { method: 'DELETE', headers: { Authorization: `Bearer ${first.seeded.ticket}` } });
         for (let i = 0; i < 20 && plane && mediaFake.report(0).stops < 1; i++) await sleep(100);
         for (let i = 0; dest && i < 80 && dest.pushers().length; i++) await sleep(100);
-        for (let i = 0; i < 100 && rs.report(0).open; i++) await sleep(100);
-        return { results, was, restream, studio, viewer, studioWas, deleteWhep: deleteWhep.status, deleteWhip: deleteWhip.status, after: await state(), media: mediaFake.report(0),
-            pushersAfterEnd: dest ? dest.pushers() : [], robot, rsAfterEnd: rs.report(0),
-            keyIn: { plane: !!planeProc && planeProc.log().includes(key), live: lives.some((l) => l.log().includes(key)) },
-            tokenIn: { plane: !!planeProc && planeProc.log().includes(rsToken), live: lives.some((l) => l.log().includes(rsToken)) } };
+        return { results, cutsBefore, was, restream, studio, viewer, studioWas, deleteWhep: deleteWhep.status, deleteWhip: deleteWhip.status, after: await state(), media: mediaFake.report(0),
+            pushersAfterEnd: dest ? dest.pushers() : [],
+            keyIn: { plane: !!planeProc && planeProc.log().includes(key), live: lives.some((l) => l.log().includes(key)) } };
     } finally {
         mediaFake.close();
         if (dest) dest.close();
-        await rs.close();
         await page.evaluate('__pub && __pub.close(); __view && __view.close()').catch(() => {});
         await page.close();
         await studioPage.evaluate('__b.hold = true; __b.studio.ws && __b.studio.ws.close(); __b.player.ws && __b.player.ws.close()').catch(() => {});
@@ -995,244 +866,6 @@ async function scenario({ plane, tmp, browser, pageUrl, seed, vp8, ffmpeg }) {
     }
 }
 
-// The plane away, with processes (docs/media-plane.md). The switch is on and no plane was ever started: a WHIP stream
-// (A) starts on Live's own worker, in the upper half of the RTP range, and is recorded; /api/ready is 200, degraded,
-// `media_plane` away (not_running). The plane starts late: Live attaches, A stays on Live's worker with no gap in its
-// picture or its recording, and the next stream (B) goes to the plane, in the lower half. The plane is killed in the
-// middle: A never notices; B's publisher comes back with a new offer (as an encoder does after a restart of Live), is
-// answered at once by Live's own worker, on the same stream row. One log line at each change, not one per try.
-async function planeAwayScenario({ tmp, browser, pageUrl, vp8 }) {
-    const port = await freePort();
-    const mediaFake = await fakeMedia();
-    const origin = `http://127.0.0.1:${port}`;
-    const work = fs.mkdtempSync(path.join(tmp, 'away-'));
-    const env = {
-        ...process.env, PORT: String(port), DATA_DIR: path.join(work, 'data'), INDEXNOW_KEY: '',
-        MEDIASOUP_LISTEN_IP: '127.0.0.1', MEDIASOUP_ANNOUNCED_IP: '127.0.0.1', MEDIASOUP_MIN_PORT: '46300', MEDIASOUP_MAX_PORT: '46399',
-        MEDIA_URL: mediaFake.url, VOD_AUDIO_WAIT_MS: '500', OV_OAUTH_CLIENT_SECRET: '', OV_NETWORK_URL: 'http://127.0.0.1:9', OV_NETWORK_INTERNAL_URL: 'http://127.0.0.1:9',
-        LIVE_MEDIA_PLANE: '1', LIVE_MEDIA_PLANE_SOCKET: path.join(work, 'plane.sock'), LIVE_MEDIA_PLANE_SECRET: crypto.randomBytes(32).toString('hex'), NODE_ENV: 'test',
-    };
-    const live = startLive({ ...env, SEED: '5', SEED_TWO: '1' }, 'away: first start');
-    const pageA = await harness.openPage(browser, await browser.newContext());
-    const pageB = await harness.openPage(browser, await browser.newContext());
-    const ready = async () => { const r = await fetch(`${origin}/api/ready`); const b = await r.json(); return { http: r.status, degraded: b.degraded, sfu: b.checks.sfu.status, plane: { status: b.checks.media_plane.status, error: b.checks.media_plane.error, ...b.checks.media_plane.detail } }; };
-    const state = async (id) => (await fetch(`${origin}/fixture/state/${id}`)).json();
-    const rtpPort = async (page) => Number(/a=candidate:\S+ \d+ udp \d+ \S+ (\d+)/i.exec(await page.evaluate('__pub.remoteDescription.sdp'))[1]);
-    // The recording of one VOD: packets and the longest time without one since t0.
-    const vodReport = (id, t0) => {
-        const at = (mediaFake.vods.get(id) || { at: [] }).at.filter((t) => t >= t0);
-        let gap = at.length ? Date.now() - at[at.length - 1] : Infinity;
-        for (let k = 1; k < at.length; k++) gap = Math.max(gap, at[k] - at[k - 1]);
-        return { packets: at.length, gap };
-    };
-    let planeProc = null;
-    try {
-        const first = await live.ready;
-        assert.equal(first.ready, true, live.log());
-        const a = first.seeded, b = first.seeded.second;
-        const out = { boot: await ready() };
-        await pageA.goto(pageUrl, { maxMs: 5000 });
-        const goA = await pageA.evaluate(`__go(${JSON.stringify(origin)}, ${JSON.stringify(a.agentId)}, ${JSON.stringify(a.ticket)}, ${vp8})`, 40000);
-        await sleep(1500);
-        out.aBefore = await pageA.evaluate('__report(__now() - 1000)');
-        out.aPort = await rtpPort(pageA);
-        for (let i = 0; i < 100 && vodReport(1, 0).packets < 60; i++) await sleep(200);
-        out.recBefore = vodReport(1, Date.now() - 1000);
-        out.withA = await ready();
-        out.aWas = await state(a.agentId);
-
-        // The plane starts late.
-        const t0 = await pageA.evaluate('__now()'), t0ms = Date.now();
-        planeProc = await startPlane(env);
-        for (let i = 0; i < 60 && !(await ready()).plane.attached; i++) await sleep(100);
-        out.attached = await ready();
-        await pageB.goto(pageUrl, { maxMs: 5000 });
-        await pageB.evaluate(`__go(${JSON.stringify(origin)}, ${JSON.stringify(b.agentId)}, ${JSON.stringify(b.ticket)}, ${vp8})`, 40000);
-        await sleep(1500);
-        out.bBefore = await pageB.evaluate('__report(__now() - 1000)');
-        out.bPort = await rtpPort(pageB);
-        out.both = await ready();
-        out.bWas = await state(b.agentId);
-        out.aAcrossAttach = await pageA.evaluate(`__report(${t0})`);
-        out.recAcrossAttach = vodReport(1, t0ms);
-
-        // The plane is killed in the middle, with B on it.
-        const t1 = await pageA.evaluate('__now()'), t1ms = Date.now();
-        await new Promise((resolve) => { planeProc.child.once('exit', resolve); planeProc.child.kill('SIGKILL'); });
-        planeProc = null;
-        await sleep(300);
-        out.lost = await ready();
-        out.bLost = await state(b.agentId);
-        await pageB.evaluate('__pub.close(); __view.close()');
-        const back = Date.now();
-        const goB = await pageB.evaluate(`__go(${JSON.stringify(origin)}, ${JSON.stringify(b.agentId)}, ${JSON.stringify(b.ticket)}, ${vp8})`, 40000);
-        out.bBackMs = Date.now() - back;
-        await sleep(1500);
-        out.bAfter = await pageB.evaluate('__report(__now() - 1000)');
-        out.bPort2 = await rtpPort(pageB);
-        out.bNow = await state(b.agentId);
-        await sleep(3000);   // more of the plane asked again every 2 s
-        // B's recording: Media gets its RTP again from Live's own worker (any VOD but A's).
-        out.recB = [...mediaFake.vods.keys()].filter((id) => id !== 1).map((id) => vodReport(id, back + 1500)).reduce((x, y) => (y.packets > x.packets ? y : x), { packets: 0 });
-        out.aAcrossKill = await pageA.evaluate(`__report(${t1})`);
-        out.recAcrossKill = vodReport(1, t1ms);
-        out.after = await ready();
-        out.aNow = await state(a.agentId);
-        const del = (go, ticket) => fetch(new URL(go.whip, origin), { method: 'DELETE', headers: { Authorization: `Bearer ${ticket}` } }).then((r) => r.status);
-        out.deleteA = await del(goA, a.ticket);
-        out.deleteB = await del(goB, b.ticket);
-        out.log = live.log();
-        return out;
-    } finally {
-        mediaFake.close();
-        for (const page of [pageA, pageB]) {
-            await page.evaluate('window.__pub && __pub.close(); window.__view && __view.close()').catch(() => {});
-            await page.close();
-        }
-        await stopLive(live, 'SIGTERM');
-        if (planeProc) await new Promise((resolve) => { planeProc.child.once('exit', resolve); planeProc.child.kill('SIGTERM'); });
-    }
-}
-
-// LIVE_MEDIA_PLANE=drain with processes (docs/media-plane.md, The way back): a WHIP stream (A) on the plane; Live is
-// restarted with drain. A is carried on by the plane with no gap, a new stream (B) starts on Live's own worker, and
-// /api/ready says drain with { plane: 1, live: 1 }. A ends: { plane: 0, live: 1 }, so the plane can be stopped; it is,
-// and B goes on without a gap.
-async function drainScenario({ tmp, browser, pageUrl, vp8 }) {
-    const port = await freePort();
-    const mediaFake = await fakeMedia();
-    const origin = `http://127.0.0.1:${port}`;
-    const work = fs.mkdtempSync(path.join(tmp, 'drain-'));
-    const env = {
-        ...process.env, PORT: String(port), DATA_DIR: path.join(work, 'data'), INDEXNOW_KEY: '',
-        MEDIASOUP_LISTEN_IP: '127.0.0.1', MEDIASOUP_ANNOUNCED_IP: '127.0.0.1', MEDIASOUP_MIN_PORT: '46300', MEDIASOUP_MAX_PORT: '46399',
-        MEDIA_URL: mediaFake.url, VOD_AUDIO_WAIT_MS: '500', OV_OAUTH_CLIENT_SECRET: '', OV_NETWORK_URL: 'http://127.0.0.1:9', OV_NETWORK_INTERNAL_URL: 'http://127.0.0.1:9',
-        LIVE_MEDIA_PLANE: '1', LIVE_MEDIA_PLANE_SOCKET: path.join(work, 'plane.sock'), LIVE_MEDIA_PLANE_SECRET: crypto.randomBytes(32).toString('hex'), NODE_ENV: 'test',
-    };
-    let planeProc = await startPlane(env);
-    let live = startLive({ ...env, SEED: '5', SEED_TWO: '1' }, 'drain: first start');
-    const pageA = await harness.openPage(browser, await browser.newContext());
-    const pageB = await harness.openPage(browser, await browser.newContext());
-    const ready = async () => { const b = await (await fetch(`${origin}/api/ready`)).json(); return { sfu: b.checks.sfu.status, plane: { status: b.checks.media_plane.status, ...b.checks.media_plane.detail } }; };
-    const rtpPort = async (page) => Number(/a=candidate:\S+ \d+ udp \d+ \S+ (\d+)/i.exec(await page.evaluate('__pub.remoteDescription.sdp'))[1]);
-    const del = (go, ticket) => fetch(new URL(go.whip, origin), { method: 'DELETE', headers: { Authorization: `Bearer ${ticket}` } }).then((r) => r.status);
-    try {
-        const first = await live.ready;
-        assert.equal(first.ready, true, live.log());
-        const a = first.seeded, b = first.seeded.second;
-        const out = {};
-        await pageA.goto(pageUrl, { maxMs: 5000 });
-        const goA = await pageA.evaluate(`__go(${JSON.stringify(origin)}, ${JSON.stringify(a.agentId)}, ${JSON.stringify(a.ticket)}, ${vp8})`, 40000);
-        await sleep(1500);
-        out.aPort = await rtpPort(pageA);
-        out.on = await ready();
-
-        // Live restarted with drain.
-        const t0 = await pageA.evaluate('__now()');
-        await stopLive(live, 'SIGTERM');
-        live = startLive({ ...env, LIVE_MEDIA_PLANE: 'drain' }, 'drain: start with drain');
-        assert.equal((await live.ready).ready, true, live.log());
-        out.drain = await ready();
-        await pageB.goto(pageUrl, { maxMs: 5000 });
-        const goB = await pageB.evaluate(`__go(${JSON.stringify(origin)}, ${JSON.stringify(b.agentId)}, ${JSON.stringify(b.ticket)}, ${vp8})`, 40000);
-        await sleep(1500);
-        out.bPort = await rtpPort(pageB);
-        out.bBefore = await pageB.evaluate('__report(__now() - 1000)');
-        out.both = await ready();
-        out.aAcross = await pageA.evaluate(`__report(${t0})`);
-
-        // A ends: nothing is left on the plane, which is then stopped. B goes on.
-        out.deleteA = await del(goA, a.ticket);
-        await sleep(500);
-        out.aEnded = await ready();
-        const t1 = await pageB.evaluate('__now()');
-        await new Promise((resolve) => { planeProc.child.once('exit', resolve); planeProc.child.kill('SIGTERM'); });
-        planeProc = null;
-        await sleep(2000);
-        out.bAcross = await pageB.evaluate(`__report(${t1})`);
-        out.after = await ready();
-        out.deleteB = await del(goB, b.ticket);
-        out.log = live.log();
-        return out;
-    } finally {
-        mediaFake.close();
-        for (const page of [pageA, pageB]) {
-            await page.evaluate('window.__pub && __pub.close(); window.__view && __view.close()').catch(() => {});
-            await page.close();
-        }
-        await stopLive(live, 'SIGTERM');
-        if (planeProc) await new Promise((resolve) => { planeProc.child.once('exit', resolve); planeProc.child.kill('SIGTERM'); });
-    }
-}
-
-// Step 5 with processes: a WHIP stream with a picture and a tone, its speech capture started, a thumbnail and an AI
-// frame taken. Then ten Live restarts (SIGTERM and SIGKILL in turn). While each Live is down the plane holds the same
-// number of consumers and processes, and this machine runs the same number of ffmpeg, as after none; the speech
-// capture is the same ffmpeg throughout and its segments keep coming; after each start a thumbnail and an AI frame are
-// taken again within 10 s, and the capture is this Live's again (the timeline's tick starts no second one).
-const ffmpegsIn = (dir) => fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)).filter((pid) => {
-    try { return fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim() === 'ffmpeg' && fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes(dir); } catch { return false; }
-}).length;
-
-async function stillsScenario({ tmp, browser, pageUrl, vp8, restarts = 10 }) {
-    const port = await freePort();
-    const mediaFake = await fakeMedia();
-    const origin = `http://127.0.0.1:${port}`;
-    const work = fs.mkdtempSync(path.join(tmp, 'stills-'));
-    fs.mkdirSync(path.join(work, 'tmp'));
-    const env = {
-        ...process.env, PORT: String(port), DATA_DIR: path.join(work, 'data'), TMPDIR: path.join(work, 'tmp'), INDEXNOW_KEY: '',
-        MEDIASOUP_LISTEN_IP: '127.0.0.1', MEDIASOUP_ANNOUNCED_IP: '127.0.0.1', MEDIASOUP_MIN_PORT: '46200', MEDIASOUP_MAX_PORT: '46299',
-        MEDIA_URL: mediaFake.url, VOD_AUDIO_WAIT_MS: '500', OV_OAUTH_CLIENT_SECRET: '', OV_NETWORK_URL: 'http://127.0.0.1:9', OV_NETWORK_INTERNAL_URL: 'http://127.0.0.1:9',
-        AI_HEAR_SEGMENT_SEC: '5', LIVE_MEDIA_PLANE: '1', LIVE_MEDIA_PLANE_SOCKET: path.join(work, 'plane.sock'),
-        LIVE_MEDIA_PLANE_SECRET: crypto.randomBytes(32).toString('hex'),
-    };
-    const planeProc = await startPlane(env);
-    let live = startLive({ ...env, SEED: '3' }, 'stills: first start');
-    const page = await harness.openPage(browser, await browser.newContext());
-    const post = async (what, id) => (await fetch(`${origin}/fixture/${what}/${id}`, { method: 'POST' })).json();
-    const held = async () => {
-        const { list } = await askPlane(env);
-        return { consumers: list.filter((o) => o.t === 'consumer').length, processes: list.filter((o) => o.t === 'process').map((o) => `${o.pid} ${o.state}`),
-            ffmpeg: ffmpegsIn(work) };
-    };
-    try {
-        const first = await live.ready;
-        assert.equal(first.ready, true, live.log());
-        const agentId = first.seeded.agentId;
-        await page.goto(pageUrl, { maxMs: 5000 });
-        await page.evaluate(`__go(${JSON.stringify(origin)}, ${JSON.stringify(agentId)}, ${JSON.stringify(first.seeded.ticket)}, ${vp8}, true)`, 40000);
-        const speech = await post('speech', agentId);
-        assert.ok(speech.capturing && !speech.was, `the speech capture starts: ${JSON.stringify(speech)}\n${live.log().slice(-3000)}`);
-        const segments = () => (fs.existsSync(speech.spool) ? fs.readdirSync(speech.spool).filter((n) => /^seg-\d{6}\.wav$/.test(n)).sort() : []);
-        for (let i = 0; i < 100 && segments().length < 1; i++) await sleep(100);
-        const t0 = Date.now(), firstSegments = segments();
-        const stills = await post('stills', agentId);
-        assert.deepEqual(stills, { thumb: true, frame: true }, `a thumbnail and an AI frame before any restart\n${live.log().slice(-3000)}`);
-        const rows = [];
-        for (let n = 0; n <= restarts; n++) {
-            await stopLive(live, n % 2 ? 'SIGKILL' : 'SIGTERM');
-            rows.push(await held());
-            if (n === restarts) break;
-            await sleep(500);
-            live = startLive(env, `stills: start ${n + 1}`);
-            assert.equal((await live.ready).ready, true, live.log());
-            const readyAt = Date.now();
-            const tick = await post('speech', agentId);
-            let again = await post('stills', agentId);
-            for (let k = 0; k < 3 && !(again.thumb && again.frame) && Date.now() - readyAt < 10000; k++) again = await post('stills', agentId);
-            rows[n].back = { ms: Date.now() - readyAt, ...again, tick };
-        }
-        const spoolNow = segments();
-        return { rows, firstSegments, spoolNow, seconds: (Date.now() - t0) / 1000, log: live.log() };
-    } finally {
-        mediaFake.close();
-        await page.evaluate('__pub && __pub.close(); __view && __view.close()').catch(() => {});
-        await page.close();
-        await stopLive(live, 'SIGTERM');
-        await new Promise((resolve) => { planeProc.child.once('exit', resolve); planeProc.child.kill('SIGTERM'); });
-    }
-}
 
 (async () => {
     await recorderUnderThePlane();
@@ -1240,8 +873,6 @@ async function stillsScenario({ tmp, browser, pageUrl, vp8, restarts = 10 }) {
     await broadcastUnderThePlane();
     await stillsUnderThePlane();
     await restreamReviewFixes();
-    await relaysUnderThePlane();
-    await relayReviewFixes();
     await fallbackWithoutProcesses();
     if (process.env.OV_SKIP_BROWSER === '1' || !harness.findChrome()) return console.log('media-plane-restart: skipped (no Chrome)');
     if (!fs.existsSync(mediasoup.workerBin)) return console.log('media-plane-restart: skipped (no mediasoup worker)');
@@ -1250,13 +881,8 @@ async function stillsScenario({ tmp, browser, pageUrl, vp8, restarts = 10 }) {
     const pageUrl = server.url;
     let browser;
     try {
-        browser = await harness.launch({ tmpDir: tmp, args: ['--allow-loopback-in-peer-connection', '--disable-features=WebRtcHideLocalIpsWithMdns', '--autoplay-policy=no-user-gesture-required'] });
-
-        // The payload type a Live router gives VP8 (what the WHEP answer will carry).
-        const worker = await mediasoup.createWorker({ logLevel: 'error' });
-        const router = await worker.createRouter({ mediaCodecs: require('../server/config').mediasoup.mediaCodecs });
-        const vp8 = router.rtpCapabilities.codecs.find((c) => c.mimeType === 'video/VP8').preferredPayloadType;
-        worker.close();
+        browser = await harness.launch({ tmpDir: tmp, args: BROWSER_ARGS });
+        const vp8 = await vp8PayloadType();
 
         const ffmpeg = spawnSync('ffmpeg', ['-hide_banner', '-version'], { stdio: 'ignore' }).status === 0;
         if (!ffmpeg) console.log('media-plane-restart: restreams skipped (no ffmpeg)');
@@ -1267,22 +893,13 @@ async function stillsScenario({ tmp, browser, pageUrl, vp8, restarts = 10 }) {
             assert.equal(report.view, 'connected', `${signal}: ${JSON.stringify(report)}`);
             assert.ok(report.frames > 60, `${signal}: frames keep being decoded: ${JSON.stringify(report)}`);
             assert.ok(report.gap <= 500, `${signal}: no gap over 500 ms in the picture: ${JSON.stringify(report)}`);
-            assert.deepEqual({ ...state, stream: undefined, recording: undefined, restreams: undefined, relay: undefined, sessions: undefined }, { state: 'live', live: true, sfuReady: true, publishing: true, viewers: 1, stream: undefined, recording: undefined, restreams: undefined, relay: undefined, sessions: undefined }, `${signal}: the stream's state comes back`);
+            assert.deepEqual({ ...state, stream: undefined, recording: undefined, restreams: undefined, sessions: undefined }, { state: 'live', live: true, sfuReady: true, publishing: true, viewers: 1, stream: undefined, recording: undefined, restreams: undefined, sessions: undefined }, `${signal}: the stream's state comes back`);
             assert.deepEqual(state.stream, on.was.stream, `${signal}: the stream keeps its row, number and start time (no new stream, no second go-live)`);
             assert.ok(recording.packets > 100 && recording.gap <= 500, `${signal}: the recording reaches Media with no gap over 500 ms: ${JSON.stringify(recording)}`);
             assert.equal(recording.vods, 1, `${signal}: no second VOD`);
             assert.equal(recording.stops, 0, `${signal}: the recording is not finished by the restart`);
             assert.equal(state.recording, on.was.recording, `${signal}: the restarted Live carries the same recording on`);
             console.log(`media-plane-restart: on, Live ${signal} + start: ${report.frames} frames, longest gap ${report.gap} ms, publisher ${report.pub}; recording ${recording.packets} packets, longest gap ${recording.gap} ms`);
-            const { rs, heard: seen } = on.results.find((r) => r.signal === signal);
-            const relayPid = on.results[0].heard.relays[0] && on.results[0].heard.relays[0].pid;
-            assert.equal(state.relay && state.relay.state, 'live', `${signal}: the restarted Live carries the RobotStreamer passthrough on, live`);
-            assert.deepEqual(seen.relays, [{ pid: relayPid, state: 'live' }], `${signal}: while Live is down the plane runs exactly one relay, the same process, live`);
-            assert.ok(rs.packets > 60 && rs.gap <= 500, `${signal}: RobotStreamer gets the video with no gap over 500 ms: ${JSON.stringify(rs)}`);
-            assert.deepEqual([rs.connections, rs.open, rs.producers], [1, 1, on.robot.producers], `${signal}: the same socket and producer on RobotStreamer: one relay, no restart`);
-            assert.ok(seen.hello.can.includes('rs-relay'), `${signal}: the plane says it runs the passthrough`);
-            assert.equal(seen.hasToken, false, `${signal}: the token is not in the plane's hello, list or events`);
-            console.log(`media-plane-restart: on, Live ${signal} + start: RobotStreamer relay ${relayPid} carried on, ${rs.packets} packets, longest gap ${rs.gap} ms`);
             if (!on.restream) continue;
             const { dest, heard } = on.results.find((r) => r.signal === signal);
             const pid = on.restream.sessions[0].pid;
@@ -1291,20 +908,21 @@ async function stillsScenario({ tmp, browser, pageUrl, vp8, restarts = 10 }) {
             assert.equal(dest.report.connections, 1, `${signal}: the destination never saw a second publisher`);
             assert.ok(dest.report.chunks > 30 && dest.report.gap <= 500, `${signal}: the restream reaches the destination with no gap over 500 ms: ${JSON.stringify(dest.report)}`);
             assert.ok(heard.hello.can.includes('restream'), `${signal}: the plane says it runs restreams`);
+            assert.ok(!heard.hello.can.includes('rs-relay'), `${signal}: the plane no longer offers the retired passthrough`);
             assert.deepEqual(heard.processes, [{ pid, state: 'sending', args: undefined }], `${signal}: while Live is down the plane lists the FFmpeg, sending, without its arguments`);
             assert.equal(heard.hasKey, false, `${signal}: the key is not in the plane's hello or list`);
             console.log(`media-plane-restart: on, Live ${signal} + start: restream FFmpeg ${pid} carried on, ${dest.report.chunks} chunks, longest gap ${dest.report.gap} ms`);
         }
-        assert.deepEqual([on.rsAfterEnd.open, on.rsAfterEnd.producers], [0, []], 'the stream ended: its relay is stopped and RobotStreamer\'s socket closed');
-        assert.deepEqual(on.tokenIn, { plane: false, live: false }, 'the RobotStreamer token is in no log line of the plane or of Live');
         if (on.restream) {
             assert.deepEqual(on.pushersAfterEnd, [], 'the stream ended: its FFmpeg is stopped in the plane');
             assert.deepEqual(on.keyIn, { plane: false, live: false }, 'the stream key is in no log line of the plane or of Live');
         }
         // Step 4: the browser studio and the site's player.
         assert.ok(on.studio.resumable && on.viewer.resumable, 'on a plane that knows them, the studio and the player each get a key');
-        on.results.forEach(({ signal, broadcast: b, studio, stranger }, n) => {
+        assert.equal(on.cutsBefore, 0, 'both streams send into the plane: restart_cuts is 0, a deploy need not wait');
+        on.results.forEach(({ signal, broadcast: b, studio, stranger, known }, n) => {
             const seen = JSON.stringify(b);
+            assert.deepEqual(known, { viewers: 1, cuts: 0 }, `${signal}: before its page is back the player still counts as watching, and a restart still cuts nothing`);
             assert.deepEqual(stranger.map((a) => a.ok), [false, false, false], `${signal}: a wrong key, no key or the studio's key on a viewer socket gets nothing`);
             assert.ok(stranger.every((a) => a.consumers === undefined), `${signal}: and learns nothing`);
             assert.deepEqual(b.answers, { studio: Array(n + 1).fill(true), player: Array(n + 1).fill(true) }, `${signal}: the studio and the player took their transports back: ${seen}`);
@@ -1324,92 +942,8 @@ async function stillsScenario({ tmp, browser, pageUrl, vp8, restarts = 10 }) {
         assert.equal(on.deleteWhip, 200, 'the publisher\'s DELETE reaches its session after the restarts');
         assert.equal(on.after.state, 'ended');
 
-        if (ffmpeg) {
-            const st = await stillsScenario({ tmp, browser, pageUrl, vp8 });
-            const [none] = st.rows;
-            const seen = JSON.stringify(st.rows);
-            assert.equal(none.processes.length, 1, `the plane runs the speech capture's ffmpeg: ${seen}`);
-            st.rows.forEach((row, n) => {
-                assert.equal(row.consumers, none.consumers, `after ${n} restart(s): as many consumers in the plane as after none: ${seen}`);
-                assert.deepEqual(row.processes, none.processes, `after ${n} restart(s): the same speech capture ffmpeg, running: ${seen}`);
-                assert.equal(row.ffmpeg, none.ffmpeg, `after ${n} restart(s): as many ffmpeg on this machine as after none: ${seen}`);
-                if (!row.back) return;
-                assert.ok(row.back.thumb && row.back.frame && row.back.ms <= 10000, `restart ${n + 1}: a thumbnail and an AI frame again within 10 s: ${seen}`);
-                assert.deepEqual(row.back.tick, { was: true, capturing: true, spool: row.back.tick.spool }, `restart ${n + 1}: the capture is this Live's again, none started beside it`);
-            });
-            // Segments of 5 s, numbered on without a hole, as many as the time says: the capture never stopped.
-            const numbers = st.spoolNow.map((f) => Number(f.slice(4, 10)));
-            assert.deepEqual(numbers, numbers.map((_, k) => numbers[0] + k), `no segment missing: ${st.spoolNow.join(' ')}`);
-            const made = numbers[numbers.length - 1] - Number(st.firstSegments[0].slice(4, 10));
-            assert.ok(made >= Math.floor(st.seconds / 5) - 2, `speech segments kept coming through ${st.rows.length - 1} restarts: ${made} in ${st.seconds} s`);
-            const longest = Math.max(...st.rows.filter((r) => r.back).map((r) => r.back.ms));
-            console.log(`media-plane-restart: on, ${st.rows.length - 1} Live restarts: ${none.consumers} consumers and ${none.ffmpeg} ffmpeg each time, one speech capture (${made} segments in ${Math.round(st.seconds)} s), thumbnail and AI frame back within ${longest} ms`);
-        }
-
-        // The plane away: never started, started late, killed in the middle (docs/media-plane.md).
-        const away = await planeAwayScenario({ tmp, browser, pageUrl, vp8 });
-        const seenAway = JSON.stringify({ ...away, log: undefined });
-        const upper = (p) => p >= 46350 && p <= 46399, lower = (p) => p >= 46300 && p <= 46349;
-        assert.deepEqual([away.boot.http, away.boot.sfu, away.boot.plane.status, away.boot.plane.error, away.boot.plane.attached, away.boot.plane.streams],
-            [200, 'ok', 'fail', 'away: not_running', false, { plane: 0, live: 0 }], `no plane: degraded, never down, and the SFU is up: ${seenAway}`);
-        assert.ok(away.boot.degraded.includes('media_plane'));
-        assert.ok(away.aBefore.frames > 10 && away.aBefore.gap < 500, `no plane: the stream plays on Live's own worker: ${seenAway}`);
-        assert.ok(upper(away.aPort), `Live's own worker takes the upper half of the RTP range: ${away.aPort}`);
-        assert.ok(away.recBefore.packets > 10 && away.recBefore.gap < 500, `no plane: the stream is recorded: ${seenAway}`);
-        assert.deepEqual(away.withA.plane.streams, { plane: 0, live: 1 });
-        assert.deepEqual([away.attached.plane.status, away.attached.plane.attached, away.attached.plane.streams], ['ok', true, { plane: 0, live: 1 }], `the plane started late is attached: ${seenAway}`);
-        assert.ok(Date.parse(away.attached.plane.since) && !away.attached.degraded.includes('media_plane'));
-        assert.ok(lower(away.bPort), `a stream begun after the attach is on the plane, in the lower half: ${away.bPort}`);
-        assert.ok(away.bBefore.frames > 10 && away.bBefore.gap < 500, `B plays on the plane: ${seenAway}`);
-        assert.deepEqual(away.both.plane.streams, { plane: 1, live: 1 }, 'each worker holds its stream');
-        assert.equal(away.aAcrossAttach.pub, 'connected');
-        assert.ok(away.aAcrossAttach.frames > 60 && away.aAcrossAttach.gap <= 500, `A goes on through the plane's arrival with no gap: ${seenAway}`);
-        assert.ok(away.recAcrossAttach.packets > 60 && away.recAcrossAttach.gap <= 500, `A's recording goes on through the plane's arrival with no gap: ${seenAway}`);
-        assert.deepEqual([away.lost.http, away.lost.sfu, away.lost.plane.attached, away.lost.plane.streams], [200, 'ok', false, { plane: 0, live: 1 }], `the plane killed: degraded, never down: ${seenAway}`);
-        assert.match(away.lost.plane.error, /^away: (lost|not_running)$/);
-        assert.deepEqual([away.bLost.live, away.bLost.publishing], [true, false], 'the plane\'s stream stays live while its publisher comes back');
-        assert.ok(away.bBackMs < 10000, `B's publisher is answered at once by Live's own worker: ${away.bBackMs} ms`);
-        assert.ok(upper(away.bPort2), `B is back on Live's own worker: ${away.bPort2}`);
-        assert.ok(away.bAfter.frames > 10 && away.bAfter.gap < 500, `B plays again: ${seenAway}`);
-        assert.deepEqual([away.bNow.live, away.bNow.publishing, away.bNow.stream], [true, true, away.bWas.stream], 'B keeps its stream row, number and start time');
-        assert.ok(away.recB.packets > 30, `B's recording reaches Media again from Live's own worker: ${seenAway}`);
-        assert.equal(away.aAcrossKill.pub, 'connected');
-        assert.ok(away.aAcrossKill.frames > 60 && away.aAcrossKill.gap <= 500, `A never notices the plane die: ${seenAway}`);
-        assert.ok(away.recAcrossKill.packets > 60 && away.recAcrossKill.gap <= 500, `A's recording never notices either: ${seenAway}`);
-        assert.deepEqual(away.after.plane.streams, { plane: 0, live: 2 });
-        assert.deepEqual(away.aNow.stream, away.aWas.stream, 'A keeps its row through it all');
-        assert.deepEqual([away.deleteA, away.deleteB], [200, 200], 'both publishers\' DELETEs reach their sessions');
-        const awayLines = away.log.split('\n').filter((l) => /media plane away/.test(l));
-        assert.equal(awayLines.length, 2, `one log line at each change, not one per try:\n${awayLines.join('\n')}`);
-        assert.match(awayLines[0], /away \(not_running\)/);
-        assert.match(awayLines[1], /away \(lost\)/);
-        assert.match(away.log, /media plane attached .*1 stay on Live's own worker until they end/);
-        console.log(`media-plane-restart: plane away: A on Live's own worker (port ${away.aPort}) through the plane's late start (longest gap ${away.aAcrossAttach.gap} ms, recording ${away.recAcrossAttach.gap} ms) and its kill (${away.aAcrossKill.gap} ms); B on the plane (port ${away.bPort}), back on Live's worker (port ${away.bPort2}) ${away.bBackMs} ms after a new offer`);
-
-        // The way back while streams run: Live restarted with drain.
-        const drain = await drainScenario({ tmp, browser, pageUrl, vp8 });
-        const seenDrain = JSON.stringify({ ...drain, log: undefined });
-        assert.ok(lower(drain.aPort), `A is on the plane: ${seenDrain}`);
-        assert.deepEqual([drain.on.plane.switch, drain.on.plane.streams], ['on', { plane: 1, live: 0 }], seenDrain);
-        assert.deepEqual([drain.drain.plane.switch, drain.drain.plane.attached, drain.drain.plane.streams], ['drain', true, { plane: 1, live: 0 }],
-            `Live restarted with drain attaches and keeps the plane's stream: ${seenDrain}`);
-        assert.equal(drain.aAcross.pub, 'connected');
-        assert.ok(drain.aAcross.frames > 60 && drain.aAcross.gap <= 500, `A goes on through the restart with drain, no gap: ${seenDrain}`);
-        assert.ok(upper(drain.bPort), `draining, a new stream starts on Live's own worker: ${seenDrain}`);
-        assert.ok(drain.bBefore.frames > 10 && drain.bBefore.gap < 500, `B plays on Live's own worker: ${seenDrain}`);
-        assert.deepEqual(drain.both.plane.streams, { plane: 1, live: 1 }, seenDrain);
-        assert.equal(drain.deleteA, 200);
-        assert.deepEqual(drain.aEnded.plane.streams, { plane: 0, live: 1 }, `A ended: nothing left on the plane, it can be stopped: ${seenDrain}`);
-        assert.equal(drain.bAcross.pub, 'connected');
-        assert.ok(drain.bAcross.frames > 30 && drain.bAcross.gap <= 500, `the plane stopped: B goes on with no gap: ${seenDrain}`);
-        assert.deepEqual([drain.after.sfu, drain.after.plane.switch, drain.after.plane.attached, drain.after.plane.streams], ['ok', 'drain', false, { plane: 0, live: 1 }], seenDrain);
-        assert.equal(drain.deleteB, 200);
-        assert.match(drain.log, /media plane attached .*new streams go to Live's own worker \(draining\)/);
-        console.log(`media-plane-restart: drain: A carried on by the plane through Live's restart with drain (longest gap ${drain.aAcross.gap} ms); B on Live's own worker (port ${drain.bPort}); A ended, the plane stopped, B went on (longest gap ${drain.bAcross.gap} ms)`);
-
         const off = await scenario({ plane: false, tmp, browser, pageUrl, seed: 2, vp8, ffmpeg });
-        const [{ report, recording, dest, rs }] = off.results;
-        assert.ok(rs.gap > 500, `switch off: RobotStreamer loses the video, as today: ${JSON.stringify(rs)}`);
+        const [{ report, recording, dest }] = off.results;
         assert.ok(report.gap > 500, `switch off: the picture stops, as today: ${JSON.stringify(report)}`);
         if (off.restream) {
             assert.ok(dest.report.gap > 500, `switch off: the restream stops, as today: ${JSON.stringify(dest.report)}`);
@@ -1422,6 +956,7 @@ async function stillsScenario({ tmp, browser, pageUrl, vp8, restarts = 10 }) {
         assert.ok(!off.studio.resumable && !off.viewer.resumable, 'switch off: no key is given to the studio or the player');
         assert.ok(offB.gap > 500, `switch off: the player's picture stops, as today: ${JSON.stringify(offB)}`);
         assert.deepEqual(offB.answers, { studio: [], player: [] }, 'switch off: nothing is asked back');
+        assert.ok(off.cutsBefore >= 2, `switch off: a restart cuts both streams, restart_cuts says so: ${off.cutsBefore}`);
         console.log(`media-plane-restart: off, Live SIGTERM + start: longest gap ${report.gap} ms, publisher ${report.pub} (today's behaviour)`);
     } finally {
         if (browser) await browser.close();

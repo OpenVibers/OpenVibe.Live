@@ -83,7 +83,7 @@ const run = (opts = {}) => {
         _sfuProduceStates: new Map(),
         _sfuProduceRetries: new Map(),
         _waitForSfuMessage: async () => ({ rtpCapabilities: {}, id: 't1', iceParameters: {}, iceCandidates: [], dtlsParameters: {} }),
-        loadRobotStreamerMediasoup: async () => {
+        loadStudioMediasoup: async () => {
             if (opts.libraryGate) {
                 const gate = deferred();
                 gates.push(gate);

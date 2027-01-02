@@ -115,10 +115,32 @@ const destinationViewers = async (managedStreamId) => {
 /** Playback descriptor for a session (the SDK caches it 10 s: the FLV proxy asks on every viewer connect). */
 const playback = async (sessionId) => await wrap('playback', () => openre().sessions.playback(sessionId));
 
+/** Live's one feed (OpenRestream POST /api/v1/live-feeds): → { status, feed }. 201 is a new session, 200 one it
+ *  already had for this stream. Errors as the other calls (409 openre.feed_no_destination: no destination is on). */
+async function announceFeed(body, { subject }) {
+    openre();
+    const r = await wrap('live feed', () => sdk.client.request({ service: 'openre', audience: 'openvibe.openre', method: 'POST', path: '/api/v1/live-feeds',
+        json: body, timeoutMs: 15000, headers: { 'X-OV-Subject': subject } }));
+    return { status: r.status, feed: r.data && r.data.feed };
+}
+const endSession = async (sessionId, { subject, reason } = {}) => await wrap('session end', () => openre().sessions.end(sessionId, { subject, reason }));
+
+/** A person's destinations and their outputs there (the Restream tab on OpenRestream, server/openre/destinations.js).
+ *  Grants: openre.output.read / .write; `subject` is the person (X-OV-Subject). Errors as the other calls. */
+const outputs = {
+    list: async (streamId, { subject }) => await wrap('destinations', () => openre().streams.destinations(streamId, { subject })),
+    add: async (streamId, body, { subject }) => await wrap('destination create', () => openre().streams.addDestination(streamId, body, { subject })),
+    update: async (id, patch, { subject }) => await wrap('destination update', () => openre().destinations.update(id, patch, { subject })),
+    remove: async (id, { subject }) => await wrap('destination delete', () => openre().destinations.delete(id, { subject })),
+    start: async (id, { subject }) => await wrap('destination start', () => openre().destinations.start(id, { subject })),
+    stop: async (id, { subject }) => await wrap('destination stop', () => openre().destinations.stop(id, { subject })),
+    ofSession: async (sessionId, { subject }) => await wrap('outputs', () => openre().sessions.outputs(sessionId, { subject })),
+};
+
 function manageUrl(streamId) {
     return `${settings().publicUrl}/streams/${encodeURIComponent(streamId || '')}`;
 }
 
 function _reset() { sdk = null; }
 
-module.exports = { enabled, settings, request, streamForSlot, createStreamForSlot, updateStream, rotateKey, getStream, getSession, playback, destinationViewers, NO_DESTINATION_DEFINITION, manageUrl, OpenReError, _reset };
+module.exports = { enabled, settings, request, streamForSlot, createStreamForSlot, updateStream, rotateKey, getStream, getSession, playback, destinationViewers, NO_DESTINATION_DEFINITION, announceFeed, endSession, outputs, manageUrl, OpenReError, _reset };

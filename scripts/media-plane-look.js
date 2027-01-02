@@ -21,7 +21,7 @@ function lines(l) {
         `can: ${(l.can || []).join(', ') || 'nothing beyond WHIP and WHEP'}`,
         `Live attached: ${l.attached ? 'yes' : 'no'}`,
         `holds: ${l.rooms} room(s), ${h.transport} transport(s), ${h.producer} producer(s), ${h.consumer} consumer(s), ` +
-            `${h.process} ffmpeg, ${h.relay} RobotStreamer relay(s) (${l.sending} sending)`,
+            `${h.process} ffmpeg (${l.sending} sending)`,
         l.idle ? 'nobody is on the plane' : 'somebody is on the plane',
     ];
 }
