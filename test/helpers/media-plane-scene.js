@@ -1,12 +1,14 @@
 'use strict';
 /*
- * What the media plane's process scenarios share (test/media-plane-restart.test.js, scripts/media-plane-rehearsal.js):
- * a fake OpenVibe.Media, the publisher's and viewer's page, the browser studio's and player's page, and Live started and
- * stopped as a child process.
+ * What the media plane's process scenarios share (test/media-plane-restart.test.js, media-plane-away-drain.test.js,
+ * media-plane-stills-restart.test.js, scripts/media-plane-rehearsal.js): a fake OpenVibe.Media, the publisher's and
+ * viewer's page, the browser studio's and player's page, Live and the media plane started and stopped as child processes.
  */
+const assert = require('node:assert/strict');
 const dgram = require('node:dgram');
 const fs = require('node:fs');
 const http = require('node:http');
+const net = require('node:net');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
@@ -325,4 +327,44 @@ async function servePages() {
     return { url: `http://127.0.0.1:${server.address().port}/`, close: () => server.close() };
 }
 
-module.exports = { fakeMedia, PAGE, BROADCAST_PAGE, startLive, stopLive, servePages };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const freePort = () => new Promise((resolve) => {
+    const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+});
+
+// The media plane (server/media-plane/server.js) as a child, once it says it is ready.
+async function startPlane(env) {
+    const child = spawn(process.execPath, [path.join(REPO, 'server', 'media-plane', 'server.js')], { cwd: REPO, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { out += d; });
+    for (let i = 0; i < 200 && !/ready on/.test(out); i++) await sleep(50);
+    assert.match(out, /ready on/, `the media plane did not start\n${out}`);
+    // The socket answers nobody without the secret, and nothing before the hello.
+    for (const first of [{ id: 0, m: 'hello', a: { secret: 'x'.repeat(64), protocol: 1 } }, { id: 1, m: 'state', a: {} }]) {
+        const answer = await new Promise((resolve) => {
+            const s = net.createConnection(env.LIVE_MEDIA_PLANE_SOCKET);
+            let got = '';
+            s.on('data', (d) => { got += d; });
+            s.on('close', () => resolve(got));
+            s.on('connect', () => s.write(JSON.stringify(first) + '\n'));
+        });
+        assert.equal(answer, '', `the media plane refuses ${first.m} without the secret`);
+    }
+    assert.equal(fs.statSync(env.LIVE_MEDIA_PLANE_SOCKET).mode & 0o777, 0o600, 'the socket is the service user\'s alone');
+    return { child, log: () => out };
+}
+
+// The Chrome that publishes and watches on 127.0.0.1, and the payload type a Live router gives VP8 (what the WHEP
+// answer will carry).
+const BROWSER_ARGS = ['--allow-loopback-in-peer-connection', '--disable-features=WebRtcHideLocalIpsWithMdns', '--autoplay-policy=no-user-gesture-required'];
+async function vp8PayloadType() {
+    const mediasoup = require('mediasoup');
+    const worker = await mediasoup.createWorker({ logLevel: 'error' });
+    try {
+        const router = await worker.createRouter({ mediaCodecs: require('../../server/config').mediasoup.mediaCodecs });
+        return router.rtpCapabilities.codecs.find((c) => c.mimeType === 'video/VP8').preferredPayloadType;
+    } finally { worker.close(); }
+}
+
+module.exports = { fakeMedia, PAGE, BROWSER_ARGS, BROADCAST_PAGE, startLive, stopLive, startPlane, servePages, freePort, sleep, vp8PayloadType };

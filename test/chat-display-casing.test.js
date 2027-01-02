@@ -16,7 +16,7 @@ const make = new Function('window', 'getBadgeHTML', 'relayColorFor', 'getRoleCol
     + '\nreturn { chatRawUsername, chatPersonLabel, buildFullscreenChatEntry };');
 const blank = () => '';
 const { chatRawUsername, chatPersonLabel, buildFullscreenChatEntry } = make(browser, blank, blank, blank, blank,
-    (s) => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;'), (p) => p ? '[' + p + ']' : '', blank, { showBadges: false }, { twitch: {}, yt: {}, robotstreamer: {} });
+    (s) => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;'), (p) => p ? '[' + p + ']' : '', blank, { showBadges: false }, { twitch: {}, yt: {}, kick: {} });
 const native = { username: 'mix_case', display_name: 'Mix_Case', message: 'hey' };
 assert.match(buildFullscreenChatEntry(native).html, />Mix_Case<\/span>/);
 assert.match(buildFullscreenChatEntry({ ...native, source_platform: 'ai' }).html, /class="chat-ai-badge"/);
@@ -30,7 +30,7 @@ for (const role of ['external', null]) {
     assert.equal(chatRawUsername(relay), '[Twitch] OtherPerson');
 }
 assert.equal(chatPersonLabel({ username: '[YT] Channel', display_name: 'Different casing' }), '[YT] Channel');
-assert.equal(chatPersonLabel({ username: 'ExternalName', source_platform: 'robotstreamer', displayName: 'Unrelated name' }), 'ExternalName');
+assert.equal(chatPersonLabel({ username: 'ExternalName', source_platform: 'kick', displayName: 'Unrelated name' }), 'ExternalName');
 assert.match(buildFullscreenChatEntry({ username: 'old', display_name: '<legacy>' }).html, /&lt;legacy>/);
 console.log('chat display casing: native text, raw menu identity, legacy/guest fallback and provider prefixes');
 

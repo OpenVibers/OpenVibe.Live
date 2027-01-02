@@ -47,7 +47,13 @@ const token = (cap, aud = 'openvibe.live') => serviceAuth.signServiceToken({ iss
     const tts = [];
     delivery.synthesizeAndBroadcastTTS = async (...a) => { tts.push(a); };
     const events = [];
-    delivery.event = async (target, ev) => { events.push({ target, ev }); };
+    // Chat applies an event's key once (a repeat answers the first result and plays nothing): so does the stub.
+    const eventKeys = new Set();
+    delivery.event = async (target, ev, opts = {}) => {
+        if (opts.key && eventKeys.has(opts.key)) return;
+        if (opts.key) eventKeys.add(opts.key);
+        events.push({ target, ev, key: opts.key || null });
+    };
     const goalUpdates = () => events.filter((e) => e.ev.type === 'goal-update').map((e) => e.ev.goal.current_amount);
     const goal = await db.createDonationGoal(501, { title: 'New camera', target_amount: 10000 });
     const goalId = goal && goal.id ? goal.id : (await d.prepare('SELECT id FROM donation_goals WHERE user_id = 501').get()).id;
@@ -164,6 +170,89 @@ const token = (cap, aud = 'openvibe.live') => serviceAuth.signServiceToken({ iss
     assert.strictEqual(reached.key, 'tips:tint_r:chat_line:goal');
     assert.ok(events.some((e) => e.ev.type === 'alert' && e.ev.kind === 'goal'), 'the goal sound');
 
+    // The claim goes back once a refusal is sent (res 'finish'): wait for it by asking the database, not a clock.
+    const releasedKey = async (k) => {
+        for (let n = 0; n < 1000 && await d.prepare('SELECT 1 FROM tips_deliveries WHERE idempotency_key = ?').get(k); n++) await new Promise(setImmediate);
+    };
+    // A failure after the goal moved (here: saving the answer) answers 503, and Tips retries under the same key. The
+    // retry counts the tip toward the goal once, and the donation sound it sends again is keyed, so Chat plays it once.
+    await db.createDonationGoal(501, { title: 'New mic', target_amount: 10000 });
+    const micId = (await d.prepare("SELECT id FROM donation_goals WHERE user_id = 501 AND is_active = 1").get()).id;
+    const micNow = async () => Number((await d.prepare('SELECT current_amount FROM donation_goals WHERE id = ?').get(micId)).current_amount);
+    const realGetDb = db.getDb;
+    let failStore = 1;
+    db.getDb = () => {
+        const h = realGetDb();
+        return new Proxy(h, {
+            get(t, prop) {
+                if (prop === 'prepare') {
+                    return (sql) => {
+                        if (failStore > 0 && /^UPDATE tips_deliveries SET state = 'done'/.test(sql)) { failStore--; return { run: async () => { throw new Error('connection reset'); } }; }
+                        return t.prepare(sql);
+                    };
+                }
+                const v = t[prop];
+                return typeof v === 'function' ? v.bind(t) : v;
+            },
+        });
+    };
+    const soundsBefore = events.filter((e) => e.ev.type === 'alert' && e.ev.kind === 'donation').length;
+    const mic = { ...job, interaction: { ...job.interaction, id: 'tint_g', amount: 300 } };
+    const lost = await post(mic, { key: 'tint_g:chat_line' });
+    db.getDb = realGetDb;
+    assert.strictEqual(lost.status, 503, JSON.stringify(lost.json));
+    assert.strictEqual(failStore, 0, 'the stored answer was the write that failed');
+    assert.strictEqual(await micNow(), 0, 'the goal moved with the answer that was not stored, so it is taken back');
+    await releasedKey('tint_g:chat_line');
+    const retried = await post(mic, { key: 'tint_g:chat_line' });
+    assert.strictEqual(retried.status, 200, JSON.stringify(retried.json));
+    assert.deepStrictEqual(retried.json.ref.goal, { id: micId, reached: false });
+    assert.strictEqual(await micNow(), 300, 'the retried tip counts toward the goal once');
+    assert.strictEqual(goalUpdates().pop(), 300);
+    assert.strictEqual(events.filter((e) => e.ev.type === 'alert' && e.ev.kind === 'donation').length - soundsBefore, 1, 'the donation sound plays once');
+    assert.strictEqual((await post(mic, { key: 'tint_g:chat_line' })).json.ref.goal.id, micId, 'and a third call answers the stored result');
+    assert.strictEqual(await micNow(), 300);
+
+    // tips-delivery::late-owner. A claim is busy until it is CLAIM_STALE_MS (120000 ms) old, then a retry takes it over.
+    // The first request, still running when it lost its claim, must not count the tip as well: it finds its claim gone
+    // before it moves the goal (409), and the stored answer replays without counting again. A fixed clock makes the
+    // ages exact.
+    const realNow = Date.now;
+    let clock = realNow();
+    Date.now = () => clock;
+    const aged = { ...job, interaction: { ...job.interaction, id: 'tint_age', amount: 0 } };
+    await d.prepare("INSERT INTO tips_deliveries (idempotency_key, effect, state, claimed_at) VALUES ('tint_age:chat_line', 'chat_line', 'pending', ?)").run(clock - 119999);
+    assert.strictEqual((await post(aged, { key: 'tint_age:chat_line' })).status, 409, 'a claim 119999 ms old is still busy');
+    await d.prepare("UPDATE tips_deliveries SET claimed_at = ? WHERE idempotency_key = 'tint_age:chat_line'").run(clock - 120000);
+    assert.strictEqual((await post(aged, { key: 'tint_age:chat_line' })).status, 200, 'one 120000 ms old is taken over');
+    const chatMessage = delivery.message;
+    let entered;
+    const inFirst = new Promise((r) => { entered = r; });
+    let letGo;
+    const held = new Promise((r) => { letGo = r; });
+    let holdOnce = true;
+    delivery.message = async (body) => {
+        if (holdOnce && body.key === 'tips:tint_late:chat_line') { holdOnce = false; entered(); await held; }
+        return chatMessage(body);
+    };
+    const late = { ...job, interaction: { ...job.interaction, id: 'tint_late', amount: 250 } };
+    const firstTry = post(late, { key: 'tint_late:chat_line' });
+    await inFirst;
+    clock += 120000;
+    const takeover = await post(late, { key: 'tint_late:chat_line' });
+    assert.strictEqual(takeover.status, 200, JSON.stringify(takeover.json));
+    assert.strictEqual(await micNow(), 550);
+    letGo();
+    const lateOwner = await firstTry;
+    assert.strictEqual(lateOwner.status, 409, JSON.stringify(lateOwner.json));
+    assert.strictEqual(await micNow(), 550, 'the late owner moves no goal');
+    const lateReplay = await post(late, { key: 'tint_late:chat_line' });
+    assert.deepStrictEqual([lateReplay.status, lateReplay.json], [200, takeover.json], 'the stored answer replays');
+    assert.strictEqual(await micNow(), 550, 'and counts nothing again');
+    assert.strictEqual((await d.prepare("SELECT state FROM tips_deliveries WHERE idempotency_key = 'tint_late:chat_line'").get()).state, 'done', "the late owner's refusal gave back nothing");
+    delivery.message = chatMessage;
+    Date.now = realNow;
+
     // A media request paid with a tip joins the queue at cost 0, requested by the supporter's own Live account.
     await d.prepare("INSERT INTO users (id, username, display_name, password_hash) OVERRIDING SYSTEM VALUE VALUES (502, 'fan', 'Fan', 'x')").run();
     const FAN = 'usr_01J0000000000000000000000F';
@@ -177,9 +266,11 @@ const token = (cap, aud = 'openvibe.live') => serviceAuth.signServiceToken({ iss
     const queued = await db.getMediaRequestById(m.json.ref.media_request_id);
     assert.deepStrictEqual([queued.streamer_id, queued.user_id, queued.status, Number(queued.cost), queued.currency], [501, 502, 'pending', 0, 'free']);
     assert.strictEqual((await post(media, { key: 'tint_m:media_request' })).json.ref.media_request_id, queued.id, 'a retry answers the same request');
-    // The same video again while it is queued: not queued twice, and the key is given back.
+    // The same video again while it is queued: not queued twice, and the key is given back. The tip is paid, so it is
+    // not final: 409, and Tips retries (below, once the first has played).
     const again = await post({ ...media, interaction: { ...media.interaction, id: 'tint_m2' } }, { key: 'tint_m2:media_request' });
-    assert.strictEqual(again.status, 422);
+    assert.strictEqual(again.status, 409);
+    assert.strictEqual(again.json.retry, true);
     assert.strictEqual(again.json.error, 'That media is already in the queue');
     assert.strictEqual((await d.prepare("SELECT COUNT(*) AS n FROM media_requests WHERE canonical_url = 'https://media.example/tip.mp4'").get()).n, 1);
     // A supporter with no Live account: nothing is queued, the answer says why.
@@ -211,8 +302,149 @@ const token = (cap, aud = 'openvibe.live') => serviceAuth.signServiceToken({ iss
     mq.normalizeInput = plain;
     await mq.updateSettings(501, { max_per_user: 2 });   // the fan has two queued now
     off = await tipMedia('tint_max', 'https://media.example/third.mp4');
-    assert.deepStrictEqual([off.status, off.json.error], [422, 'You already have 2 active request(s) in queue']);
+    assert.deepStrictEqual([off.status, off.json.error, off.json.retry], [409, 'You already have 2 active request(s) in queue', true]);
     assert.strictEqual(await queuedFor('https://media.example/third.mp4'), 0);
+
+    // What clears by itself is retried under the same key, and then it queues: a paid tip is not lost to a full queue.
+    // The claim goes back when the refusal is sent; wait for that, as Tips' backoff does.
+    const released = async (k) => {
+        for (let n = 0; n < 100 && await d.prepare('SELECT 1 FROM tips_deliveries WHERE idempotency_key = ?').get(k); n++) await new Promise((r) => setTimeout(r, 10));
+    };
+    await released('tint_max:media_request');
+    await d.prepare("UPDATE media_requests SET status = 'played' WHERE canonical_url = 'https://media.example/ref.mp4'").run();
+    const later = await tipMedia('tint_max', 'https://media.example/third.mp4');
+    assert.strictEqual(later.status, 200, JSON.stringify(later.json));
+    assert.strictEqual(await queuedFor('https://media.example/third.mp4'), 1);
+    await mq.updateSettings(501, { max_per_user: 10 });
+    await released('tint_m2:media_request');
+    await d.prepare("UPDATE media_requests SET status = 'played' WHERE canonical_url = 'https://media.example/tip.mp4'").run();
+    const replay = await post({ ...media, interaction: { ...media.interaction, id: 'tint_m2' } }, { key: 'tint_m2:media_request' });
+    assert.strictEqual(replay.status, 200, JSON.stringify(replay.json));
+    assert.strictEqual((await db.getMediaRequestById(replay.json.ref.media_request_id)).status, 'pending');
+
+    // tips-delivery::last-slot. Two tips for different videos at once, with one slot left under the per-viewer limit:
+    // the limit is counted again as the row is written, under a lock per channel and viewer, so one fits and the other
+    // waits (409, retried). With two slots free, both fit. Both requests read the early count before either writes
+    // (a rendezvous on it), the order that let both through.
+    const realCount = db.countPendingMediaRequestsForUser;
+    let atCount = [];
+    db.countPendingMediaRequestsForUser = async (...args) => {
+        const n = await realCount(...args);
+        await new Promise((r) => { atCount.push(r); if (atCount.length === 2) { atCount.forEach((go) => go()); atCount = []; } });
+        return n;
+    };
+    const fanOpen = async () => Number((await d.prepare("SELECT COUNT(*) AS n FROM media_requests WHERE streamer_id = 501 AND user_id = 502 AND status IN ('pending', 'playing')").get()).n);
+    const open0 = await fanOpen();
+    await mq.updateSettings(501, { max_per_user: open0 + 1 });
+    const race = await Promise.all([tipMedia('tint_race1', 'https://media.example/race1.mp4'), tipMedia('tint_race2', 'https://media.example/race2.mp4')]);
+    assert.deepStrictEqual(race.map((x) => x.status).sort(), [200, 409], JSON.stringify(race.map((x) => x.json)));
+    assert.strictEqual(race.find((x) => x.status === 409).json.retry, true);
+    assert.strictEqual(await fanOpen(), open0 + 1, 'the last slot is taken once');
+    await mq.updateSettings(501, { max_per_user: open0 + 3 });
+    const both = await Promise.all([tipMedia('tint_race3', 'https://media.example/race3.mp4'), tipMedia('tint_race4', 'https://media.example/race4.mp4')]);
+    assert.deepStrictEqual(both.map((x) => x.status), [200, 200], JSON.stringify(both.map((x) => x.json)));
+    assert.strictEqual(await fanOpen(), open0 + 3);
+    // The same for a viewer's own !sr (MediaQueue.addRequest): two at once for the last slot, one is queued.
+    const extract = mq.extractStreamUrlForRequest;
+    mq.extractStreamUrlForRequest = async () => {};
+    await mq.updateSettings(501, { max_per_user: open0 + 4, currency: 'free' });
+    const sr = (n) => mq.addRequest({ streamerId: 501, streamId: null, userId: 502, username: 'fan', input: `https://media.example/sr${n}.mp4` });
+    const srRace = await Promise.allSettled([sr(1), sr(2)]);
+    assert.deepStrictEqual(srRace.map((x) => x.status).sort(), ['fulfilled', 'rejected']);
+    assert.match(srRace.find((x) => x.status === 'rejected').reason.message, /^You already have \d+ active request\(s\) in queue$/);
+    assert.strictEqual(await fanOpen(), open0 + 4);
+    mq.extractStreamUrlForRequest = extract;
+    db.countPendingMediaRequestsForUser = realCount;
+    await mq.updateSettings(501, { max_per_user: 100 });
+
+    // A link the queue refuses stays final (422).
+    mq.normalizeInput = async () => { throw new Error('Only http and https links are supported'); };
+    off = await tipMedia('tint_bad', 'https://media.example/bad.mp4');
+    assert.deepStrictEqual([off.status, off.json.error], [422, 'Only http and https links are supported']);
+    mq.normalizeInput = plain;
+    // Live's own failure (the database) is not the tip's: 503, retried, and the retry queues it.
+    const count = db.countPendingMediaRequestsForUser;
+    db.countPendingMediaRequestsForUser = async () => { throw new Error('connection reset'); };
+    off = await tipMedia('tint_db', 'https://media.example/db.mp4');
+    assert.strictEqual(off.status, 503);
+    assert.strictEqual(await queuedFor('https://media.example/db.mp4'), 0);
+    db.countPendingMediaRequestsForUser = count;
+    await released('tint_db:media_request');
+    assert.strictEqual((await tipMedia('tint_db', 'https://media.example/db.mp4')).status, 200);
+    assert.strictEqual(await queuedFor('https://media.example/db.mp4'), 1);
+    // A failure after the row and the answer are written takes both back: the retry queues it once, not "already queued"
+    // now and a second copy after it played.
+    const admit = db.admitMediaRequest;
+    db.admitMediaRequest = (row, max, within) => admit(row, max, async (id) => { await within(id); throw new Error('lost'); });
+    off = await tipMedia('tint_lost', 'https://media.example/lost.mp4');
+    assert.strictEqual(off.status, 503);
+    assert.strictEqual(await queuedFor('https://media.example/lost.mp4'), 0);
+    db.admitMediaRequest = admit;
+    await released('tint_lost:media_request');
+    assert.strictEqual((await tipMedia('tint_lost', 'https://media.example/lost.mp4')).status, 200);
+    assert.strictEqual(await queuedFor('https://media.example/lost.mp4'), 1);
+
+    // The real normalizeInput: a link only yt-dlp can look up. A probe that failed for a reason that may clear (timed
+    // out, the site answered 5xx) or a resolver that failed is Live's trouble, not the tip's: 503, retried, and the
+    // retry queues it. A link nothing can play, or a name that does not exist, stays final (422).
+    const downloader = require('../server/media/media-downloader');
+    const egress = require('../server/net/egress');
+    const dl = { isAvailable: downloader.isAvailable, ready: downloader.ready, getInfo: downloader.getInfo };
+    const realAssert = egress.assertPublicUrl;
+    delete mq.normalizeInput;   // the prototype's, not the stub above
+    downloader.isAvailable = () => true;
+    downloader.ready = async () => {};
+    egress.assertPublicUrl = async (u) => u;
+    let probe = async () => { throw new Error('Failed to get video info: Command failed: yt-dlp (killed, timed out)'); };
+    downloader.getInfo = async (u) => probe(u);
+    const clipUrl = 'https://clips.example/c/42';
+    off = await tipMedia('tint_slow', clipUrl);
+    assert.strictEqual(off.status, 503, JSON.stringify(off.json));
+    assert.strictEqual(await queuedFor(clipUrl), 0);
+    probe = async () => { throw new Error('Failed to get video info: ERROR: [generic] Unable to download webpage: HTTP Error 503: Service Unavailable'); };
+    await releasedKey('tint_slow:media_request');
+    assert.strictEqual((await tipMedia('tint_slow', clipUrl)).status, 503, 'the site answering 5xx is retried too');
+    probe = async (u) => ({ title: 'clip', duration: 20, thumbnail: '', url: u, isLive: false });
+    await releasedKey('tint_slow:media_request');
+    const slowOk = await tipMedia('tint_slow', clipUrl);
+    assert.strictEqual(slowOk.status, 200, JSON.stringify(slowOk.json));
+    assert.strictEqual(await queuedFor(clipUrl), 1, 'the retry queues it once');
+    probe = async () => { throw new Error('Failed to get video info: ERROR: Unsupported URL: https://clips.example/page'); };
+    off = await tipMedia('tint_page', 'https://clips.example/page');
+    assert.deepStrictEqual([off.status, off.json.error], [422, 'Unsupported media URL. Supported: YouTube, Vimeo, direct audio/video files']);
+    egress.assertPublicUrl = async () => { throw Object.assign(new Error('queryA EAI_AGAIN clips.example'), { code: 'EAI_AGAIN' }); };
+    assert.strictEqual((await tipMedia('tint_dns', 'https://clips.example/c/43')).status, 503, 'a resolver that failed is retried');
+    egress.assertPublicUrl = async () => { throw Object.assign(new Error('getaddrinfo ENOTFOUND nowhere.example'), { code: 'ENOTFOUND' }); };
+    off = await tipMedia('tint_nx', 'https://nowhere.example/c/44');
+    assert.deepStrictEqual([off.status, off.json.error], [422, 'Could not resolve that host']);
+    // tips-delivery::canonical-dns. yt-dlp names the page's own canonical URL (/c/99 for /c/98) and Live looks that
+    // up too: a resolver that fails on that second lookup may clear as well (503, retried, and the retry queues it);
+    // a canonical name that does not exist stays final (422).
+    probe = async () => ({ title: 'clip', duration: 20, thumbnail: '', url: 'https://clips.example/c/99', isLive: false });
+    let lookups = 0;
+    let secondLookup = null;
+    egress.assertPublicUrl = async (u) => { if (++lookups % 2 === 0 && secondLookup) throw secondLookup(); return u; };
+    secondLookup = () => Object.assign(new Error('queryA EAI_AGAIN clips.example'), { code: 'EAI_AGAIN' });
+    off = await tipMedia('tint_canon', 'https://clips.example/c/98');
+    assert.strictEqual(off.status, 503, JSON.stringify(off.json));
+    assert.strictEqual(lookups, 2, 'the canonical URL was the lookup that failed');
+    assert.strictEqual(await queuedFor('https://clips.example/c/99'), 0);
+    secondLookup = null;
+    await releasedKey('tint_canon:media_request');
+    const canonOk = await tipMedia('tint_canon', 'https://clips.example/c/98');
+    assert.strictEqual(canonOk.status, 200, JSON.stringify(canonOk.json));
+    assert.strictEqual(await queuedFor('https://clips.example/c/99'), 1);
+    lookups = 0;
+    secondLookup = () => Object.assign(new Error('getaddrinfo ENOTFOUND gone.example'), { code: 'ENOTFOUND' });
+    probe = async () => ({ title: 'clip', duration: 20, thumbnail: '', url: 'https://gone.example/c/97', isLive: false });
+    off = await tipMedia('tint_canon_nx', 'https://clips.example/c/96');
+    assert.deepStrictEqual([off.status, off.json.error], [422, 'Unsupported media URL. Supported: YouTube, Vimeo, direct audio/video files']);
+    assert.strictEqual(lookups, 2);
+    // The viewer's !sr path reads the same words as before.
+    egress.assertPublicUrl = async () => { throw Object.assign(new Error('queryA EAI_AGAIN clips.example'), { code: 'EAI_AGAIN' }); };
+    await assert.rejects(mq.normalizeInput('https://clips.example/c/45', await mq.getSettings(501)), { message: 'Could not resolve that host' });
+    Object.assign(downloader, dl);
+    egress.assertPublicUrl = realAssert;
 
     // Unknown creator: permanent refusal.
     const u = await post({ ...job, creator: { type: 'user', id: 'usr_01J0000000000000000000000Y' } }, { key: 'tint_2:chat_line' });

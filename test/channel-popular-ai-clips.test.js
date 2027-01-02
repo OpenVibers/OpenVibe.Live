@@ -50,11 +50,15 @@ async function check(name, fn) {
     media.listClips = async (q = {}) => ({ clips: byViews(CLIPS, q).slice(0, q.limit || 100).map((c) => ({ ...c, user_id: owner.id, channel_user_id: owner.id })) });
     // What Media says about each recording now.
     const audience = { 401: 'private', 402: 'public' };
+    // These recording-list fixtures use an independent in-memory stream decision.
+    const streamPolicy = require('../server/media-proxy/hidden-streams');
+    const realIsHidden = streamPolicy.isHidden;
+    streamPolicy.isHidden = (id) => id === 1401 || id === 1402 ? Promise.resolve(false) : realIsHidden(id);
     let mediaHangs = false;
     media.getVod = async (id) => {
         if (mediaHangs) return new Promise(() => {});
         if (!audience[id]) throw new media.MediaApiError('not found', 404, null);
-        return { id, user_id: owner.id, visibility: audience[id], status: 'ready' };
+        return { id, user_id: owner.id, stream_id: id + 1000, visibility: audience[id], status: 'ready' };
     };
 
     const express = require('express');

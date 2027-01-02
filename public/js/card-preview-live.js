@@ -7,8 +7,9 @@
  * preview_webm_url); a live row's preview_url is Media's DVR playlist of the recording in progress (HLS). previewAttrs(row)
  * writes the shared attributes on a card (its .stream-card-thumb carries data-ov-preview-box), and the shared navbar
  * loads ov-card-preview.js once such a card is on the page. That file plays it: a mouse resting on the card, keyboard
- * focus, or a finger holding the picture; a live card by itself while most of it is on screen; one at a time, muted; a
- * still under Calm, Off and Data Saver; the picture back when it ends.
+ * focus, or a finger holding the picture; one at a time, muted; a still under Calm, Off and Data Saver; the picture back
+ * when it ends. A live card too (the owner, 2027-01-01: no live stream plays by itself on the home page, "use the
+ * thumbnail"): until then each one on screen started a video player while somebody scrolled past it.
  *
  * This file names Live's hls.js for it, and counts a playing preview as a preview view in OpenVibe's two-count store
  * (OpenVibeViews.preview, plan views step 3) from the card's ov:card-preview event.
@@ -24,8 +25,8 @@
     function previewAttrs(row) {
         const src = safe(row && row.preview_url);
         if (!src) return '';
-        // A live row: its DVR playlist, playing by itself while the card is on screen.
-        if (/\.m3u8([?#]|$)/i.test(src)) return ` data-ov-preview-hls="${attr(src)}" data-ov-preview-auto`;
+        // A live row: its DVR playlist, for somebody who points at the card or holds it.
+        if (/\.m3u8([?#]|$)/i.test(src)) return ` data-ov-preview-hls="${attr(src)}"`;
         const webm = safe(row.preview_webm_url);
         return ` data-ov-preview="${attr(src)}"${webm ? ` data-ov-preview-webm="${attr(webm)}"` : ''}`;
     }

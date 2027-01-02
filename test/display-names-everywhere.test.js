@@ -149,7 +149,7 @@ const { parseHTML } = require('linkedom');
         'let _chatEditing = false, _chatReplyTo = null;\n'
         + ['chatRawUsername', 'chatPersonLabel', 'isRelayPlatform', 'parseRelayUsername', '_chatActionBtn', 'clearChatReply', 'setChatReply'].map(pick).join('\n')
         + '\nreturn { setChatReply };');
-    const { setChatReply } = make(document, (s) => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;'), { twitch: {}, yt: {}, robotstreamer: {} },
+    const { setChatReply } = make(document, (s) => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;'), { twitch: {}, yt: {}, kick: {} },
         (s) => s, () => ({}), () => {});
     const bar = () => document.querySelector('.chat-reply-bar strong').textContent;
     setChatReply({ id: 1, username: 'alexdn', display_name: 'Alex D', message: 'hi' });

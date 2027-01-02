@@ -1,11 +1,9 @@
 'use strict';
 // A log code typed in a relayed room says whether its sender owns the room (owns_channel: true, else no field at all),
-// on both ways a relayed line goes to Chat: the public log (relay-log) and the room (/messages). RobotStreamer's answer
-// comes from the robot's page data (a fake here: nothing goes to robotstreamer.com), Twitch/Kick/YouTube from the
-// message. Chat refuses fields it does not know: then the line is sent once more without it and still arrives once.
+// on both ways a relayed line goes to Chat: the public log (relay-log) and the room (/messages). Twitch, Kick and
+// YouTube say it in the message itself. Chat refuses fields it does not know: then the line is sent once more without it and still arrives once.
 process.env.NODE_ENV = 'test';   // run alone too, nothing here may reach an outside platform
 const assert = require('node:assert/strict');
-const { WebSocketServer } = require('ws');
 
 const quietLog = console.log;
 console.log = () => {};
@@ -39,8 +37,6 @@ client.invalidate = async () => ({ ok: true });
 const delivery = require('../server/chat/chat-delivery');
 const { logRelay } = require('../server/chat/relay-log');
 const owner = require('../server/integrations/room-owner');
-const rsLog = require('../server/integrations/rs-chat-log');
-const rs = require('../server/integrations/robotstreamer-service');
 const relay = require('../server/integrations/chat-relay-service');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -51,85 +47,20 @@ async function waitFor(fn, what) {
 const logs = () => [...stored.moderation.values()].filter((b) => b.action === 'relay-log');
 const lines = () => [...stored.messages.values()];
 const attempts = (family, pred) => posts.filter((p) => p.family === family && pred(p.body));
-function reset() { posts.length = 0; stored.messages.clear(); stored.moderation.clear(); delivery._ownsRest.clear(); owner._reset(); }
+function reset() { posts.length = 0; stored.messages.clear(); stored.moderation.clear(); delivery._ownsRest.clear(); }
 
-// A fake robot_page_load: the robot's page data names its owner.
-let loads = 0;
-const page = (robotId, ownerId, ownerName) => ({ status: 'ok', title_data: { robot_id: Number(robotId), owner_id: ownerId, owner_name: ownerName, robot_name: 'A robot' } });
-const loader = (answer) => async (token, robotId) => { loads++; return answer(robotId); };
 const CODE = 'here is my code ov-claim-ab2z';
 
 let finished = false;
 process.on('beforeExit', () => { if (!finished) { console.log = quietLog; console.error('relay-owns-channel: stopped before its last check'); process.exit(1); } });
 
 (async () => {
-    // ── 1. The code, and RobotStreamer's owner from the robot's page data ────────────────────────────────────────────
+    // ── 1. The code ───────────────────────────────────────────────────────────────────────────────────────────────
     assert.equal(owner.hasCode('OV-ROOM-K7QX please'), true);
     assert.equal(owner.hasCode('ov-claim-ab1z'), false, '1 is not a code letter');
     assert.equal(owner.hasCode('xov-claim-abcd'), false);
     assert.equal(owner.hasCode('hello'), false);
 
-    reset(); loads = 0;
-    const load = loader((id) => page(id, '42', 'robot-owner'));
-    const ask = (o) => owner.rsOwnsRoom({ robotId: '100', text: CODE, token: 't', load, ...o });
-    assert.equal(await ask({ senderName: 'Robot-Owner' }), true, 'the owner, by name folded in case');
-    assert.equal(await ask({ senderName: 'robot-owner ' }), null, 'a look-alike name (a trailing space)');
-    assert.equal(await ask({ senderName: 'rоbot-owner' }), null, 'a look-alike name (a Cyrillic о)');
-    assert.equal(await ask({ senderName: 'robot_owner' }), null);
-    assert.equal(await ask({ senderName: 'someone-else' }), null, 'not the owner: no answer, never false');
-    assert.equal(await ask({ senderId: '42', senderName: 'renamed' }), true, 'the account id, when the frame carries one');
-    assert.equal(await ask({ senderId: '43', senderName: 'robot-owner' }), null, 'another account id with the owner’s name');
-    assert.equal(loads, 1, 'one page load for one robot, kept five minutes');
-    assert.equal(await owner.rsOwnsRoom({ robotId: '100', text: 'no code here', senderName: 'robot-owner', load }), null);
-    assert.equal(loads, 1, 'a line without a code is not looked at');
-
-    reset(); loads = 0;
-    const other = loader(() => page('999', '42', 'robot-owner'));
-    assert.equal(await owner.rsOwnsRoom({ robotId: '100', text: CODE, senderName: 'robot-owner', load: other }), null, 'another robot’s page data');
-    assert.equal(await owner.rsOwnsRoom({ robotId: '100', text: CODE, senderName: 'robot-owner', load }), true, 'that answer was not kept');
-    assert.equal(loads, 2);
-    reset();
-    const unnamed = loader(() => ({ status: 'ok', title_data: { owner_id: '42', owner_name: 'robot-owner' } }));
-    assert.equal(await owner.rsOwnsRoom({ robotId: '100', text: CODE, senderName: 'robot-owner', load: unnamed }), null, 'page data that names no robot');
-    reset();
-    // An offline room, as RobotStreamer answered for one on 12-31: title_data names the robot and its owner, `robots` lists
-    // only the owners on air at that moment, this robot not among them.
-    const offline = loader((id) => ({ status: true, title_data: { owner_id: '42', owner_name: 'robot-owner', robot_id: id, robot_name: 'A robot' }, robots: [{ robots: [{ robot_id: '7' }] }] }));
-    assert.equal(await owner.rsOwnsRoom({ robotId: '100', text: CODE, senderName: 'Robot-Owner', load: offline }), true, 'the owner of a room that is offline');
-    reset();
-    assert.equal(await owner.rsOwnsRoom({ robotId: '100', text: CODE, senderName: 'somebody', load: offline }), null, 'somebody else in it');
-    reset();
-    assert.equal(await owner.rsOwnsRoom({ robotId: '100', text: CODE, senderName: 'robot-owner', load: async () => { throw new Error('down'); } }), null, 'an error');
-
-    // single flight, five minutes, ten an hour per robot
-    reset(); loads = 0;
-    const slow = async (t, id) => { loads++; await sleep(20); return page(id, '42', 'robot-owner'); };
-    const both = await Promise.all([1, 2, 3].map(() => owner.rsOwnsRoom({ robotId: '100', text: CODE, senderName: 'robot-owner', load: slow })));
-    assert.deepEqual(both, [true, true, true]);
-    assert.equal(loads, 1, 'one call at a time per robot');
-    const realNow = Date.now;
-    let shift = 0;
-    Date.now = () => realNow() + shift;
-    try {
-        for (let i = 1; i <= 11; i++) { shift = i * 5 * 60 * 1000 + 1000; await owner.rsOwnsRoom({ robotId: '100', text: CODE, senderName: 'robot-owner', load: slow }); }
-        assert.equal(loads, 10, 'at most ten calls an hour per robot');
-    } finally { Date.now = realNow; }
-
-    // timeout: the line waits at most the deadline, and the call is told to stop
-    reset();
-    owner._setWaitMs(40);
-    let signal = null;
-    const hang = (t, id, o) => { signal = o.signal; return new Promise(() => {}); };
-    const t0 = realNow();
-    // room-owner's own timers are unref'd (a server has other handles); without one held here the event loop emptied
-    // at this await and node exited 0 with everything below unrun.
-    const alive = setInterval(() => {}, 1000);
-    try {
-        assert.equal(await owner.rsOwnsRoom({ robotId: '100', text: CODE, senderName: 'robot-owner', load: hang }), null, 'a timeout');
-        assert.ok(realNow() - t0 < 1000, 'the wait is bounded');
-        await waitFor(() => signal && signal.aborted, 'the page call to be aborted');
-    } finally { clearInterval(alive); }
-    owner._reset();
 
     // ── 2. Twitch, Kick and YouTube: what the message itself says ────────────────────────────────────────────────────
     assert.equal(owner.relayOwnsRoom('twitch', 'SomeChannel', { badge: true, login: 'x' }, CODE), true, 'Twitch’s broadcaster badge');
@@ -172,50 +103,7 @@ process.on('beforeExit', () => { if (!finished) { console.log = quietLog; consol
     } finally { Date.now = realNow2; }
     assert.equal(logs()[2].owns_channel, true, 'ten minutes later the field is tried again, and Chat takes it now');
 
-    // ── 4. Both ways carry the field: the RobotStreamer log listener, the RobotStreamer bridge and the relay ─────────
-    reset(); takes = true; loads = 0;
-    rs.robotPageLoad = loader((robotId) => page(robotId, '42', 'robot-owner'));
-    const before = posts.length;
-    rsLog._frame(Buffer.from(JSON.stringify({ message: 'just chatting', username: 'robot-owner', robot_id: 100 })));
-    assert.equal(posts.length, before + 1, 'a line without a code is logged at once');
-    assert.equal(loads, 0, 'and never looked up');
-    rsLog._frame(Buffer.from(JSON.stringify({ message: CODE, username: 'Robot-Owner', robot_id: 100 })));
-    rsLog._frame(Buffer.from(JSON.stringify({ message: 'ov-room-k7qx', username: 'robot-owner2', robot_id: 100 })));
-    await waitFor(() => logs().length === 3, 'the listener’s three log lines');
-    assert.equal(logs().find((b) => b.message === CODE).owns_channel, true, 'the owner’s code');
-    assert.equal(logs().find((b) => b.message === 'ov-room-k7qx').owns_channel, undefined, 'not the owner');
-    assert.equal(logs().find((b) => b.message === 'just chatting').owns_channel, undefined);
-
-    reset(); loads = 0; takes = false;
-    const wss = new WebSocketServer({ port: 0, host: '127.0.0.1' });
-    await new Promise((r) => wss.on('listening', r));
-    const integration = { enabled: 1, token: 'rs-token', robot_id: '100', owner_id: '42', mirror_chat: 1, chat_url: `ws://127.0.0.1:${wss.address().port}` };
-    rs.getIntegrationForStream = async () => integration;
-    wss.on('connection', (ws) => ws.on('message', () => {
-        ws.send(JSON.stringify({ robot_id: '100', username: 'robot-owner', message: CODE }));
-        ws.send(JSON.stringify({ robot_id: '100', username: 'a-viewer', message: 'my code ov-room-k7qx' }));
-        ws.send(JSON.stringify({ robot_id: '100', username: 'a-viewer', message: 'beep boop' }));
-    }));
-    await rs.startForStream({ id: 9101, user_id: 9102, protocol: 'rtmp' });
-    await waitFor(() => lines().length === 3 && logs().length === 3, 'the bridge’s three lines, both ways');
-    const ownerLine = lines().find((b) => b.message === CODE);
-    assert.equal(ownerLine.username, '[RS] robot-owner');
-    assert.equal(ownerLine.owns_channel, undefined, 'Chat refused the field: the room line came without it');
-    assert.equal(lines().filter((b) => b.message === CODE).length, 1, 'and arrived once');
-    assert.equal(attempts('messages', (b) => b.message === CODE).length, 2);
-    rs.stopChatBridge(9101);
-
-    reset(); loads = 0; takes = true;
-    await rs.startForStream({ id: 9101, user_id: 9102, protocol: 'rtmp' });
-    await waitFor(() => lines().length === 3 && logs().length === 3, 'the bridge’s lines again, Chat taking the field');
-    assert.equal(lines().find((b) => b.message === CODE).owns_channel, true, 'the room line carries it');
-    assert.equal(logs().find((b) => b.message === CODE).owns_channel, true, 'the log line carries it');
-    assert.equal(lines().find((b) => b.message === 'my code ov-room-k7qx').owns_channel, undefined, 'not the owner');
-    assert.equal(lines().find((b) => b.message === 'beep boop').owns_channel, undefined);
-    assert.equal(loads, 1, 'one page load for the robot');
-    rs.stopChatBridge(9101);
-    wss.close();
-
+    // ── 4. Both ways carry the field from the relay ──────────────────────────────────────────────────────────────
     reset(); takes = true;
     const bridge = { platform: 'twitch', streamId: 9103, channelName: 'somechannel' };
     await relay._broadcastMessage(bridge, 'SomeChannel', CODE, { owner: { badge: false, login: 'somechannel' } });

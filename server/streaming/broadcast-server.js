@@ -266,6 +266,11 @@ class BroadcastServer extends EventEmitter {
             }
         });
 
+        // A player held over a restart that never came back (or whose transport died meanwhile) leaves the count; one whose
+        // ICE or DTLS drops (or comes back), or whose consumer closes, while it is held is counted again at once.
+        webrtcSFU.on('held-released', (e) => this._onHeldCountChanged(e));
+        webrtcSFU.on('held-changed', (e) => this._onHeldCountChanged(e));
+
         // When a WHIP producer is removed (ICE timeout / DELETE), notify active SFU viewers
         // so they learn the source is gone and can wait cleanly instead of showing frozen video.
         webrtcSFU.on('producer-removed', ({ roomId, kind }) => {
@@ -588,7 +593,7 @@ class BroadcastServer extends EventEmitter {
         }
 
         // The welcome and the separate count (used by older players) must agree.
-        const viewerCount = this._watchingViewers(room);
+        const viewerCount = this._watchingViewers(room, streamId);
         this.safeSend(ws, {
             type: 'welcome',
             peerId,
@@ -1041,10 +1046,9 @@ class BroadcastServer extends EventEmitter {
                                 console.warn(`[Broadcast] Failed to finalize VOD for stale stream ${client.streamId}:`, err.message);
                             });
                             // Everything that forwards this stream elsewhere must stop with it. This
-                            // path (tab closed, laptop lid shut) used to end only the room, so the
-                            // RobotStreamer passthrough and any ffmpeg restreams kept their
-                            // outbound connections open and the robot / platform stayed "live"
-                            // showing nothing.
+                            // path (tab closed, laptop lid shut) used to end only the room, so
+                            // ffmpeg restreams kept their outbound connections open and the
+                            // platform stayed "live" showing nothing.
                             this._stopForwarders(client.streamId);
                             webrtcSFU.closeRoom(`stream-${client.streamId}`);
                         } catch (err) {
@@ -1128,7 +1132,7 @@ class BroadcastServer extends EventEmitter {
             clearImmediate(room._viewerCountPending);
             room._viewerCountPending = null;
         }
-        const count = knownCount ?? this._watchingViewers(room);
+        const count = knownCount ?? this._watchingViewers(room, streamId);
         const msg = { type: 'viewer-count', count };
         if (room._lastViewerCount === count) {
             for (const missed of room._missedViewerCounts || []) {
@@ -1164,7 +1168,18 @@ class BroadcastServer extends EventEmitter {
 
     getViewerCount(streamId) {
         const room = this.rooms.get(streamId);
-        return room ? this._watchingViewers(room) : 0;
+        return room ? this._watchingViewers(room, streamId) : this._heldViewers(streamId);
+    }
+
+    /** A held player's watching changed (webrtc-sfu 'held-changed', 'held-released'): the room's count is sent again. */
+    _onHeldCountChanged({ roomId, role } = {}) {
+        const m = role === 'viewer' && /^stream-(\d+)$/.exec(String(roomId || ''));
+        if (m) this._queueViewerCount(Number(m[1]));
+    }
+
+    /** Players still watching over a media plane while Live restarts, whose pages have not taken their transports back yet. */
+    _heldViewers(streamId) {
+        try { return Number(webrtcSFU.heldViewers(`stream-${streamId}`)) || 0; } catch { return 0; }
     }
 
     /**
@@ -1175,14 +1190,18 @@ class BroadcastServer extends EventEmitter {
      * connected a transport look like four viewers for the 7 to 12 s they stayed (77 of 482 viewer set-ups in the week
      * to 2026-12-17).
      */
-    _watchingViewers(room) {
-        let n = 0;
+    _watchingViewers(room, streamId) {
+        let n = 0, onSfu = 0;
         for (const [, viewerWs] of room.viewers) {
             const client = this.clients.get(viewerWs);
             if (!client || !client._sfuViewerReadyAt) { n++; continue; }
-            if (this._sfuViewerWatching(client)) n++;
+            if (this._sfuViewerWatching(client)) { n++; onSfu++; }
         }
-        return n;
+        // After a restart on a media plane (docs/media-plane.md) the players held for their pages still watch: the count
+        // has them from the first moment, not 0 until each page is back. A page that joined but has not taken its
+        // transport back yet is one of them, so it is not counted twice: the larger of the sockets and held + watching.
+        const held = streamId == null ? 0 : this._heldViewers(streamId);
+        return held ? Math.max(n, held + onSfu) : n;
     }
 
     /**
@@ -2178,9 +2197,8 @@ class BroadcastServer extends EventEmitter {
         console.log(`[Broadcast] Notified pending viewers of SFU producers for stream ${streamId}`);
     }
 
-    /** Stop every outbound forwarder (RS passthrough, ffmpeg restreams, chat relays, AI bots) for a stream. */
+    /** Stop every outbound forwarder (ffmpeg restreams, chat relays, AI bots) for a stream. */
     _stopForwarders(streamId) {
-        try { require('../integrations/robotstreamer-service').stopForStream(streamId); } catch (err) { console.warn('[Broadcast] RS stop failed:', err.message); }
         try { require('./restream-manager').stopAllForStream(streamId); } catch (err) { console.warn('[Broadcast] restream stop failed:', err.message); }
         try { require('../integrations/chat-relay-service').stopForStream(streamId); } catch { /* non-critical */ }
         try { require('../integrations/ai-chatbot-service').stopForStream(streamId); } catch { /* non-critical */ }

@@ -14,11 +14,12 @@
  * Ask Chat to play a streamer's alert sound to their viewers (channel-wide, so it reaches every slot
  * plus the offline room). kind: 'donation' | 'goal'. Chat answers `played:false` (never an error) when
  * the channel has no sound; outside chat mode the event is dropped and logged by chat-delivery.js.
+ * key (optional): a caller that may send the same alert again (a retried delivery) names it, and Chat plays it once.
  */
-async function playAlertSound(streamerId, streamId, kind) {
+async function playAlertSound(streamerId, streamId, kind, { key } = {}) {
     try {
         // An `alert` event on Chat's typed ingress.
-        await require('../chat/chat-delivery').event({ kind: 'channel', id: streamerId }, { type: 'alert', streamerId: Number(streamerId), streamId: streamId ? Number(streamId) : null, kind: kind === 'goal' ? 'goal' : 'donation' });
+        await require('../chat/chat-delivery').event({ kind: 'channel', id: streamerId }, { type: 'alert', streamerId: Number(streamerId), streamId: streamId ? Number(streamId) : null, kind: kind === 'goal' ? 'goal' : 'donation' }, key ? { key } : undefined);
     } catch { /* non-critical */ }
 }
 

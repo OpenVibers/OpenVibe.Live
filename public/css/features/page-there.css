@@ -1,13 +1,9 @@
-/* "Your page there" (public/js/page-there.js): the kit's sheet, phone first. Every box keeps its height while you type
-   (the problems scroll inside theirs, the preview is a fixed window), so nothing below the text moves. The preview's
-   own colours are RobotStreamer's; everything else is theme tokens. */
+/* "Your page there" (public/js/page-there.js): the kit's sheet for Twitch, YouTube and Kick, phone first, in theme
+   tokens only. Every box keeps its height while you type, so nothing below the text moves. */
 .bc-ws-page-there { width: 100%; margin-top: 8px; }
 .pt-sheet { width: min(780px, 100vw); }
 .pt-sheet .ovk-sheet-body { display: grid; gap: 12px; }
 .pt-sheet .pt-close { width: var(--ovk-tap); height: var(--ovk-tap); font-size: 1.1rem; }
-.pt-sheet .ovk-seg--fill span { min-height: var(--ovk-tap); }
-.pt-tab-page, .pt-tab-rows { display: grid; gap: 12px; min-width: 0; }
-.pt-tab-page[hidden], .pt-tab-rows[hidden] { display: none; }
 .pt-field { display: grid; gap: 4px; min-width: 0; }
 .pt-field label { font-weight: 650; font-size: .9rem; }
 .pt-field .form-input { min-height: var(--ovk-tap); box-sizing: border-box; width: 100%; font-size: 1rem; }
@@ -17,53 +13,12 @@
 .pt-problem { margin: 0; min-height: 1.3em; color: var(--ovk-bad-text); font-size: .86rem; }
 .pt-count { margin: 0; font-size: .86rem; font-variant-numeric: tabular-nums; }
 .pt-count[data-over="1"] { color: var(--ovk-bad-text); font-weight: 700; }
-.pt-problems { list-style: none; margin: 0; padding: 6px 10px; height: 5.6em; overflow-y: auto; overscroll-behavior: contain; box-sizing: border-box;
-    border: 1px solid var(--ovk-line); border-radius: var(--ov-radius-1); background: var(--ovk-panel-2); font-size: .86rem; line-height: 1.4; }
-.pt-problems li { padding: 2px 0; color: var(--ovk-text); }
-.pt-problems .pt-fine { color: var(--ovk-ok-text); }
-.pt-where { font-weight: 700; color: var(--ovk-bad-text); }
-.pt-parts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.pt-parts .pt-hint { flex: 1 0 100%; }
-.pt-parts .ovk-btn { flex: 1 1 200px; }
-.pt-preview-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
-.pt-preview-head .ovk-seg--fill { width: auto; flex: 0 1 260px; }
-.pt-frame-wrap { position: relative; height: 300px; overflow: hidden; border-radius: var(--ov-radius-1); background: rgb(44, 44, 50); border: 1px solid var(--ovk-line); }
-.pt-frame { position: absolute; top: 0; left: 50%; translate: -50% 0; transform-origin: top center; border: 0; display: block; background: rgb(44, 44, 50); }
 .pt-foot { display: grid; gap: 6px; padding: 10px 16px calc(12px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--ovk-line); }
 .pt-status { margin: 0; min-height: 1.3em; font-size: .9rem; }
 .pt-status[data-kind="error"] { color: var(--ovk-bad-text); }
 .pt-status[data-kind="ok"] { color: var(--ovk-ok-text); }
 .pt-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .pt-actions .ovk-btn { flex: 1 1 140px; }
-.pt-back-note { min-height: 2.8em; }
-/* The button rows: one card a row, the drawn row under its fields. */
-.pt-rows { display: grid; gap: 12px; }
-.pt-row { display: grid; gap: 10px; margin: 0; padding: 10px 12px 12px; min-width: 0; border: 1px solid var(--ovk-line); border-radius: var(--ov-radius-2); background: var(--ovk-panel); }
-.pt-row legend { padding: 0 6px; font-weight: 700; }
-.pt-btn-edit { display: grid; gap: 4px; padding-bottom: 8px; border-bottom: 1px dashed var(--ovk-line); }
-.pt-btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.pt-btn-grid > .pt-field:first-child { grid-column: 1 / -1; }
-.pt-btn-edit > .ovk-btn { justify-self: start; }
-.pt-colour input[type="color"] { width: 100%; min-height: var(--ovk-tap); box-sizing: border-box; }
-@media (min-width: 700px) {
-    .pt-btn-grid { grid-template-columns: 1.2fr 1.2fr .8fr 1fr 1fr; }
-    .pt-btn-grid > .pt-field:first-child { grid-column: auto; }
-}
-/* A row as RobotStreamer draws it: its label, then the buttons in their colours, on its dark grey. */
-.pt-rs { padding: 10px; border-radius: var(--ov-radius-1); background: rgb(44, 44, 50); overflow: hidden; }
-.pt-rs-row-label { margin-bottom: 6px; color: rgba(247, 247, 247, .85); font-size: .85rem; font-weight: 600; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pt-rs-buttons { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; }
-.pt-rs-btn { display: inline-block; max-width: 140px; padding: 7px 12px; border-radius: 6px; font-size: .85rem; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.pt-rs-btn small { opacity: .8; }
-.pt-part-sheet .ovk-sheet-body { display: grid; gap: 12px; }
-/* A computer: the preview beside the text at RobotStreamer's own 709 px, in sight while you type. */
-@media (min-width: 1200px) {
-    .pt-sheet { width: min(1240px, 96vw); }
-    .pt-tab-page { grid-template-columns: minmax(0, 1fr) 731px; align-items: start; }
-    .pt-tab-page > .pt-field, .pt-tab-page > .pt-parts { grid-column: 1; }
-    .pt-tab-page > .pt-preview-head { grid-column: 2; grid-row: 1; }
-    .pt-tab-page > .pt-frame-wrap { grid-column: 2; grid-row: 2 / span 2; height: 470px; }
-}
 /* Twitch, YouTube, Kick (openSite): the fields that site has; Link again before typing; one quiet line at the end. */
 .pt-site-fields { display: grid; gap: 14px; min-width: 0; }
 .pt-field textarea.pt-plain { font-family: inherit; font-size: 1rem; }
@@ -79,8 +34,3 @@
 .pt-no-api:empty, .pt-site .pt-actions[hidden] { display: none; }
 .pt-site .form-input:disabled { opacity: .6; cursor: not-allowed; }
 @media (min-width: 1200px) { .pt-sheet.pt-site { width: min(680px, 96vw); } }
-/* What a press does (rs-presses.js): the switch row and the wait above the rows, a choice under each button. */
-.pt-presses .ovk-set-row { display: flex; align-items: center; gap: 12px; min-height: var(--ovk-tap); cursor: pointer; }
-.pt-does { display: grid; gap: 8px; }
-.pt-does-extra:empty { display: none; }
-@media (min-width: 700px) { .pt-does { grid-template-columns: 1fr 1fr; } }

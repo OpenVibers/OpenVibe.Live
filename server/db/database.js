@@ -272,6 +272,7 @@ async function getLiveStreams() {
                ms.slug AS managed_stream_slug, ms.id AS managed_stream_id,
                ms.stream_key AS managed_stream_key, ms.bot_attach AS managed_stream_bot_attach,
                ms.browser_mode, ms.streaming_method, (s.kept_unlisted OR COALESCE(ms.unlisted, false)) AS unlisted,
+               COALESCE(ms.chat_moments, false) AS chat_moments,
                EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id AND o.state = 'live') AS openre_live
         FROM streams s
         JOIN users u ON s.user_id = u.id
@@ -304,10 +305,10 @@ async function isStreamUnlisted(streamId) {
     return Boolean(await get(`SELECT 1 FROM streams s LEFT JOIN managed_streams ms ON ms.id = s.managed_stream_id WHERE s.id = ? AND (s.kept_unlisted OR COALESCE(${hiddenSlotSql('ms')}, false))`, [streamId]));
 }
 /**
- * Whether an address's slot (`ref`: a number or a name) opens this unlisted slot (`{ id, slug }`). A slot with a name
- * opens by that name only: its number counts up, so anyone could guess it (an unlisted slot is named in the write that
- * saves it, updateManagedStream). One with no name yet (made unlisted before that, and not saved since) has only its
- * number.
+ * Whether an address's slot (`ref`: a number or a name) opens this unlisted slot (`{ id, slug }`): its name only. Its
+ * number counts up, so anyone could guess it. Every unlisted slot has a name (the write that saves it names it,
+ * updateManagedStream; migration 0106 named those made unlisted before that); one that somehow has none opens by no
+ * address.
  * `byNumber`: the streamer's own read, which may use the number anyway.
  */
 function unlistedSlotOpens(slot, ref, { byNumber = false } = {}) {
@@ -315,23 +316,19 @@ function unlistedSlotOpens(slot, ref, { byNumber = false } = {}) {
     // No slot (a session kept unlisted when its slot was deleted, migration 0079): no address opens it, not even "null".
     if (!slot || slot.id == null || r === '') return false;
     const name = String(slot.slug || '').trim().toLowerCase();
-    return (name !== '' && r === name) || ((name === '' || byNumber) && r === String(slot.id));
+    return (name !== '' && r === name) || (byNumber && r === String(slot.id));
 }
-/** An unlisted slot with a name: its numbers (the slot's, its streams') open nothing of it. */
-const unlistedNamed = (slot) => String((slot && slot.slug) || '').trim() !== '';
 /**
  * A channel's live streams as its page shows them: an unlisted one only to somebody who came by its own address
- * (`slot`: its name, or its number while it has none; `stream`: the session a chat pop-out names, while its slot has
- * no name), or to the streamer's own tools (`all`). `owner`: the streamer's own read, where numbers open it too. A session
- * kept unlisted after its slot was deleted opens by its number to its streamer only, as a read by number does
- * (streaming/stream-gate.js).
+ * (`slot`: its name), or to the streamer's own tools (`all`). `owner`: the streamer's own read, where numbers open it
+ * too (the slot's, or `stream`: the session a chat pop-out names), as a read by number does (streaming/stream-gate.js).
  */
 async function getChannelLiveStreams(userId, { slot = null, stream = null, all: everything = false, owner = false } = {}) {
     return (await module.exports.getLiveStreamsByUserId(userId) || []).filter((s) => {
         if (!s.unlisted || everything) return true;
         const ms = { id: s.managed_stream_id, slug: s.managed_stream_slug };
         return unlistedSlotOpens(ms, slot, { byNumber: owner })
-            || (Number(stream) > 0 && Number(s.id) === Number(stream) && (owner || (!s.kept_unlisted && !unlistedNamed(ms))));
+            || (owner && Number(stream) > 0 && Number(s.id) === Number(stream));
     });
 }
 
@@ -455,7 +452,7 @@ async function getLiveStreamsByUserId(userId) {
  * Public playback discovery only: positively identify an ordinary, Live-owned session with actual media.
  * No positive cache, agent tickets here, or inheritance from the (different) VOD/clip visibility fields.
  * The offer's viewer address names a stream by its number only (streamId and role): never for one whose number does
- * not open it (streaming/stream-gate.js), a named unlisted slot's or a session kept unlisted after its slot went.
+ * not open it (streaming/stream-gate.js), an unlisted slot's (named or not) or a session kept unlisted after its slot went.
  */
 async function getPublicLocalPlaybackStreamIds(streamIds) {
     if (!streamIds.length) return [];
@@ -471,7 +468,7 @@ async function getPublicLocalPlaybackStreamIds(streamIds) {
           AND (s.managed_stream_id IS NULL OR (m.user_id = s.user_id AND m.kind = 'normal'
                AND m.ingest_authority = 'live' AND m.is_nsfw = 0))
           AND NOT COALESCE(s.kept_unlisted, false)
-          AND NOT (COALESCE(m.unlisted, false) AND btrim(COALESCE(m.slug, '')) <> '')
+          AND NOT COALESCE(m.unlisted, false)
           AND NOT EXISTS (SELECT 1 FROM agent_streams a WHERE a.managed_stream_id = s.managed_stream_id)
           AND NOT EXISTS (SELECT 1 FROM openre_sessions o WHERE o.stream_id = s.id)
     `, streamIds);
@@ -2402,7 +2399,7 @@ async function updateManagedStream(managedStreamId, userId, fields) {
         'default_vod_visibility', 'default_clip_visibility', 'slot_vod_recording_enabled', 'slot_clip_recording_enabled',
         'slot_clip_notify_enabled', 'slot_powerchat_relay', 'slot_powerchat_count_rs_views',
         'weather_zip', 'weather_detail', 'weather_show_location', 'mic_only_image',
-        'pip_source_msid', 'pip_defaults', 'content_labels', 'bot_attach', 'unlisted',
+        'pip_source_msid', 'pip_defaults', 'content_labels', 'bot_attach', 'unlisted', 'where_from', 'chat_moments', 'everybody_plays',
     ]);
     const updates = [];
     const params = [];
@@ -3556,141 +3553,6 @@ async function isStreamClipRecordingEnabled(stream) {
     return true;
 }
 
-// ── RobotStreamer integration helpers ───────────────────────
-
-async function getRobotStreamerIntegrationByUserId(userId) {
-    // A legacy account-level row (no slot binding). It applies to no stream any more:
-    // scripts/rs-integrations-to-slots.js moves these onto slots. Read only to report them.
-    return await get('SELECT * FROM robotstreamer_integrations WHERE user_id = ? AND managed_stream_id IS NULL', [userId]);
-}
-
-async function getRobotStreamerIntegrationBySlot(userId, managedStreamId) {
-    if (!managedStreamId) return null;
-    return await get('SELECT * FROM robotstreamer_integrations WHERE user_id = ? AND managed_stream_id = ?', [userId, managedStreamId]);
-}
-
-/**
- * The RobotStreamer sign-ins this person saved on their own slots (newest first), with each slot's
- * title. Account-level rows (no slot) and rows of a slot that is not theirs are left out. Rows carry
- * the token: callers never send them on as they are.
- */
-async function listRobotStreamerSignInsByUserId(userId) {
-    return await all(`SELECT r.*, m.title AS slot_title FROM robotstreamer_integrations r
-        JOIN managed_streams m ON m.id = r.managed_stream_id AND m.user_id = r.user_id
-        WHERE r.user_id = ? AND r.token IS NOT NULL AND r.token <> ''
-        ORDER BY r.updated_at DESC NULLS LAST, r.id DESC LIMIT 200`, [userId]);
-}
-
-// Users already warned about an unmigrated account-level row (once per process each).
-const _rsAccountRowWarned = new Set();
-
-/**
- * The RobotStreamer config a stream on this slot uses: the slot's own row, and nothing else.
- * No slot (a legacy session) or a slot without a row means no RobotStreamer. An account-level
- * row that has not been moved onto a slot yet is logged and skipped, never used: that fallback
- * sent every slot without its own row to the same robot.
- */
-async function getRobotStreamerIntegrationForStream(userId, managedStreamId) {
-    const row = managedStreamId ? await getRobotStreamerIntegrationBySlot(userId, managedStreamId) : null;
-    if (row) return row;
-    try {
-        if (!_rsAccountRowWarned.has(userId)) {
-            const legacy = await getRobotStreamerIntegrationByUserId(userId);
-            if (legacy) {
-                _rsAccountRowWarned.add(userId);
-                console.warn(`[RS] User ${userId} has an account-level RobotStreamer row (${legacy.id}) that applies to no stream; skipped. Bind it to a slot with scripts/rs-integrations-to-slots.js.`);
-            }
-        }
-    } catch { /* reporting only */ }
-    return null;
-}
-
-// After a passthrough ended (server/integrations/rs-signoff.js): when it ended (ms), until RobotStreamer shows the
-// robot offline, so a restart of Live looks again. Cleared only for that very end: a newer one stays.
-async function markRobotStreamerEnded(integrationId, atMs) {
-    await run('UPDATE robotstreamer_integrations SET passthrough_ended_at = ? WHERE id = ?', [atMs, integrationId]);
-}
-async function clearRobotStreamerEnded(integrationId, atMs) {
-    await run('UPDATE robotstreamer_integrations SET passthrough_ended_at = NULL WHERE id = ? AND passthrough_ended_at = ?', [integrationId, atMs]);
-}
-async function listRobotStreamerEndedSince(sinceMs) {
-    return await all(`SELECT id, user_id, robot_id, token, passthrough_ended_at FROM robotstreamer_integrations
-        WHERE passthrough_ended_at > ? AND token IS NOT NULL AND robot_id IS NOT NULL ORDER BY passthrough_ended_at`, [sinceMs]);
-}
-/** Does a live stream's slot send to this robot (its RobotStreamer row on)? */
-async function robotStreamerRobotWanted(robotId) {
-    return !!(await get(`SELECT 1 AS wanted FROM robotstreamer_integrations r JOIN streams s
-        ON s.user_id = r.user_id AND s.managed_stream_id = r.managed_stream_id AND s.is_live = 1
-        WHERE r.robot_id = ? AND r.enabled = 1 LIMIT 1`, [String(robotId)]));
-}
-
-async function deleteRobotStreamerIntegrationForSlot(userId, managedStreamId) {
-    if (!managedStreamId) return;
-    await run('DELETE FROM robotstreamer_integrations WHERE user_id = ? AND managed_stream_id = ?', [userId, managedStreamId]);
-}
-
-// Discovery is allowed to refresh addresses for the row it read, but never to insert a
-// deleted slot or replace a newer binding or operator preference.
-async function refreshRobotStreamerIntegrationIfCurrent(saved, fields) {
-    return await get(
-        `UPDATE robotstreamer_integrations SET owner_id = ?, owner_name = ?, stream_name = ?,
-            chat_url = ?, control_url = ?, rtc_sfu_url = ?, last_validated_at = ?, updated_at = ov_now()
-         WHERE id = ? AND user_id = ? AND managed_stream_id = ? AND token = ? AND robot_id = ?
-           AND enabled IS NOT DISTINCT FROM ? AND mirror_chat IS NOT DISTINCT FROM ?
-           AND updated_at IS NOT DISTINCT FROM ?
-         RETURNING *`,
-        [fields.owner_id, fields.owner_name, fields.stream_name, fields.chat_url, fields.control_url,
-            fields.rtc_sfu_url, fields.last_validated_at, saved.id, saved.user_id, saved.managed_stream_id,
-            saved.token, saved.robot_id, saved.enabled, saved.mirror_chat, saved.updated_at],
-    );
-}
-
-async function upsertRobotStreamerIntegration(userId, fields, managedStreamId = null) {
-    const allowed = new Set([
-        'enabled',
-        'mirror_chat',
-        'token',
-        'robot_id',
-        'owner_id',
-        'chat_url',
-        'control_url',
-        'rtc_sfu_url',
-        'stream_name',
-        'owner_name',
-        'last_validated_at',
-        'button_presses',
-    ]);
-    // RobotStreamer is configured per stream slot; account-level rows are no longer written.
-    const slotId = managedStreamId || null;
-    if (!slotId) throw new Error('RobotStreamer settings belong to a stream slot (managed_stream_id is required)');
-    const existing = await getRobotStreamerIntegrationBySlot(userId, slotId);
-    const filtered = Object.entries(fields || {}).filter(([key, val]) => allowed.has(key) && val !== undefined);
-
-    if (!filtered.length) return existing;
-
-    if (existing) {
-        const updates = [];
-        const params = [];
-        for (const [key, val] of filtered) {
-            updates.push(`${key} = ?`);
-            params.push(val);
-        }
-        updates.push('updated_at = ov_now()');
-        params.push(userId, slotId);
-        await run(`UPDATE robotstreamer_integrations SET ${updates.join(', ')} WHERE user_id = ? AND managed_stream_id IS NOT DISTINCT FROM ?`, params);
-    } else {
-        const keys = ['user_id', 'managed_stream_id', ...filtered.map(([key]) => key), 'updated_at'];
-        const placeholders = keys.map(() => '?').join(', ');
-        const params = [userId, slotId, ...filtered.map(([, val]) => val), new Date().toISOString()];
-        await run(
-            `INSERT INTO robotstreamer_integrations (${keys.join(', ')}) VALUES (${placeholders})`,
-            params,
-        );
-    }
-
-    return await getRobotStreamerIntegrationBySlot(userId, slotId);
-}
-
 // ── Restream Destination helpers ─────────────────────────────
 
 async function getRestreamDestinationsByUserId(userId) {
@@ -4821,6 +4683,27 @@ async function createMediaRequest({ streamer_id, stream_id, user_id, username, i
     );
 }
 
+// Admitting a viewer's request: their open requests are counted again under one advisory transaction lock per channel
+// and viewer, and the row is written in the same transaction, so two requests sent at once cannot both take the last
+// slot of the channel's per-viewer limit (both would count the same number before either row existed). A paid request
+// still being charged (status 'failed', charge_state 'charging') holds its slot too. A row joining the queue now
+// (status 'pending') gets the next position; within(id), if given, runs in the same transaction (a thrown error takes
+// the row back). → { id, value } | { full: true, count } | { duplicate: true } (migration 0097: the video is open already).
+async function admitMediaRequest(row, maxPerUser, within) {
+    return await getDb().tx(async () => {
+        await get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`live.media-queue:requester:${Number(row.streamer_id)}:${Number(row.user_id)}`]);
+        const open = await get(`SELECT COUNT(*) AS c FROM media_requests WHERE streamer_id = ? AND user_id = ?
+            AND (status IN ('pending', 'playing') OR charge_state = 'charging')`, [row.streamer_id, row.user_id]);
+        const count = Number(open?.c || 0);
+        if (count >= Number(maxPerUser)) return { full: true, count };
+        const queuePosition = (row.status || 'pending') === 'pending' ? (await getMediaRequestMaxQueuePosition(row.streamer_id)) + 1 : (row.queue_position ?? 0);
+        const r = await createMediaRequest({ ...row, queue_position: queuePosition });
+        if (!r || !r.changes || !r.lastInsertRowid) return { duplicate: true };
+        const id = Number(r.lastInsertRowid);
+        return { id, value: within ? await within(id) : undefined };
+    });
+}
+
 /** Drop a paid request whose charge was refused (nothing was taken); only while it is still 'charging'. */
 async function removeUnchargedMediaRequest(id) {
     return await run("DELETE FROM media_requests WHERE id = ? AND charge_state = 'charging'", [id]);
@@ -5647,7 +5530,7 @@ module.exports = {
     isValidManagedStreamSlug, isManagedStreamSlugTaken,
     ensureStreamerRoleOnFeed,
     // Streams (sessions)
-    getLiveStreams, getListedStreams, listedSql, hiddenSlotSql, agentHiddenSql, isSlotHidden, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedNamed, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
+    getLiveStreams, getListedStreams, listedSql, hiddenSlotSql, agentHiddenSql, isSlotHidden, isStreamUnlisted, getChannelLiveStreams, unlistedSlotOpens, unlistedSlotName, UNLISTED_WAIT, getRecentStreams, getStreamById, setStreamAiCategory, effectiveCategory, getStreamByUserId, getLiveStreamsByUserId, getPublicLocalPlaybackStreamIds, getBroadcastLiveStates, getStreamsByUserId, getStreamHistoryByManagedStream,
     recordDestinationPeak, getDestinationPeaks,
     getStreamTagUsage,
     createStream, noteStreamMedia, confirmOpenrePublication, lockManagedStreamPublication, isOpenreReservation, endStream, resolveStreamBroadcastId, streamBroadcastProof, verifiedBroadcastTiming, previewBroadcastProof, broadcastMergeWindowRows, broadcastMergeRowsByIds, broadcastMergeRowsBetween, getCurrentBroadcastAnnounceStream, getCurrentPublishedBroadcast, lockCurrentPublishedBroadcast, getCurrentSceneStream, getCurrentPublishedStyleBroadcast, getCurrentViewerDirectorStream, getViewerMilestoneStream, claimBroadcastAnnounce, markBroadcastResumeSent, clearBroadcastResumePending, saveBroadcastResumeCard, deferBroadcastResumeCard, refuseBroadcastResumeCard, pendingBroadcastResumeIds, onStreamLifecycle, endOtherLiveStreamsForSlot, updateViewerCount, updateAiViewerCount,
@@ -5669,11 +5552,6 @@ module.exports = {
     getChannelByUserId, getChannelsByUserIds, getPublicChannelByUserId, getChannelByUsername, isAiDerivationEnabled, isAiDerivationEnabledStrict, createChannel, updateChannel, ensureChannel, setUserBio,
     getChannelPointsConfig, setChannelPointsConfig,
     getChannelVodRecordingPolicyByUserId, resolveStreamRecordingMode, resolveStreamVodVisibility, resolveStreamClipVisibility, isStreamClipRecordingEnabled,
-    // RobotStreamer integration
-    getRobotStreamerIntegrationByUserId, upsertRobotStreamerIntegration,
-    getRobotStreamerIntegrationBySlot, getRobotStreamerIntegrationForStream, listRobotStreamerSignInsByUserId,
-    deleteRobotStreamerIntegrationForSlot, refreshRobotStreamerIntegrationIfCurrent,
-    markRobotStreamerEnded, clearRobotStreamerEnded, listRobotStreamerEndedSince, robotStreamerRobotWanted,
     // Restream destinations
     getRestreamDestinationsByUserId, getRestreamDestinationById,
     markRestreamDestinationFailure, clearRestreamDestinationCooldown, restreamDestinationCooldownMs,
@@ -5702,7 +5580,7 @@ module.exports = {
     upsertWatchTime, getWatchTime, getTotalWatchTime,
     // Media Requests
     getMediaRequestSettingsByUserId, upsertMediaRequestSettings,
-    createMediaRequest, removeUnchargedMediaRequest, getMediaRequestById, getMediaRequestByStreamerAndId,
+    createMediaRequest, admitMediaRequest, removeUnchargedMediaRequest, getMediaRequestById, getMediaRequestByStreamerAndId,
     getActiveMediaRequestByStreamer, getNextPendingMediaRequest,
     getPendingMediaRequestsByStreamer, getRecentMediaRequestsByStreamer,
     countPendingMediaRequestsForUser, getMediaRequestMaxQueuePosition,

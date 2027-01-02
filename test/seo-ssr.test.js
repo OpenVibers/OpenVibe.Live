@@ -47,6 +47,12 @@ const day = (n) => new Date(Date.UTC(2026, 8, 1 + n)).toISOString().replace('T',
 // Alice has 30 public VODs (100–129, newest first) and one private one.
 const VODS = [];
 for (let i = 0; i < 30; i++) VODS.push({ id: 100 + i, user_id: 3, title: `Build night ${100 + i}`, visibility: 'public', is_public: true, status: 'ready', duration_seconds: 3600 + i, created_at: day(30 - i) });
+// The channel's ordinary example clip has a synthetic source stream, with its independent display policy stubbed.
+const fixtureStream = 987654321;
+VODS[0].stream_id = fixtureStream;
+const streamPolicy = require('../server/media-proxy/hidden-streams');
+const realIsHidden = streamPolicy.isHidden;
+streamPolicy.isHidden = (id) => id === fixtureStream ? Promise.resolve(false) : realIsHidden(id);
 VODS.push({ id: 199, user_id: 3, title: 'SECRET VOD', visibility: 'private', is_public: false, status: 'ready', duration_seconds: 60, created_at: day(40) });
 // A stale Media username and a deleted account are never discovery channels; the Live id and account win.
 VODS.push({ id: 150, user_id: 3, username: 'alice-old', title: 'Older recording', visibility: 'public', is_public: true, status: 'ready', duration_seconds: 60, created_at: day(0) });
@@ -402,7 +408,7 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         let audience = 'public';
         media.rundownSourceAuthority = async (streamId, vodId) => (streamId === stream && vodId === 100 ? { exists: true, visibility: audience } : null);
         const moment = { vodId: 100, offset: 5, title: 'x', thumbnail: frame, userId: owner, freshUntil: Date.now() + 10 * 60_000 };
-        const layer = `<div class="hero-bg-layer active" style="background-image:linear-gradient(var(--hero-veil,rgba(0,0,0,0.5)),var(--hero-veil,rgba(0,0,0,0.5))),url(&quot;${frame}&quot;)"></div><div class="hero-bg-layer"></div>`;
+        const layer = `<div class="hero-bg-layer active" style="background-image:url(&quot;${frame}&quot;)"></div><div class="hero-bg-layer"></div>`;
         await db.setState('home_hero_moments', JSON.stringify({ moments: [moment] }));
         assert.ok(!('heroImage' in await pages._pageMeta('/')), 'the cached page never carries the frame');
         let home = (await get('/')).body;

@@ -13,7 +13,8 @@ const { gotoReady, localChromeArgs } = require('./chrome-ready');
 // opened, each within 3 px. A visit with nothing left folded measured nothing, and that says nothing: it is not still.
 function quiet(late, shifts) {
     const mine = shifts.filter(([name]) => late.includes(name));
-    return { still: late.length > 0 && mine.length === late.length && mine.every(([, d]) => Math.abs(d) <= 3), late, shifts: mine };
+    const measured = new Set(mine.map(([name]) => name));
+    return { still: late.length > 0 && measured.size === late.length && mine.every(([, d]) => Math.abs(d) <= 3), late, shifts: mine };
 }
 // The first walk, then a new visit and walk while it is not still, `tries` more at most.
 async function settled(first, again, tries = 2) {

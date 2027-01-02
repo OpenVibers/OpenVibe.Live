@@ -61,4 +61,20 @@ function sendDocument(res, relPath, urlPath) {
     return true;
 }
 
-module.exports = { sendDocument, finishHtml };
+/** Warm the versioned static home assets, fragments and first-paint CSS before accepting requests.
+ * Keep only the existing file/asset caches: no page data, account data, request, or generated HTML is cached here.
+ * Missing/unreadable files must not prevent the server from starting; the normal renderer can try again later.
+ */
+function warmHomeShell() {
+    try {
+        const doc = assets.document('index.html');
+        if (!doc) return false;
+        finishHtml(assets.renderRoute(doc.html, '/'), '/');
+        return true;
+    } catch (err) {
+        console.warn('[document] static home warmup skipped:', err.message);
+        return false;
+    }
+}
+
+module.exports = { sendDocument, finishHtml, warmHomeShell };

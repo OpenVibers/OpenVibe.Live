@@ -148,29 +148,6 @@ async function heroMedia(momentBatch) {
     return _shuffle(items.filter((it) => frontPageOk(it.title))).slice(0, 28);
 }
 
-// null is a confirmed absent credit. An unavailable read also withholds the name,
-// but callers must not treat an outage as evidence that the owner is gone.
-async function publicMomentOwner(vodId, signal) {
-    const id = Number(vodId);
-    if (!Number.isSafeInteger(id) || id <= 0) return null;
-    try {
-        // Live owns the broadcaster binding. Media confirms only the current audience
-        // of this exact finalized recording part, without serializing its details.
-        const binding = await db.get(`SELECT MIN(s.id) AS stream_id, MIN(s.user_id) AS user_id
-            FROM stream_history h JOIN streams s ON s.id = h.stream_id
-            WHERE h.kind = 'part' AND h.vod_id = ?
-            HAVING MIN(s.id) = MAX(s.id) AND COUNT(h.end_sec) = COUNT(*)`, [id]);
-        if (!binding) return undefined;
-        const proof = await media.rundownSourceAuthority(Number(binding.stream_id), id, { signal });
-        if (proof?.exists === false && proof.visibility === null) return null;
-        if (proof?.exists !== true) return undefined;
-        if (['private', 'link', 'people'].includes(proof.visibility)) return null;
-        if (proof.visibility !== 'public') return undefined;
-        const owner = Number(binding.user_id);
-        return Number.isSafeInteger(owner) && owner > 0 ? owner : undefined;
-    } catch { return undefined; }
-}
-
 /**
  * The stored AI picks that may be shown at this instant, read from the stored set at every call, never from a kept copy:
  * a moment the job confirmed (ai-moments-job.js stamps freshUntil: the freshness policy's deadline, 48 hours after its
@@ -210,6 +187,63 @@ async function heroMomentFrames({ now = Date.now() } = {}) {
     return moments.filter((_, i) => current[i]);
 }
 
+// The paste owner remains the authority on whether a linked picture belongs on Home.
+const HERO_PASTE_WAIT_MS = 1500;
+const _heroPasteReads = new Map();
+let _heroPasteSequence = 0;
+function heroPasteSlug(m) {
+    const valid = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(value);
+    const named = m.pasteSlug != null && m.pasteSlug !== '';
+    const explicit = named && valid(m.pasteSlug) ? m.pasteSlug : null;
+    if (named && !explicit) return null;
+    // Older picks can already carry Community's guarded screenshot address rather than a slug.
+    try {
+        const url = new URL(m.thumbnail);
+        if (url.origin === new URL(COMMUNITY_PUBLIC_URL).origin) {
+            const match = /^\/p\/([^/]+)\/screenshot\/?$/.exec(url.pathname);
+            if (match) {
+                let slug;
+                try { slug = decodeURIComponent(match[1]); } catch { return null; }
+                return valid(slug) && (!named || explicit === slug) ? slug : null;
+            }
+        }
+    } catch { /* not a Community address */ }
+    return named ? explicit : undefined;  // a locally selected frame, or an independent picture
+}
+async function currentHeroPastes(moments) {
+    const slugs = moments.map(heroPasteSlug);
+    const unique = [...new Set(slugs.filter(s => typeof s === 'string'))];
+    const reads = new Map(unique.map(slug => {
+        // Keep denials only while there are other asks to compare with. Two concurrent affirmative
+        // answers can both show their card; an earlier answer cannot undo a later refusal.
+        const state = _heroPasteReads.get(slug) || { pending: 0, deniedAt: 0 };
+        _heroPasteReads.set(slug, state);
+        state.pending++;
+        const seq = ++_heroPasteSequence;
+        // Bound the complete optional read, including a token refresh. An unavailable answer is not public proof.
+        const result = _boundedCounts([
+            Promise.resolve().then(() => require('../pastes-client').getPaste(slug, { timeoutMs: HERO_PASTE_WAIT_MS }))
+        ], HERO_PASTE_WAIT_MS).then(([p]) => {
+            const ok = !!p && p.slug === slug && lookups.isPublic(p)
+                && !p.hidden && !p.is_hidden && !p.deleted_at && !p.locked && !p.burn_after_read && !p.is_nsfw;
+            if (!ok) state.deniedAt = Math.max(state.deniedAt, seq);
+            return ok;
+        });
+        return [slug, { state, seq, result }];
+    }));
+    const allowed = new Set();
+    try {
+        const results = await Promise.all([...reads].map(async ([slug, read]) => [slug, await read.result]));
+        for (const [slug, ok] of results) {
+            const { state, seq } = reads.get(slug);
+            if (ok && state.deniedAt < seq) allowed.add(slug);
+        }
+        return moments.filter((_, i) => slugs[i] === undefined || allowed.has(slugs[i]));
+    } finally {
+        for (const [slug, { state }] of reads) if (--state.pending === 0) _heroPasteReads.delete(slug);
+    }
+}
+
 // Media's newest answer about each recording (vod id → { at, public }), `at` being when the ask that got it began. A Media
 // outage keeps showing a moment for at most HERO_PUBLIC_GRACE_MS after its last public answer, never longer: a recording
 // made private while Media cannot be asked still leaves the Home hero within 15 minutes. A recording never confirmed
@@ -231,7 +265,7 @@ async function heroShownMoments({ now = Date.now() } = {}) {
     const list = await module.exports.heroMomentFrames({ now });
     const ids = [...new Set(list.map((m) => Number(m.vodId)))];
     const signal = AbortSignal.timeout(3000);
-    const proofs = new Map(await Promise.all(ids.map(async (id) => [id, await publicMomentOwner(id, signal)])));
+    const proofs = await require('../media-proxy/recording-shown').momentOwners(ids, { signal });
     for (const [id, owner] of proofs) {
         if (!owner && owner !== null) continue;   // no answer: the last one stands
         const last = _heroAnswers.get(id);
@@ -240,7 +274,8 @@ async function heroShownMoments({ now = Date.now() } = {}) {
     for (const [id, last] of _heroAnswers) {
         if ((last.public && !proofs.has(id)) || now - last.at > HERO_PUBLIC_GRACE_MS) _heroAnswers.delete(id);
     }
-    return list.flatMap((m) => {
+    const current = await currentHeroPastes(list);
+    return current.flatMap((m) => {
         const owner = proofs.get(Number(m.vodId));
         const last = _heroAnswers.get(Number(m.vodId));
         // Shown only while Media's newest answer is public: a private one from a later ask wins over this ask's own.
@@ -285,7 +320,7 @@ function _withLiveMoments(payload, moments) {
     const live = new Map(moments.map((m) => [m.href, m]));
     const media = Array.isArray(payload.media)
         ? payload.media.filter((it) => !it || it.kind !== 'moment' || live.has(it.href))
-            .map((it) => (it && it.kind === 'moment' ? { ...it, expires_in: live.get(it.href).expires_in } : it))
+            .map((it) => (it && it.kind === 'moment' ? { ...it, ...momentCardOf(live.get(it.href)), expires_in: live.get(it.href).expires_in } : it))
         : payload.media;
     return { ...payload, media, moments };
 }

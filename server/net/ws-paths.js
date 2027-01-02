@@ -8,7 +8,7 @@
  * where control went, and neither answer costs a ban lookup. The vibe coding publisher socket answers the same way
  * since feeds moved to OpenVibe.Chat.
  */
-const SERVED = ['/ws/broadcast', '/ws/robotstreamer-publish'];
+const SERVED = ['/ws/broadcast'];
 const GONE = {
     '/ws/control': 'Robot control moved to OpenVibe.Bot: https://openvibe.bot',
     // Vibe coding feeds moved to OpenVibe.Chat (2026-10-24): a publisher posts to the feed's API there with its key.

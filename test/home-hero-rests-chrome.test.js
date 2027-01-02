@@ -43,9 +43,18 @@ const LOADER = `<script>window.ovAsked = []; window.ov = { load(name) {
     window.ovAsked.push(name);
     return new Promise((ok, no) => { const s = document.createElement('script'); s.src = '/js/' + { homeRest: 'home-rest.js' }[name]; s.onload = ok; s.onerror = no; document.head.append(s); });
 } };</script>`;
+// The site's stylesheets: a card's animation ends, nothing in the collage moves for ever.
+for (const f of ['style.css', 'home-fx.css', 'features/home.css']) {
+    const css = fs.readFileSync(path.join(root, 'public/css', f), 'utf8');
+    for (const rule of css.match(/\.hero-float(?![-\w])[^{}]*\{[^}]*\}/g) || []) assert.ok(!/animation[^;]*infinite/.test(rule), `${f}: a card of the collage drifts for ever: ${rule.slice(0, 120)}`);
+}
 const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>:root{color-scheme:dark;--bg-primary:#0d1017;--bg-secondary:#121621;--bg-tertiary:#1b2030;--bg-card:#151923;--border:#343947;--text-primary:#f0f2f6;--text-secondary:#c3c8d4;--text-muted:#8b93a6;--accent:#2dd4bf}body{margin:0;background:var(--bg-primary);color:var(--text-primary);font:15px "DejaVu Sans",system-ui}</style>
 <link rel="stylesheet" href="/css/style.css"><link rel="stylesheet" href="/css/features/home.css"><link rel="stylesheet" href="/css/home-fx.css">
+<style>/* The site's own cards come in and stand still since 2027-01-01 (checked below): the drift they had is this page's, a slow endless
+  animation for the rest to hold and wake. */
+  .hero-float { animation: heroFloatIn .9s var(--in-delay, 0s) forwards, heroFloat3d var(--dur, 14s) ease-in-out var(--delay, 0s) infinite alternate !important; }
+  @keyframes heroFloat3d { 0% { transform: translate3d(-4px, -9px, 0) rotate(var(--rot, -2deg)) scale(var(--depth-scale, 1)); } 50% { transform: translate3d(5px, 3px, 0) rotate(calc(var(--rot, -2deg) * 0.3)) scale(var(--depth-scale, 1)); } 100% { transform: translate3d(3px, 9px, 0) rotate(calc(var(--rot, -2deg) * -0.6)) scale(var(--depth-scale, 1)); } }</style>
 </head><body><section id="page-home" class="page active"><div class="container">
 <div class="hero" data-fx-viewport>
   <div class="hero-collage" id="hero-collage" aria-hidden="true"></div>

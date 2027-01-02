@@ -50,11 +50,12 @@ recording or a clip opens on openvibe.video (`/vod/<id>`, `/clip/<id>`), whose p
 
 ## What the walk found
 
-Two things Live's own bar lacks, at both widths. The walk lets only these two through, and only with the switch off.
-With the switch on the bar is Shared's timeline, and the walk demands both:
+Three things Live's own bar lacks, at both widths. The walk names all three. With the switch on, Shared's timeline
+closes the name and copy-link size gaps, but the track's touch-size gap remains:
 
 - Live's rewind bar has no name for a screen reader. Shared's bar is a slider named "Seek", and it says where it is.
 - Live's "Copy link to this moment" is 32 px on a touch screen (28 px with a mouse). Shared's is 44 px.
+- Live's rewind bar is 4 px tall (7 px on touch), and even its padded touch area is below 44 px. Shared's track is 28 px today and still needs a 44 px touch target.
 
 ## The shared row and bar (LIVE_SHARED_PLAYER)
 

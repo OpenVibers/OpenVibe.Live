@@ -59,6 +59,10 @@ require('../server/recap/recap').getRecap = async (id) => (Number(id) === 77 ? {
     stream: { id: 77, title: 'Build night', ended_at: '2026-12-01 20:00:00', duration_seconds: 3600 },
     write: { headline: 'Build night', summary: 'A table got built.', grade: 'A' },
 } : null);
+// The readers take the report with what it was read from (recap.storedRecap) and serve it only while it is still stored
+// so after their waits (recap.unchangedSince): this stand-in is never rewritten.
+require('../server/recap/recap').storedRecap = async (id) => { const report = await require('../server/recap/recap').getRecap(id); return report ? { id: Number(id), json: 'stand-in', report } : null; };
+require('../server/recap/recap').unchangedSince = async () => true;
 // The report is everyone's (its Rundown audience is Everyone and Media hides no part of it): a stranger may read its head.
 require('../server/recap/recap').shownToEveryone = async (id) => Number(id) === 77;
 

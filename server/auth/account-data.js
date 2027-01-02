@@ -88,7 +88,6 @@ const RETAIN_WHY = Object.freeze({
 // takes these in `exempt`). The rest of the table stays guarded.
 const EXEMPT_COLUMNS = Object.freeze({
     'linked_accounts.subject_id': 'the Network subject of the row\'s own user_id: deletion finds the user by it (liveUserOf) and deletes the row by user_id',
-    'robotstreamer_integrations.owner_id': 'RobotStreamer\'s own id for the robot owner (from its token), not an OpenVibe person; the row goes by user_id',
 });
 
 const q = (name) => `"${String(name).replace(/"/g, '""')}"`;

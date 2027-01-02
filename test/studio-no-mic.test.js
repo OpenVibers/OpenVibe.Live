@@ -1,7 +1,7 @@
 'use strict';
-// The studio tells the truth about the microphone (11-29, the owner live from his phone: "I can't hear TTS, and they
-// can't hear me on RobotStreamer"). His "irl" slot was "Camera Only": the phone captured no audio track, Live, its
-// restreams and RobotStreamer carried no sound, chat's TTS (which plays through the same audio) was silent, and the
+// The studio tells the truth about the microphone (11-29, the owner live from his phone heard no TTS, and viewers on
+// another site could not hear him). His "irl" slot was "Camera Only": the phone captured no audio track, Live and its
+// restreams carried no sound, chat's TTS (which plays through the same audio) was silent, and the
 // studio still showed "Mute" as if a microphone were on. A captured stream with no audio track now reads "No mic", flags
 // "No microphone: viewers hear nothing", and a tap says how to fix it instead of muting nothing.
 const assert = require('assert');
