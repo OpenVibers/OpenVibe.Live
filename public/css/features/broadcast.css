@@ -3781,6 +3781,42 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .rs-hold { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 0 0 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: .82rem; color: var(--text-primary); }
 .rs-hold-text { flex: 1 1 14em; min-width: 0; overflow-wrap: anywhere; }
 @media (pointer: coarse) { .rs-hold .btn { min-height: 44px; min-width: 44px; } }
+/* Always on (public/js/restream-always-on.js): one card under the places; our own switch, ticks and day buttons. */
+.rs-ao { margin: 14px 0 0; padding: 12px; border: 1px solid var(--border); border-radius: 10px; display: grid; gap: 8px; min-width: 0; font-size: .85rem; color: var(--text-primary); }
+.rs-ao h3 { margin: 0; font-size: .95rem; display: flex; align-items: center; gap: 6px; }
+.rs-ao h4 { margin: 6px 0 0; font-size: .8rem; color: var(--text-secondary, var(--text-muted)); }
+.rs-ao-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.rs-ao-lede, .rs-ao-empty, .rs-ao-now { margin: 0; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
+.rs-ao-now, .rs-ao-empty { display: flex; gap: 8px; align-items: flex-start; color: var(--text-primary); }
+.rs-ao-switch { position: relative; flex: 0 0 auto; width: 48px; height: 28px; padding: 0; border: 1px solid var(--border); border-radius: 14px; background: var(--bg-tertiary, var(--bg-hover)); cursor: pointer; }
+.rs-ao-knob { position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: var(--text-muted); transition: transform var(--ov-dur-fast, .15s) ease; }
+.rs-ao-switch[aria-checked="true"] { background: var(--accent); border-color: var(--accent); }
+.rs-ao-switch[aria-checked="true"] .rs-ao-knob { transform: translateX(20px); background: var(--on-accent, #fff); }
+.rs-ao-list, .rs-ao-places { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; min-width: 0; }
+.rs-ao-rec { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 4px; border: 1px solid var(--border); border-radius: 8px; }
+.rs-ao-rec.is-on { border-color: var(--accent); }
+.rs-ao-tick, .rs-ao-move, .rs-ao-day, .rs-ao-opt { display: inline-flex; align-items: center; justify-content: center; min-width: 32px; min-height: 32px; padding: 0 8px; border: 1px solid var(--border); border-radius: 8px; background: transparent; color: var(--text-primary); font: inherit; cursor: pointer; }
+.rs-ao-tick { border: 0; padding: 0; }
+.rs-ao-box { display: inline-grid; place-items: center; width: 22px; height: 22px; border: 2px solid var(--text-muted); border-radius: 6px; color: transparent; }
+.rs-ao-tick[aria-pressed="true"] .rs-ao-box { background: var(--accent); border-color: var(--accent); color: var(--on-accent, #fff); }
+.rs-ao-day[aria-pressed="true"], .rs-ao-opt[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent, #fff); font-weight: 600; }
+.rs-ao button:disabled { opacity: .45; cursor: default; }
+.rs-ao button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.rs-ao-pic { flex: 0 0 auto; display: grid; place-items: center; width: 64px; height: 36px; border-radius: 6px; overflow: hidden; background: var(--bg-secondary, var(--bg-tertiary)); color: var(--text-muted); }
+.rs-ao-pic img { width: 100%; height: 100%; object-fit: cover; }
+.rs-ao-txt { flex: 1 1 auto; min-width: 0; display: grid; overflow-wrap: anywhere; }
+.rs-ao-txt small, .rs-ao-places small { color: var(--text-muted); }
+.rs-ao-order, .rs-ao-span, .rs-ao-days, .rs-ao-opts, .rs-ao-save { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.rs-ao-when, .rs-ao-hour { display: grid; gap: 6px; min-width: 0; }
+.rs-ao-hour { padding: 6px 0; border-top: 1px solid var(--border); }
+.rs-ao-time { width: 8.5em; max-width: 100%; min-height: 32px; }
+.rs-ao-places li { display: flex; gap: 8px; align-items: flex-start; min-width: 0; }
+.rs-ao-places li > span { display: grid; min-width: 0; overflow-wrap: anywhere; }
+.rs-ao-places .is-on > [data-ov-icon] { color: var(--success-text, var(--accent)); }
+.rs-ao-places .is-off > [data-ov-icon] { color: var(--text-muted); }
+.rs-ao-add { justify-self: start; }
+.rs-ao-save { justify-content: flex-end; }
+@media (pointer: coarse) { .rs-ao-tick, .rs-ao-move, .rs-ao-day, .rs-ao-opt, .rs-ao-switch, .rs-ao .btn, .rs-ao-time { min-height: 44px; min-width: 44px; } .rs-ao-switch { width: 56px; } .rs-ao-knob { top: 11px; } .rs-ao-switch[aria-checked="true"] .rs-ao-knob { transform: translateX(28px); } }
 /* A place whose key comes from the connected account, or what that account could not do (OpenRestream stream_key_note). */
 .bc-ws-restream-keynote { margin: 6px 0 0; font-size: .78rem; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
 /* One chat and your accounts (public/js/broadcast-workspace.js _glOneDraw): one quiet line under the places until opened. */

@@ -422,7 +422,7 @@
         "/js/broadcast-media-setup.js",
         "/shared/ov-capture.js",
         "/js/broadcast-devices.js",
-        "/js/call.js", "/js/restream-issue.js", "/js/restream-where.js", "/js/restream-hold.js", "/js/obs-refused.js", "/js/broadcast-workspace.js", "/js/page-there.js", "/js/broadcast-events.js",
+        "/js/call.js", "/js/restream-issue.js", "/js/restream-where.js", "/js/restream-hold.js", "/js/restream-always-on.js", "/js/obs-refused.js", "/js/broadcast-workspace.js", "/js/page-there.js", "/js/broadcast-events.js",
         "/js/stream-health-events.js",
         "/js/broadcast.js",
         "/js/broadcast-cam-pip.js",

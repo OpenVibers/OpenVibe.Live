@@ -983,6 +983,24 @@ router.patch('/chat-places/:id', requireAuth, (req, res) => chatPlacesAnswer(req
 router.delete('/chat-places/:id', requireAuth, (req, res) => chatPlacesAnswer(req, res, (cp) => cp.remove(req.user.id, req.params.id)));
 router.post('/chat-places/:id/test', requireAuth, (req, res) => chatPlacesAnswer(req, res, (cp) => cp.test(req.user.id, req.params.id)));
 
+// ── /always-on — Always on (server/openre/always-on.js, LIVE_RERUNS): while the person is not live their slot plays
+// recordings they chose, marked Rerun. GET ?managed_stream_id=N → { always_on: null | view }; PUT { managed_stream_id,
+// on, recordings, hours, time_zone } → { always_on: view }. Their own slot only, never with an API token.
+const alwaysOnAnswer = async (req, res, run) => {
+    res.set('Cache-Control', 'private, no-store');
+    if (req.authSource === 'api_token') return res.status(403).json({ error: 'Change this on the Go live page while signed in.' });
+    const alwaysOn = require('../openre/always-on');
+    try {
+        res.json({ always_on: await run(alwaysOn) });
+    } catch (err) {
+        if (err instanceof alwaysOn.AlwaysOnError) return res.status(err.status).json({ error: err.message, code: err.code });
+        console.error(`[OpenRe.Stream] always on: a call failed for user ${req.user.id}: ${err.message}`);
+        res.status(500).json({ error: 'That did not work. Nothing changed. Try again soon.' });
+    }
+};
+router.get('/always-on', requireAuth, (req, res) => alwaysOnAnswer(req, res, (a) => a.read(req.user.id, slotOf(req.query.managed_stream_id))));
+router.put('/always-on', requireAuth, (req, res) => alwaysOnAnswer(req, res, (a) => a.save(req.user.id, slotOf(req.body && req.body.managed_stream_id), req.body || {})));
+
 // ── GET /oauth/:platform/start — begin authorization (opened in a popup)
 router.get('/oauth/:platform/start', requireAuth, async (req, res) => {
     const { platform } = req.params;
