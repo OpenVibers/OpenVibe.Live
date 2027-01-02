@@ -1,0 +1,38 @@
+/* Who came from where, after a stream (public/js/audience-recap.js): Go live's end screen and the dashboard's Where
+   from tab, and the last 30 days under it there (public/js/audience-days.js). Theme tokens only. */
+.ar-section { margin: 12px 0 18px; min-width: 0; }
+.ar-section[hidden] { display: none; }
+.ar-card {
+    padding: 12px 14px; border-radius: 14px; border: 1px solid var(--border); min-width: 0;
+    background: color-mix(in srgb, var(--bg-secondary) 78%, transparent); color: var(--text-primary);
+}
+.ar-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.ar-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+.ar-title { margin: 0; font-size: 0.92rem; font-weight: 800; }
+.ar-sub { font-size: 0.78rem; color: var(--text-muted); min-width: 0; overflow-wrap: anywhere; }
+.ar-top { margin: 8px 0 0; font-size: 0.92rem; font-weight: 600; overflow-wrap: anywhere; }
+.ar-places { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 10px; }
+.ar-place { display: grid; grid-template-columns: minmax(0, 7.5rem) minmax(0, 1fr); gap: 2px 10px; align-items: center; min-width: 0; }
+.ar-name { font-size: 0.9rem; overflow-wrap: anywhere; }
+.ar-bar { display: block; height: 8px; border-radius: 4px; background: color-mix(in srgb, var(--border) 70%, transparent); overflow: hidden; }
+.ar-fill { display: block; height: 100%; border-radius: 4px; background: var(--accent); }
+.ar-said, .ar-missing { grid-column: 1 / -1; font-size: 0.86rem; line-height: 1.4; color: var(--text-secondary); overflow-wrap: anywhere; }
+.ar-missing { color: var(--text-muted); }
+.ar-fine { margin: 10px 0 0; font-size: 0.78rem; color: var(--text-muted); }
+/* The last 30 days (public/js/audience-days.js): the week is 7 rows of 24 hours that share the row, so it fits 390 px. */
+.ad-part { margin-top: 14px; min-width: 0; }
+.ad-h { margin: 0 0 6px; font-size: 0.9rem; font-weight: 800; }
+.ad-tip { margin: 0 0 8px; font-size: 0.88rem; font-weight: 600; overflow-wrap: anywhere; }
+.ad-sub { margin: 8px 0 4px; font-size: 0.82rem; font-weight: 700; color: var(--text-secondary); }
+.ad-week { display: grid; grid-template-columns: 2.4rem repeat(24, minmax(0, 1fr)); gap: 2px; min-width: 0; }
+.ad-hours { grid-column: span 6; font-size: 0.72rem; color: var(--text-muted); }
+.ad-day { font-size: 0.76rem; color: var(--text-secondary); line-height: 16px; }
+.ad-cell { display: block; height: 16px; min-width: 0; border-radius: 3px; background: color-mix(in srgb, var(--accent) var(--ad-level, 15%), transparent); }
+.ad-cell.ad-none { background: transparent; border: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
+.ad-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.ad-row { display: grid; gap: 0 10px; min-width: 0; }
+@media (max-width: 520px) {
+    .ar-card { padding: 10px 12px; }
+    .ar-place { grid-template-columns: minmax(0, 6rem) minmax(0, 1fr); }
+    .ad-week { grid-template-columns: 2rem repeat(24, minmax(0, 1fr)); gap: 1px; }
+}

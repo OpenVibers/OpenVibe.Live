@@ -93,8 +93,13 @@ assert.ok(JSON.parse(read('public/features.json')).features.channel.deps.include
 assert.ok(/streamPip\?\.attach\(stream\)/.test(player), 'initPlayer must attach the overlay');
 assert.ok(/streamPip\?\.detach\(\)/.test(player),
     'destroyPlayer must detach it — the overlay owns a websocket and a transport of its own');
+// Its WebRTC session is the viewer it shares with the home card (ov-webrtc-viewer.js, 2027-01-01), loaded before it.
+assert.ok(playerJs.indexOf('/js/ov-webrtc-viewer.js') >= 0 && playerJs.indexOf('/js/ov-webrtc-viewer.js') < playerJs.indexOf('/js/stream-pip.js'),
+    'the player feature loads the shared viewer before stream-pip.js');
+assert.ok(/window\.ovWebrtcViewer\.open\(/.test(pip), 'the overlay watches through the shared viewer');
+const viewerJs = read('public/js/ov-webrtc-viewer.js');
 for (const msg of ['sfu-viewer-create-transport', 'sfu-viewer-consume', 'sfu-viewer-connect-transport', 'sfu-viewer-resume']) {
-    assert.ok(pip.includes(msg), `the overlay must speak ${msg} like any other viewer`);
+    assert.ok(viewerJs.includes(msg), `the overlay must speak ${msg} like any other viewer`);
 }
 console.log('OK H: overlay is a full independent viewer session, attached and detached with the player');
 

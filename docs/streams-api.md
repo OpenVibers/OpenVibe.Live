@@ -61,6 +61,11 @@ How a slot goes live depends on its `streaming_method`.
 
 `GET /mine` lists your streams, newest first. A live one has `is_live: true`, and its `id` is the stream's.
 
+RTMP takes H.264 video. When an app sends HEVC, AV1 or VP9, the connection is closed at once, and
+`GET /obs-refused` says why, for 10 minutes or until a stream of that slot runs: `{ refused: [{ managed_stream_id,
+title, words }] }` (`managed_stream_id` null for your account key), `words` being one plain sentence with the way to
+fix it. `GET /:streamId/rtmp-status` has the same `refused` words while it waits for your app. Only you see them.
+
 ## Ending a stream
 
 - `DELETE /:streamId` ends a live stream. The recording is finished and kept, following the slot's recording
