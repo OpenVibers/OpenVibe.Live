@@ -3118,3 +3118,8 @@ html[data-ov-motion=off] #page-channel :is(.ch-elsewhere-link,.ch-social-tile,.c
 .ch-rerun-chip, .ch-rerun-line { padding: 2px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-card); color: var(--text-primary); font-size: .75rem; line-height: 1.5; }
 .ch-rerun-chip { font-weight: 800; }
 .ch-rerun-line { color: var(--text-secondary); }
+/* The channel's answer is late: said on the page, which asks again by itself (app-channel.js, _channelAgainSoon). */
+.ch-away { position: sticky; top: calc(var(--nav-height, 64px) + 12px); z-index: 5; width: fit-content; max-width: min(520px, calc(100% - 32px)); margin: 12px auto; padding: 12px 18px; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px 16px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg-card); color: var(--text-primary); text-align: center; animation: ch-away-in .25s .35s ease-out backwards; }
+.ch-away p { margin: 0; min-width: 0; text-wrap: balance; }
+.ch-away .btn { min-height: 44px; }
+@keyframes ch-away-in { from { opacity: 0; transform: translateY(calc(-6px * var(--ov-move, 1))); } }
