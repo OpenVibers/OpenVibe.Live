@@ -76,12 +76,12 @@
     async function publish(sess) {
         const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
         const token = localStorage.getItem('token') || '';
-        const ws = new WebSocket(`${proto}://${window.location.host}/ws/broadcast?token=${encodeURIComponent(token)}&streamId=${sess.camStreamId}&role=broadcaster`);
+        const ws = new WebSocket(`${proto}://${window.location.host}/ws/broadcast?token=${encodeURIComponent(token)}&streamId=${sess.camStreamId}&role=broadcaster&page=${BC_PAGE_ID}`);
         sess.ws = ws;
         await new Promise((res, rej) => { ws.addEventListener('open', res, { once: true }); ws.addEventListener('error', () => rej(new Error('camera: socket failed')), { once: true }); });
-        ws.addEventListener('close', () => { if (!sess.closing) retry(sess); });
+        ws.addEventListener('close', (ev) => { if (!sess.closing && ev.code !== 4010 && ev.code !== 4011) retry(sess); });
         const send = (m) => ws.readyState === 1 && ws.send(JSON.stringify(m));
-        const mod = await loadRobotStreamerMediasoup();
+        const mod = await loadStudioMediasoup();
         const Device = mod.Device || mod.default?.Device;
         const device = new Device();
         send({ type: 'sfu-get-capabilities' });

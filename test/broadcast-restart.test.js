@@ -108,7 +108,7 @@ function scoped(fixtures, body) {
         db: { async setState(key) { order.push('flush-start:' + key); startedFlush(); await heldFlush; order.push('flush-done'); } },
         require: (name) => ({
             './ai/transcribe': { killActive() {} }, './ai/timeline-job': { stopAll() {} }, './ai/media-analysis': { killActive() {} },
-            './integrations/rs-passthrough-relay': { stopAll() {} }, './utils/jobs': { stopAll() {} },
+            './utils/jobs': { stopAll() {} },
             './events/stream-events': { stop() {} }, './streaming/live-events': { closeAll() {} },
         })[name] || {},
     };

@@ -135,8 +135,8 @@ function _warnUndeclared(key, message) {
 // Streamers choose, per stream slot and per restream destination, which chat is
 // merged into their PowerChat overlay (Broadcast page → slot settings / destination
 // editor). Everything defaults to ON; a missing row/column means "relay".
-// Slot switch: covers the slot's native chat, its RobotStreamer mirror and every
-// restream-destination relay attached to it. `streamId` may be null (offline channel
+// Slot switch: covers the slot's native chat and every restream-destination relay
+// attached to it. `streamId` may be null (offline channel
 // chat) → allowed.
 async function slotRelayEnabled(streamId) {
     if (!streamId) return true;
@@ -165,12 +165,13 @@ async function channelRelayEnabled(channelUserId, streamId) {
     } catch { return true; }
 }
 
-// Destination switch: the Twitch/Kick/YouTube relay bridge for one restream destination.
-async function destRelayEnabled(destId) {
+// Destination switch: the Twitch/Kick/YouTube relay bridge for one restream destination of this person (the switch
+// the Restream tab saved: on OpenRestream its ref row, server/openre/destinations.js ownOf).
+async function destRelayEnabled(destId, userId = null) {
     if (!destId) return true;
     try {
-        const d = await db.get('SELECT powerchat_relay FROM restream_destinations WHERE id = ?', [destId]);
-        return !d || d.powerchat_relay !== 0;
+        const d = await require('../openre/destinations').ownOf(userId, destId);
+        return !d || Number(d.powerchat_relay) !== 0;
     } catch { return true; }
 }
 
@@ -450,9 +451,8 @@ async function sendViewCount(streamerUserId, count) {
 
 // The count pushed to PowerChat is the TOTAL audience of a live stream: OpenVibe
 // viewers + each restream platform's viewers (Twitch/Kick/YouTube, from the restream
-// manager's cache) + RobotStreamer viewers. Streamers can exclude any restream
-// destination (powerchat_count_views) or the slot's RS viewers
-// (slot_powerchat_count_rs_views) in the Broadcast page — those still show on
+// manager's cache). Streamers can exclude any restream destination
+// (powerchat_count_views) in the Broadcast page — those still show on
 // OpenVibe, they just don't count toward the PowerChat chip.
 async function totalViewersForStream(s) {
     // PowerChat's receiver takes one unlabeled number, so keep it without AI viewers until it can show the AI
@@ -464,19 +464,11 @@ async function totalViewersForStream(s) {
         const ext = await restreamManager.getExternalViewerCountsForUser(s.user_id, slotId);
         for (const b of ext.breakdown || []) {
             if (!b.count) continue;
-            const d = b.destId ? await db.get('SELECT powerchat_count_views FROM restream_destinations WHERE id = ?', [b.destId]) : null;
-            if (d && d.powerchat_count_views === 0) continue;
+            const d = b.destId ? await require('../openre/destinations').ownOf(s.user_id, b.destId) : null;
+            if (d && Number(d.powerchat_count_views) === 0) continue;
             total += b.count;
         }
     } catch { /* restream manager unavailable — OpenVibe count only */ }
-    try {
-        const ms = slotId ? await db.get('SELECT slot_powerchat_count_rs_views FROM managed_streams WHERE id = ?', [slotId]) : null;
-        if (!ms || ms.slot_powerchat_count_rs_views !== 0) {
-            const rs = require('./robotstreamer-service');
-            const rsActive = rs.chatBridges?.has(s.id) || rs._activePublish?.has(s.id);
-            if (rsActive) total += rs.getRsViewerCount(s.user_id, slotId) || 0;
-        }
-    } catch { /* */ }
     return total;
 }
 

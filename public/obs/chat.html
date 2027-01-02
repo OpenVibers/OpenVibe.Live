@@ -83,7 +83,6 @@ body.no-shadow .msg { text-shadow: none; }
 .relay-twitch  { color: #b98bff; }
 .relay-kick    { color: #7dff45; }
 .relay-youtube { color: #ff6b6b; }
-.relay-rs      { color: #7dd3fc; }
 /* Roles */
 .chat-badge-admin    { color: #f5c46a; }
 .chat-badge-mod      { color: #63e29a; }
@@ -352,20 +351,18 @@ body.no-shadow .msg { text-shadow: none; }
     }
 
     // ── Platform detection ─────────────────────────────────────
-    const PLATFORM_RE = /^\[(Twitch|Kick|YouTube|RS)\]\s*/;
+    const PLATFORM_RE = /^\[(Twitch|Kick|YouTube)\]\s*/;
     // Match the on-page chat's relay name colors (PLATFORM_NAME_COLORS in chat.js).
     const PLATFORM_COLORS = {
         Twitch:  '#9146ff',
         Kick:    '#53fc18',
         YouTube: '#ff0000',
-        RS:      '#7dd3fc',
     };
-    // Relay platform: icon badge (replaces the old "[Twitch]/[RS]" text prefix).
+    // Relay platform: icon badge (replaces the old "[Twitch]/[Kick]" text prefix).
     const RELAY_BADGE = {
         twitch:  { icon: 'fa-brands fa-twitch',  label: 'Twitch' },
         kick:    { icon: 'fa-solid fa-bolt',     label: 'Kick' },
         youtube: { icon: 'fa-brands fa-youtube', label: 'YouTube' },
-        rs:      { icon: 'fa-solid fa-robot',    label: 'RobotStreamer' },
     };
     function relayBadgeHTML(platform) {
         const p = (platform || '').toLowerCase();
@@ -540,7 +537,6 @@ body.no-shadow .msg { text-shadow: none; }
     // ── Render message ─────────────────────────────────────────
     // One-time "connected" flags + noise suppression for the overlay.
     let _openvibeConnectedShown = false;
-    let _rsConnectedShown = false;
     function _showConnected(text) {
         const el = document.createElement('div');
         el.className = 'msg system';
@@ -549,21 +545,12 @@ body.no-shadow .msg { text-shadow: none; }
     }
     // Join/welcome/help/funbits chatter we don't want cluttering an OBS overlay.
     const OV_JOIN_RE = /you joined (the |stream )?chat|welcome[, ].*use \/help|^welcome\b.*\/help|chatting as |^connected to chat|anti-slur nudge|^heads up:/i;
-    const RS_NOISE_RE = /use \/help|joined the owners chatroom|tts price is|funbits|^welcome\b/i;
 
     function addMessage(msg, fromHistory) {
         const _rawText = String(msg.message || msg.text || '');
-        const _rawName = String(msg.username || msg.displayName || '');
-        const _isRs = /^\s*\[RS/i.test(_rawName) || /^\s*\[RS/i.test(_rawText);
 
         // Suppress noisy OpenVibe.Live join/system lines (a clean "connected" shows on open).
         if (msg.type === 'system' && OV_JOIN_RE.test(_rawText)) return;
-
-        // RobotStreamer relayed noise: suppress; announce RS connection once on first RS msg.
-        if (_isRs) {
-            if (!_rsConnectedShown) { _rsConnectedShown = true; _showConnected('Connected to RobotStreamer chat successfully'); }
-            if (RS_NOISE_RE.test(_rawText)) return;
-        }
 
         if (isGlobalOverlay && msg.type === 'system') {
             return;

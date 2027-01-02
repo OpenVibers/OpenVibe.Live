@@ -1189,6 +1189,13 @@ function logout() {
     document.cookie = 'ov_token=;Max-Age=0;path=/';
     localStorage.removeItem('token');
     localStorage.removeItem('ov_token');
+    // Chat's copies of the rooms (chat.js 'ovchat:v1:<who>:<room>'), a moderator's held lines among them, go too:
+    // the next person at this browser could read them in devtools. Read again from Chat after sign-in.
+    try {
+        const keys = [];
+        for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (k && k.startsWith('ovchat:v1:')) keys.push(k); }
+        keys.forEach((k) => localStorage.removeItem(k));
+    } catch { /* storage refused: nothing kept to clear */ }
     currentUser = null;
     onAuthChange();
     if (typeof destroyCall === 'function') destroyCall();
@@ -1394,6 +1401,18 @@ function handleLinkClick(event, urlPath, replace = false) {
     navigate(urlPath, replace);
     return false;
 }
+
+// Shared rows can appear on any page, before or after its feature loads. Let their
+// own drag handler cancel a click first; normal same-site links use Live's router.
+function appRowLinkClick(e) {
+    if (e.defaultPrevented) return;
+    const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a || !a.closest('.ov-app-row') || (a.target && a.target !== '_self') || a.hasAttribute('download')) return;
+    const href = a.getAttribute('href');
+    if (!/^\/(?![/\\])/.test(href)) return;
+    handleLinkClick(e, href);
+}
+document.addEventListener('click', appRowLinkClick);
 
 // Go Live nav button — always visible. Logged in → the broadcast workspace;
 // logged out → prompt to sign up ("begin your streaming journey").

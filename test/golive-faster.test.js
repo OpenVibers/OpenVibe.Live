@@ -37,11 +37,11 @@ const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
     const bjs = read('public/js/broadcast.js');
     const produce = bjs.slice(bjs.indexOf("const capsWait = _waitForSfuMessage(streamId, 'sfu-capabilities');"), bjs.indexOf('const transportMsg = await transportWait;'));
     assert.ok(produce.length > 0, 'the produce path asks for both');
-    const order = ['const capsWait', 'const transportWait', "type: 'sfu-get-capabilities'", "type: 'sfu-create-transport'", 'await loadRobotStreamerMediasoup()', 'await capsWait'].map((x) => produce.indexOf(x));
+    const order = ['const capsWait', 'const transportWait', "type: 'sfu-get-capabilities'", "type: 'sfu-create-transport'", 'await loadStudioMediasoup()', 'await capsWait'].map((x) => produce.indexOf(x));
     assert.ok(order.every((x, i) => x >= 0 && (i === 0 || x > order[i - 1])), `the waits first, then both asks, then the library, then the answers (${order})`);
     assert.ok(!/await _waitForSfuMessage\(streamId, 'sfu-capabilities'\)/.test(bjs), 'no one-after-another capabilities wait is left');
     const ws = read('public/js/broadcast-workspace.js');
-    assert.ok(/async function _glPreviewStart\(key\) \{[\s\S]{0,500}loadRobotStreamerMediasoup\(\)/.test(ws), 'the Go Live page loads the media library while the preview runs');
+    assert.ok(/async function _glPreviewStart\(key\) \{[\s\S]{0,500}loadStudioMediasoup\(\)/.test(ws), 'the Go Live page loads the media library while the preview runs');
 
     // ── Every step marked; one ready line ──
     for (const step of ['signal', 'sfu', 'transport', 'produce']) assert.ok(bjs.includes(`_goLiveMarkOnce('${step}', streamId)`), `the ${step} step is marked`);

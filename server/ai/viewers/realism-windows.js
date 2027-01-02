@@ -10,8 +10,8 @@
  *
  * Input schema (Real Chat rows):
  *   - Eligible human viewer lines: message_type absent/chat, a native sender (user_id/anon_id/username) on a native
- *     or known human relay platform (source_platform null/empty, twitch, kick, youtube/yt, rs/robotstreamer, cam,
- *     openvibe), with no AI/bot/assistant provenance and no hidden/deleted/expired/filtered/moderation flags.
+ *     or known human relay platform (source_platform null/empty, twitch, kick, youtube/yt, cam, openvibe, and rs:
+ *     the token older relayed lines carry), with no AI/bot/assistant provenance and no hidden/deleted/expired/filtered/moderation flags.
  *   - Verified AI viewer lines: message_type absent/chat, explicit AI/bot provenance (is_ai, is_ai_viewer, isBot,
  *     is_bot, fromAi, frame.is_ai, source_platform/origin/kind 'ai', metadata.bot/bot_id/source ambient|clone) and
  *     not a Vibe assistant reply, with no explicit human/native provenance. Producer provenance separates a Vibe
@@ -67,11 +67,11 @@ const BOUNDS = {
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
 const WHITESPACE = /\s+/g;
 
-const HUMAN_PLATFORMS = new Set(['twitch', 'kick', 'youtube', 'yt', 'rs', 'robotstreamer', 'cam', 'openvibe', 'live', 'native', 'web', 'site']);
+const HUMAN_PLATFORMS = new Set(['twitch', 'kick', 'youtube', 'yt', 'rs', 'cam', 'openvibe', 'live', 'native', 'web', 'site']);
 const HUMAN_TOKENS = new Set(['human', 'chat', 'viewer', 'user', 'native', 'openvibe', 'live', 'web', 'site']);
 const AI_TOKENS = new Set(['ai', 'bot', 'ai viewer', 'ai-viewer', 'ai_viewer', 'viewer-bot', 'viewer_bot', 'ai-bot', 'ai_bot']);
 const ASSISTANT_SOURCES = new Set(['vibe-voice', 'vibe', 'vibe-assistant', 'vibe_assistant', 'assistant']);
-const RELAY_PLATFORMS_SOURCE = 'twitch|kick|youtube|yt|robotstreamer|rs|cam|openvibe|live|native|web|site';
+const RELAY_PLATFORMS_SOURCE = 'twitch|kick|youtube|yt|rs|cam|openvibe|live|native|web|site';
 const RELAY_PREFIX_AT_USERNAME = new RegExp(`^(?:\\[\\s*(?:${RELAY_PLATFORMS_SOURCE})\\s*\\]|(?:${RELAY_PLATFORMS_SOURCE})\\s*:)\\s*(.+)$`, 'i');
 const RELAY_LEADING_BRACKET = /^\s*\[\s*[A-Za-z][A-Za-z0-9 _-]{0,24}\s*\]\s*(?:@?[A-Za-z0-9_][A-Za-z0-9_.-]*\s*:\s*)?/i;
 const RELAY_LEADING_COLON = new RegExp(`^\\s*(?:${RELAY_PLATFORMS_SOURCE})\\s*:(?=\\S)\\s*`, 'i');

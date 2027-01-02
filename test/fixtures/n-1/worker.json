@@ -1,7 +1,7 @@
 {
  "service": "live",
- "release": "aff4cd47da54f6688e74804d66561bbed66241e4",
- "recorded_at": "2026-12-05T20:17:37.676Z",
+ "release": "1a208d5fca73fa29529fe15cfa6d5f8ed2fdff71",
+ "recorded_at": "2027-01-01T13:13:58.495Z",
  "note": "N-1 fixture: written by `npm run n-1:record`, replayed by test/n-1.test.js",
  "engine": "postgresql",
  "migrations": [
@@ -188,6 +188,242 @@
   {
    "name": "0046_drop_ccbill_settings.sql",
    "sha256": "6f1747e3d1384fef88ebe4a3a9bc3ef88c5473f3321a485ce8de36951647fc45"
+  },
+  {
+   "name": "0047_slot_visibility_follows_account.sql",
+   "sha256": "5f004ff7eeae88e24dc6ed7fc2e452c36ec1728a48751f9b238bfb024f26faff"
+  },
+  {
+   "name": "0048_restream_places.sql",
+   "sha256": "7a3af535062e8bb41bfa9106b6c0f59ed677dfb0d2ef3ed7a53150af6e25da6b"
+  },
+  {
+   "name": "0049_auto_title.sql",
+   "sha256": "4b463949bdb5a52ea4a055bd715330d8c35ce7027eba387bcd5335aedee2334d"
+  },
+  {
+   "name": "0050_slot_bot_attach.sql",
+   "sha256": "8dd8172e2c961a6df1a95b4c77228ce3f13967262f8c8ea95b183daa7e798b77"
+  },
+  {
+   "name": "0051_rundown_pictures_from_frames.sql",
+   "sha256": "90cf71cdec6af2415eb707fcd5e716053eb6046c3ead9c2b3d35d00c176cb245"
+  },
+  {
+   "name": "0052_stream_destination_peaks.sql",
+   "sha256": "a2d0f97c6c3ea032f087889ae0fc171341d797d4211340a6ebb119968e3ea002"
+  },
+  {
+   "name": "0053_auto_title_v2.sql",
+   "sha256": "0596eac62d46a200873bc784bd2aea7dcd861d05c94cdc27e20081f86e84ece3"
+  },
+  {
+   "name": "0054_auto_title_v2_hourly_attempts.sql",
+   "sha256": "a77479f6003b745a6a7b07dfd39f560da796d46b1d61ce3706eb8e20a7d79723"
+  },
+  {
+   "name": "0055_caption_publish_retry.sql",
+   "sha256": "74a064fc10ca95ec233b73f6d381cc58a21ecb492f24f7ca5c5c1e8d6875a086"
+  },
+  {
+   "name": "0056_stream_dataset_eligibility.sql",
+   "sha256": "d2e7a8cd215efa0fdf6967f125354556e5fc2b358cea52b0d708da0c6f059f53"
+  },
+  {
+   "name": "0057_rundown_topic_summary_takes.sql",
+   "sha256": "2d0161d5446d3a288ce0fee0dde5d24c1e06aad2e1e0254292962e30ad5b5822"
+  },
+  {
+   "name": "0058_stream_media_seen.sql",
+   "sha256": "d5daedf72ef85aecb4e495eff4103a3256a9e027c3011c9a29c05fb9aa7cd017"
+  },
+  {
+   "name": "0061_ai_clone_staff_audit.sql",
+   "sha256": "e56f224b72c57e6e51d3b32bb1e93097b78ef2ac5dd7778d9f0fef6957421d2e"
+  },
+  {
+   "name": "0062_broadcast_device_state.sql",
+   "sha256": "9de224eb667d72739f1315158943f3fb93cff77b37da8e4cff3342f2463f3446"
+  },
+  {
+   "name": "0063_ai_viewer_counts.sql",
+   "sha256": "c9d280df05904c2c7f26d36188188dad5f3637ac89f936cae702149a0d2f1025"
+  },
+  {
+   "name": "0064_restream_live_status.sql",
+   "sha256": "46c24575789e0a648214bca04b1b7ae8f39ed848f0d6bbc27fec62b02d674321"
+  },
+  {
+   "name": "0065_restream_destination_revision.sql",
+   "sha256": "4e5d5f10427f7dd0fcd4023dd14cd12e044bda6bd1742f85c0298a3413b4884a"
+  },
+  {
+   "name": "0066_platform_connection_generation.sql",
+   "sha256": "4025e7af66591d024956c5f6bf0da3372e10d02ad509ec1ee279152ef10692a3"
+  },
+  {
+   "name": "0067_clip_generation_proof.sql",
+   "sha256": "e12b50bea1b5d7f36bd79048fc7959b7168140fb823604bbbe039e414be6923d"
+  },
+  {
+   "name": "0068_vod_generation_proof.sql",
+   "sha256": "9f1f18da8c5a74ef11c480d67b05338f42e6fbac2eab3772708264ff1363efb4"
+  },
+  {
+   "name": "0069_streams_broadcast_id.sql",
+   "sha256": "7e1e2da8c2f9e0a7518af56591947c0b967d80637ccea749257c65434a02b5e9"
+  },
+  {
+   "name": "0070_streams_broadcast_flags.sql",
+   "sha256": "7df530eb2cb4440236c46f05e5aee63bab928e5c6f11bf749fa5d1c9f86dca63"
+  },
+  {
+   "name": "0071_streams_broadcast_resume_card.sql",
+   "sha256": "804ac6871d700fa14f897910ec560b74a467a0c4d18ac7ba8f3203cd59995aca"
+  },
+  {
+   "name": "0072_streams_broadcast_resume_card_state.sql",
+   "sha256": "1fbb7a16d0c943395cff0a762f0a7c892f9be4b87120e700cd05192e5c69e23f"
+  },
+  {
+   "name": "0073_stream_openre_reservations.sql",
+   "sha256": "691e1f332108558904b3534d65bb7c4e52c105364738f03afabd3c5adcc72f7b"
+  },
+  {
+   "name": "0074_agent_ocr_privacy_generation.sql",
+   "sha256": "d0a7995115948b67b527ec09c9b024ecadd8f0977a029e95386e834ff3917a04"
+  },
+  {
+   "name": "0075_rundown_ai_jobs.sql",
+   "sha256": "fafdfcaef1461619e84b55c7998722542e964ba679a658274890d7ce674d1792"
+  },
+  {
+   "name": "0076_sub_price_five_dollars.sql",
+   "sha256": "f932b468e45dd4330ccb3191e5936b080b9fd94e5fb2bf806fbea3107cb0d34b"
+  },
+  {
+   "name": "0077_rundown_topic_coverage_unknown.sql",
+   "sha256": "923f2d3d50609635117d246e53a01c044a834c41581c2ea00c3ea2493068533e"
+  },
+  {
+   "name": "0078_unlisted_streams.sql",
+   "sha256": "93a29c2105bed62b41807574b1e5c1ba515ac1ef23d644be35fe5a6bd81eeb61"
+  },
+  {
+   "name": "0079_unlisted_stream_kept.sql",
+   "sha256": "2ee80936379d2221e4afe4137b44893a195f4ca5b58c3f6b0282c3c73319d663"
+  },
+  {
+   "name": "0081_deleted_hidden_slot_sessions_kept.sql",
+   "sha256": "c375f6af922a890f17b96912497a96583aaa891bdb2de666bfbd00183106523d"
+  },
+  {
+   "name": "0082_stream_key_set_at.sql",
+   "sha256": "02836374dd1b64e142c9e7a037246cf4f17772ccb7278845b5fb5702337cc85f"
+  },
+  {
+   "name": "0083_rundown_picture_identity.sql",
+   "sha256": "84fc1c61d3cb57b4a078363d8e6b0c03ff1f2cd785feadcc57a6c2de1704e94b"
+  },
+  {
+   "name": "0084_rundown_picture_charges_backfill.sql",
+   "sha256": "e72ddca3bf697ed83c06830e8b2d805dc206e5fcf4721b8ea6c5efb731bd622e"
+  },
+  {
+   "name": "0085_channel_ai_config_vision_unset.sql",
+   "sha256": "2e1b8b2af78d0501fdb2933547f4d44484d12243db8097c75b512ab32c2be28b"
+  },
+  {
+   "name": "0086_ai_usage_run_holds.sql",
+   "sha256": "2d72d429fb69438bf1711f67ee9729e26c70179abca33a8884b10aa6ab25b500"
+  },
+  {
+   "name": "0087_transcript_flag_reason.sql",
+   "sha256": "13fc880c281be5b2a43969484aa8b8c1f3a6fa3505826a31ff316b7b1ef4d615"
+  },
+  {
+   "name": "0088_ai_overview_review.sql",
+   "sha256": "ec6d3e22b9dabe4f0953fa1b803688010aee11e9cd8f80e7c02c657c5f5f81df"
+  },
+  {
+   "name": "0089_rundown_ai_jobs_episodes.sql",
+   "sha256": "2945e0b0a5e6a2cf9a9acc45578869c49a76179a1117a914a9268cee749105b0"
+  },
+  {
+   "name": "0090_stream_media_seen_copied.sql",
+   "sha256": "1a6a02712414a22039773d1e6c7ee743709506efd58acd1b6404adbd85a50898"
+  },
+  {
+   "name": "0091_ai_usage_service_tier.sql",
+   "sha256": "07784d3c37b4cb488088f7b23ebd9ebf381eab3c9bb6f57ae54ac96749453b67"
+  },
+  {
+   "name": "0092_streams_broadcast_global_card.sql",
+   "sha256": "f7034113ad08579ad074a6a05dcc99f726be3df98e87b084fc98d98d822fc8c5"
+  },
+  {
+   "name": "0093_rundown_view_refs.sql",
+   "sha256": "01045095690cb1b3de881aad684e81e9966acfb9b8f724a5460cb521ea2ef524"
+  },
+  {
+   "name": "0094_stream_memories_source.sql",
+   "sha256": "688981f4c42c87e9f692887be50ed6105128c5f2e538f84f3c1328cf502f935e"
+  },
+  {
+   "name": "0095_channels_ai_derivation_generation.sql",
+   "sha256": "e92a9bc000ce2f21ed17f4b86848818791553456896d270f38430b4b96cfc917"
+  },
+  {
+   "name": "0096_erase_deleted_reminders.sql",
+   "sha256": "ad40abfc57413d6dcd088e4a0e2556b822eb939dae81bb1452a0e8030307228b"
+  },
+  {
+   "name": "0097_media_requests_one_active_url.sql",
+   "sha256": "6381803a3aa967919c66cf82eb53fd54b1b2bd68a920ef9631808a9e6c1a5acf"
+  },
+  {
+   "name": "0098_page_elsewhere_versions.sql",
+   "sha256": "0b91543aa9eea5d487d7a02846a44c39c07977b9e4f1d825763032c9a3de4bb4"
+  },
+  {
+   "name": "0099_rs_button_presses.sql",
+   "sha256": "ee7040e595353c8d4799e9bc41249df1a7a4d5a900d8844c25c4491385fc7572"
+  },
+  {
+   "name": "0100_restream_keep_title.sql",
+   "sha256": "8da3d08d471541b57d76d91365fbebd3b2c4ca1d0f120bc6abb9ef50aaeef063"
+  },
+  {
+   "name": "0101_sandbox_worker_checkins.sql",
+   "sha256": "aad7e2754127a4bba8e7526547ff7e6e7ceda918d4da6a578740793261a4ef27"
+  },
+  {
+   "name": "0102_wipe_request_and_checkin_integrity.sql",
+   "sha256": "0fbd63c5e439a7e40c9a4277da6c5e33cf10107220b0a120891a791b7fee667b"
+  },
+  {
+   "name": "0103_worker_binding_and_wipe_receipt.sql",
+   "sha256": "15d7e12e97b5e983454b01a8f963319c0c5da9c05479b480d435b8a7d09d288f"
+  },
+  {
+   "name": "0104_sandbox_checkin_commit_order.sql",
+   "sha256": "831cb17fd9eb7c85b246ea5c6bde492fefe5def7cab9369bf5c1a316fa0fc7dc"
+  },
+  {
+   "name": "0105_rs_passthrough_ended.sql",
+   "sha256": "38e3749c4cb8ee28aabb70b2e3b925ea1ee7588980933681c749129250eb1bda"
+  },
+  {
+   "name": "0106_robotstreamer_keys_emptied.sql",
+   "sha256": "29f9ed17a0630af03235140b061511fc72a812703902619770e84c36fb9da68d"
+  },
+  {
+   "name": "0107_unlisted_slots_named.sql",
+   "sha256": "5b7da63fea1abe87468b1aa8083e150aeb44094640c4fd306eb51d603ebacd9c"
+  },
+  {
+   "name": "0108_restream_by.sql",
+   "sha256": "a17c5cc3e64abc7b335227c611da395f2f19f347cd5cf4dcddbdbcd64937f469"
   }
  ],
  "statements": []

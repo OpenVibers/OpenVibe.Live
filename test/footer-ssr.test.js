@@ -56,7 +56,7 @@ for (const [p, want] of [['/', 'full'], ['/@goosely', 'full'], ['/vods', 'full']
     assert.strictEqual(f.variant, footerLive.variantFor(p, require('openvibe-shared/footer')), `${p}: the variant the browser picks`);
     everySiteOnce(f, p);
     for (const h of ['Watch', 'Create', 'For AI agents &amp; developers']) assert.ok(f.el.includes(`<h2>${h}</h2>`), `${p}: Live's ${h} column`);
-    for (const own of ['/broadcast', '/llms.txt', '/tos', '/privacy', '/dmca', '/updates']) assert.ok(f.hrefs.includes(own), `${p}: links ${own}`);
+    for (const own of ['/broadcast', '/llms.txt', '/terms', '/privacy', '/dmca', '/updates']) assert.ok(f.hrefs.includes(own), `${p}: links ${own}`);
     assert.ok(!/openvibe\.live\/(?:tos|privacy|dmca)/.test(f.el), `${p}: legal links are this site's own, the same on every host`);
 }
 // A query or a hash does not change the variant.

@@ -1,6 +1,6 @@
 /* Where a live stream is watched, on a tap (owner, 2026-10-26: "tapping it should show the different viewer counts across
    all platforms … and includes natural openvibe viewers too"). The server lists the places, OpenVibe first, then
-   RobotStreamer and each restream platform (server/streaming/viewer-places.js); this draws them in a small panel by the
+   each restream platform (server/streaming/viewer-places.js); this draws them in a small panel by the
    count that was tapped. Used by the channel player's count (app-channel.js) and the phone live studio's
    (broadcast-studio.js). A place with count null is live there without a number (YouTube without an API key).
 
@@ -16,7 +16,6 @@
     const LOOK = {
         openvibe: { mark: true },
         ai: { icon: 'fa-solid fa-robot', color: '#a78bfa' },
-        robotstreamer: { icon: 'fa-solid fa-robot', color: '#4fc3f7' },
         twitch: { icon: 'fa-brands fa-twitch', color: '#a970ff' },
         kick: { icon: 'fa-brands fa-kickstarter-k', color: '#53fc18' },
         youtube: { icon: 'fa-brands fa-youtube', color: '#ff4e45' },

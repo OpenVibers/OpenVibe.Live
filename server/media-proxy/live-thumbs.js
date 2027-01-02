@@ -241,8 +241,12 @@ function generateWebrtcThumbnail(streamId, opts = {}) {
     });
 }
 
-/** Grab one frame from a JSMPEG stream by tapping the relay WebSocket. */
-function generateJSMPEGThumbnail(streamId, videoPort) {
+/**
+ * Grab one frame from a JSMPEG stream by tapping the relay WebSocket at its key's path, as a recording reader does: the
+ * relay lets this straight loopback reader in for a stream whose viewers need the slot's name (jsmpeg-relay.js
+ * viewerRefused), so an unlisted stream's card keeps its live picture for the streamer and staff who still see it.
+ */
+function generateJSMPEGThumbnail(streamId, videoPort, streamKey) {
     return new Promise(async (resolve) => {
         if (!await shouldRefreshLiveThumbnail(streamId, LIVE_THUMB_MIN_INTERVAL_MS)) return resolve(await getCurrentLiveThumbnailUrl(streamId));
         const jobKey = `jsmpeg:${streamId}`;
@@ -252,7 +256,7 @@ function generateJSMPEGThumbnail(streamId, videoPort) {
         const filename = `stream-${streamId}-${Date.now()}.jpg`;
         const outPath = path.join(THUMB_DIR, filename);
         let ws;
-        try { ws = new WebSocket(`ws://127.0.0.1:${videoPort}`); } catch { activeLiveThumbnailJobs.delete(jobKey); return resolve(null); }
+        try { ws = new WebSocket(`ws://127.0.0.1:${videoPort}/${streamKey || ''}`); } catch { activeLiveThumbnailJobs.delete(jobKey); return resolve(null); }
         ws.binaryType = 'arraybuffer';
         const chunks = [];
         let totalBytes = 0;

@@ -64,7 +64,7 @@ async function grab(stream) {
         const relay = require('./jsmpeg-relay');
         const info = stream.stream_key ? relay.getChannelInfo(stream.stream_key) : null;
         if (!info || !info.videoPort) return null;
-        return await liveThumbs.generateJSMPEGThumbnail(stream.id, info.videoPort);
+        return await liveThumbs.generateJSMPEGThumbnail(stream.id, info.videoPort, stream.stream_key);
     }
     const grabbed = await liveThumbs.generateWebrtcThumbnail(stream.id, { minAgeMs: PICTURE_INTERVAL_MS }).catch(() => null);
     if (grabbed) return grabbed;
