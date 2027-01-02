@@ -288,6 +288,12 @@
         "aivCloneChatter"
       ]
     },
+    "raid": {
+      "_comment": "Raid (server/raid/routes.js, LIVE_RAID): the streamer's sheet beside End stream and the viewers' bar on the channel page, loaded only when one is used.",
+      "css": ["/css/features/raid.css"],
+      "js": ["/js/raid.js"],
+      "stubs": ["openRaidSheet", "raidWatch"]
+    },
     "botEmbed": {
       "js": [
         "/js/bot-embed.js"

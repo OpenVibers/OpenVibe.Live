@@ -73,6 +73,8 @@ async function _wsLoadManagedStreams() {
         _wsState.managedStreams = data.managed_streams || [];
         _wsState.chatMomentsOffered = !!data.chat_moments_offered;   // the server's switch for "Clip when chats jump"
         _wsState.pollsOffered = !!data.everybody_plays_offered;   // the server's switch for "Ask everybody" (LIVE_POLLS)
+        _wsState.raidOffered = !!data.raid_offered;   // the server's switch for Raid (LIVE_RAID): beside Stop Stream and End
+        { const raid = document.getElementById('bc-btn-raid'); if (raid) raid.style.display = _wsState.raidOffered ? '' : 'none'; }
         // The account's recording visibility (Dashboard, Recordings), which a slot with none of its own follows.
         const c = (ch && (ch.channel || ch)) || {};
         _wsState.channel = c;

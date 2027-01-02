@@ -5380,6 +5380,7 @@ function startStreamStatusPoll(stream) {
             // Check if current stream is still live
             const current = liveStreams.find(s => s.id === currentStreamId);
             if (current) _renderChStreamAi(current.ai_overview, current.ai_overview_short);
+            if (current && data.raids && data.raids[current.id] && typeof raidWatch === 'function') raidWatch(current.id);   // LIVE_RAID: loads its bar
             const restreamLinks = data.restream_links || null;
             const extViewers = data.external_viewers || null;
             if (!current && liveStreams.length > 0) {

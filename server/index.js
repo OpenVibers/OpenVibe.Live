@@ -987,6 +987,7 @@ app.get('/embed/:username', require('./streaming/channel-embed').page);
 app.get(['/@:username/popout', '/@:username/:slot/popout'], require('./streaming/channel-embed').popout);
 app.use('/api/cam', require('./cam/routes'));                // the cam button: a viewer takes a still of a live stream
 app.use('/api/polls', require('./polls/routes').router);   // Everybody plays: one poll from every chat (LIVE_POLLS, off)
+app.use('/api/raid', require('./raid/routes').router);   // Raid: take everybody to the next stream (LIVE_RAID, off)
 app.use('/api/comments', commentRoutes);
 // Step 8's operator view: why each kind is (not) advertised, behind the admin guard.
 require('./streaming/capabilities').mountAdminCapabilities(app, {
