@@ -4734,7 +4734,7 @@ async function getRecentMediaRequestsByStreamer(streamerId, limit = 15) {
 }
 
 async function countPendingMediaRequestsForUser(streamerId, userId) {
-    const row = await get(`SELECT COUNT(*) AS c FROM media_requests WHERE streamer_id = ? AND user_id = ? AND status IN ('pending', 'playing')`, [streamerId, userId]);
+    const row = await get(`SELECT COUNT(*) AS c FROM media_requests WHERE streamer_id = ? AND user_id = ? AND (status IN ('pending', 'playing') OR charge_state = 'charging')`, [streamerId, userId]);
     return row?.c || 0;
 }
 
