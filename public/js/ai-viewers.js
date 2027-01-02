@@ -574,10 +574,30 @@
     };
 
     // ── Broadcast workspace: compact per-slot section ──────────
+    const _slotDraws = new WeakMap();
     window.aivRenderSlotSection = async function aivRenderSlotSection(container, managedStreamId) {
         if (!container) return;
+        const draw = {};
+        _slotDraws.set(container, draw);
+        const drawnFor = whoAmI();
+        const current = () => _slotDraws.get(container) === draw && whoAmI() === drawnFor;
         try {
-            const d = await api('/ai-viewers/config');
+            let d;
+            // Only paint a read made after the outstanding writes settled. A newer write or slot draw
+            // can supersede both a successful and a failed read while it is in flight.
+            for (;;) {
+                await writesDone();
+                if (!current()) return;
+                const sent = _writesSent;
+                try { d = await api('/ai-viewers/config'); }
+                catch (e) {
+                    if (!current()) return;
+                    if (_writesOut || sent !== _writesSent) continue;
+                    throw e;
+                }
+                if (!current()) return;
+                if (!_writesOut && sent === _writesSent) break;
+            }
             _cfg = _cfg || d;
             const s = d.settings || {}, st = d.status || {}, c = d.config || {};
             const slotOn = !(s.slots && s.slots[String(managedStreamId)] === false);
@@ -603,7 +623,7 @@
                     <a class="btn btn-small btn-outline" href="/dashboard#chatai" onclick="if(typeof navigate==='function'){event.preventDefault();navigate('/dashboard');(window.ov?ov.route('/dashboard'):Promise.resolve()).then(()=>{const b=document.querySelector('#dash-tabs .ch-tab[data-dtab=chatai]'); if(b) b.click();});}"><i class="fa-solid fa-sliders"></i> All settings, roster &amp; activity feed</a>
                 </div>
                 <div class="muted" style="font-size:0.78rem;margin-top:6px">Mods can type <code>/ai pause</code>, <code>/ai resume</code>, <code>/ai mute name</code> in chat. The bots always answer you when you address chat or say a viewer's name.</div>`;
-        } catch (e) { container.innerHTML = `<span class="muted">AI viewers unavailable: ${esc(e.message)}</span>`; }
+        } catch (e) { if (current()) container.innerHTML = `<span class="muted">AI viewers unavailable: ${esc(e.message)}</span>`; }
     };
     window.aivSetSlot = function aivSetSlot(msId, on) { aivSet('slots', { [String(msId)]: !!on }); };
     // Route teardown needs a way to stop these: the log and status polls (5s and 10s) used to
