@@ -259,6 +259,7 @@
             // not the move rather than a broken player.
             console.warn('[PiP] openvibe-shared/ov-float.js is not loaded');
             o.geom = o.geom || defaultsOf(o.pip);
+            el.classList.add('is-static');
             container.appendChild(el);
         }
         wireMuteKey(o);
@@ -335,6 +336,20 @@
             } else popWindow(o);
             return;
         }
+        if (what === 'mute') {
+            o.mutedTouched = true;   // the viewer's own sound choice: a later Go Live default must not override it
+            const v = o.el.querySelector('.ov-pip-video');
+            const muted = !v.muted;
+            v.muted = muted;
+            if (o.listening) o.listenMuted = muted;
+            if (!muted) v.play().catch(() => {});
+            muteButton(o.el.querySelector('[data-act="mute"]'), muted, o.pip.title || 'Picture-in-picture');
+            if (o.float) {
+                o.float.set({ muted }, { save: true });
+                o.geom = o.float.geom();
+            } else o.geom.muted = muted;   // the static picture still has its own sound; no float geometry to save
+            return;
+        }
         if (!o.float) return;
         if (what === 'tuck') o.float.tuck();
         else if (what === 'reset') {
@@ -351,17 +366,6 @@
             saveGeom(o);
         }
         else if (what === 'float') { o.float.toggleMode(); }
-        else if (what === 'mute') {
-            o.mutedTouched = true;   // the viewer's own sound choice: a later Go Live default must not override it
-            const v = o.el.querySelector('.ov-pip-video');
-            const muted = !v.muted;
-            v.muted = muted;
-            if (o.listening) o.listenMuted = muted;
-            if (!muted) v.play().catch(() => {});
-            muteButton(o.el.querySelector('[data-act="mute"]'), muted, o.pip.title || 'Picture-in-picture');
-            o.float.set({ muted }, { save: true });
-            o.geom = o.float.geom();
-        }
     }
 
     /** True while this PIP's fallback pop-out window (below) is open: its session is stepped aside. */

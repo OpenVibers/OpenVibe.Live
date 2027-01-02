@@ -234,6 +234,19 @@ html[data-ov-motion="off"] .ov-pip-dot { animation: none; }
 @container ovpip (width < 48px) {
     .ov-pip .ov-pip-actions { display: none; }
 }
+/* The no-float fallback cannot resize or tuck. Keep just Mute in a small static box whenever a full
+   44 px target fits (e.g. 100×56 on a 200 px player): no padding or dead resize corner competing for it. */
+@container ovpip (width >= 44px) and (height >= 44px) and ((width < 48px) or (height < 55px)) {
+    .ov-pip.is-static .ov-pip-bar,
+    .ov-pip.is-static:not([data-state="live"]):not(:hover):not(.is-active):not(:focus-within) .ov-pip-bar {
+        inset: 0; padding: 0; justify-content: center; background: none;
+        opacity: 1; translate: 0 0; pointer-events: none;
+    }
+    .ov-pip.is-static .ov-pip-actions { display: flex; padding: 0; border: 0; }
+    .ov-pip.is-static .ov-pip-actions button:not([data-act="mute"]), .ov-pip.is-static .ov-pip-resize { display: none; }
+    .ov-pip.is-static .ov-pip-actions [data-act="mute"] { width: 44px; height: 44px; pointer-events: auto; transform: none; }
+    .ov-pip.is-static .ov-pip-actions [data-act="mute"]:focus-visible { outline: 2px solid #fff; outline-offset: -3px; }
+}
 /* The same from 141 px, where the buttons are 36 px (40 px to a finger) and sit lower: an ultra-wide source's box
    shorter than the button plus the 28 px (30 px) resize corner, plus that 1 px, would put Tuck's centre under that
    corner (a 264.5x58.5 box with the mouse, round on dfc3c3ed). */
