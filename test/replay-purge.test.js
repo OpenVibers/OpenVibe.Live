@@ -143,6 +143,32 @@ async function check(name, fn) {
         assert.ok((await aiRow(102)) && (await views('vod', 102)) === 1, 'an untouched VOD keeps its rows');
     });
 
+    await check('"older than" counts only what Media took: a refused delete or change is reported as failed, not done', async () => {
+        const { listVods, listClips, deleteClip, updateVod, updateClip } = media;
+        const old = { user_id: 3, channel_user_id: 3, visibility: 'public', is_public: 1, status: 'ready', created_at: '2020-01-01 00:00:00' };
+        const clips = { 210: { ...old, id: 210, title: 'refused' }, 211: { ...old, id: 211, title: 'goes' } };
+        const sent = [];
+        try {
+            media.listVods = async () => ({ vods: [VODS[104]] });
+            media.listClips = async () => ({ clips: Object.values(clips) });
+            media.getClip = async (id) => { const c = clips[Number(id)] || CLIPS[Number(id)]; if (!c) throw missing('Clip'); return { ...c }; };
+            media.deleteClip = async (id) => { sent.push(`deleteClip:${id}`); if (Number(id) === 210) throw new media.MediaApiError('timeout', 504, {}); delete clips[Number(id)]; };
+            media.updateVod = async (id) => { sent.push(`updateVod:${id}`); throw new media.MediaApiError('busy', 409, { error: 'busy' }); };
+            media.updateClip = async (id) => { sent.push(`updateClip:${id}`); throw new media.MediaApiError('busy', 409, { error: 'busy' }); };
+            const del = await call('POST', '/api/vods/bulk-delete-old', 3, { olderThanDays: 1 });
+            assert.strictEqual(del.status, 200);
+            assert.deepStrictEqual([del.json.deleted, del.json.failed], [{ vods: 0, clips: 1 }, { vods: 1, clips: 1 }], JSON.stringify(del.json));
+            assert.ok(VODS[104] && clips[210] && !clips[211], 'Media kept 104 and 210, took 211');
+            assert.ok(!hidden.includes('vod:104') && !hidden.includes('clip:210') && hidden.includes('clip:211'), 'only the clip that went is purged');
+            const vis = await call('POST', '/api/vods/bulk-delete-old', 3, { olderThanDays: 1, action: 'private' });
+            assert.deepStrictEqual([vis.json.updated, vis.json.failed], [{ vods: 0, clips: 0 }, { vods: 1, clips: 1 }], JSON.stringify(vis.json));
+            assert.deepStrictEqual(sent, ['deleteClip:210', 'deleteClip:211', 'updateVod:104', 'updateClip:210']);
+        } finally {
+            Object.assign(media, { listVods, listClips, deleteClip, updateVod, updateClip });
+            media.getClip = async (id) => { const c = CLIPS[Number(id)]; if (!c) throw missing('Clip'); return { ...c }; };
+        }
+    });
+
     await check('deleting a clip drops its AI state (and pending chat announce) and views', async () => {
         const r = await call('DELETE', '/api/clips/200', 3);
         assert.strictEqual(r.status, 200);

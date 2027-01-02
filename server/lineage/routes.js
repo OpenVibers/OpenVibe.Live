@@ -10,6 +10,8 @@
  *
  * Every well-formed request is answered 200 with a lineage.resolution@1, resolved or unresolved
  * (a conflict, a display name alone, Media down); a malformed one is 400 lineage.invalid_request.
+ *
+ *   GET  /internal/lineage/streams/:id/recording-visibility   who may see the stream's recording (./recording-visibility.js)
  */
 const express = require('express');
 const { http } = require('openvibe-contracts');
@@ -35,5 +37,12 @@ async function answer(req, res, raw, flat) {
 
 router.get('/resolve', async (req, res) => await answer(req, res, req.query, true));
 router.post('/resolve', express.json({ limit: '16kb' }), async (req, res) => await answer(req, res, req.body, false));
+
+// Who may see this stream's recording, also when it was not recorded (OpenVibe.Community#851): 'public', 'unlisted',
+// 'private', or 'unknown' when there is no such stream or the read failed (./recording-visibility.js). Same guard.
+router.get('/streams/:id/recording-visibility', async (req, res) => {
+    const out = await require('./recording-visibility').forStream(req.params.id);
+    res.set('Cache-Control', 'no-store').status(out.reason === 'bad_id' ? 400 : 200).json(out);
+});
 
 module.exports = router;

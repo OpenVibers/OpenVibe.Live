@@ -226,8 +226,14 @@ async function aiPasteShown(p, meta) {
     return await shownNow.streamShown(sid);
 }
 
+async function recapPictureNow(userId, vodId) {
+    const got = await hiddenStreams.forUser(userId).catch(() => null);
+    const p = got && got.complete && got.pictures ? got.pictures.get(Number(vodId)) : null;
+    return p && p.audience === 'public' ? media.publicUrl(p.url) || null : null;
+}
+
 async function recapItem(r) {
-    const j = parseJson(r.json);
+    let j = parseJson(r.json);
     if (!j || !j.write || !j.stream) return null;
     // The write-up and its frame come from the stream's recording: shown while all of it is public.
     if (!await shownNow.streamShown(r.stream_id, j.vod && j.vod.id != null ? [j.vod.id] : [])) return null;
@@ -237,12 +243,23 @@ async function recapItem(r) {
     if (!owner || banned(owner)) return null;
     // The headline and summary may name a top chatter or tipper: only people who still have an account.
     await require('../recap/recap').withoutErased(j);
+    // Nor a clip that is no longer public: its title is not in the headline or the summary.
+    j = await require('../recap/recap').withClipsNow(j);
+    // Its picture as Media names it now: a recording made private since the report was written has new picture names.
+    // Taken from the streamer's recordings as Media listed them for the check above (hidden-streams.forUser, kept 60 s and
+    // asked once for pages at once), so a card costs no Media read of its own. Only a public recording's; unknown: none.
+    const pic = j.vod ? await recapPictureNow(r.user_id, j.vod.id) : null;
+    // The row was read before those waits (and may come from the source's cached page): the card is made only from the
+    // report as it is stored now. The AI's write-up removed meanwhile (recap.js dropAiWriteup sets ai = 0), a rebuild or an
+    // erase that changed it, or a report gone: no card from the old words (2026-12-31 review, remove-during-feed-clips).
+    const now = await db.get('SELECT user_id, json, ai FROM stream_recaps WHERE stream_id = ?', [r.stream_id]);
+    if (!now || Number(now.ai) !== 1 || String(now.json) !== String(r.json) || Number(now.user_id) !== Number(r.user_id)) return null;
     return {
         kind: 'recap', id: Number(r.stream_id), href: `/recap/${Number(r.stream_id)}`,
         title: clean(j.write.headline || j.stream.title, 140) || 'After-show report',
         created_at: iso(r.created_at), views: num(j.stream.peak_viewers),
         duration_seconds: Math.round(num(j.stream.duration_seconds)),
-        thumbnail_url: j.vod && j.vod.thumbnail_url ? media.publicUrl(j.vod.thumbnail_url) : null,
+        thumbnail_url: pic,
         excerpt: j.write.summary ? clean(j.write.summary, 260) : null,
         grade: ['S', 'A', 'B', 'C'].includes(j.write.grade) ? j.write.grade : null,
         stream_title: clean(j.stream.title, 120) || null,

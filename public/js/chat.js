@@ -188,13 +188,13 @@ let _chatReplyTo = null; // message id or typed event ref; the active composer o
 let _chatEditing = null; // { id, muted, draft }: your own message, being changed in the chat box
 
 // Relay username colors, keyed by source_platform. Used for BOTH live and history
-// so external (RS/Twitch/Kick/YouTube) names keep a consistent color — history rows
+// so external (Twitch/Kick/YouTube) names keep a consistent color — history rows
 // don't persist a color, so without this they'd fall back to grey.
-const PLATFORM_NAME_COLORS = { rs: '#7dd3fc', robotstreamer: '#7dd3fc', twitch: '#9146ff', kick: '#53fc18', youtube: '#ff0000', yt: '#ff0000' };
+const PLATFORM_NAME_COLORS = { twitch: '#9146ff', kick: '#53fc18', youtube: '#ff0000', yt: '#ff0000', discord: '#5865f2', telegram: '#26a5e4' };
 function relayColorFor(msg) {
     let sp = msg && msg.source_platform ? String(msg.source_platform).toLowerCase() : '';
     // Global-forwarded relay history messages can arrive without source_platform — fall back
-    // to the "[RS]/[Twitch]/…" username prefix so they keep their platform colour (not grey).
+    // to the "[Twitch]/[Kick]/…" username prefix so they keep their platform colour (not grey).
     if (!PLATFORM_NAME_COLORS[sp] && msg) {
         const fromName = parseRelayUsername(msg.username || msg.displayName || '').platform;
         if (fromName) sp = fromName.toLowerCase();
@@ -202,24 +202,23 @@ function relayColorFor(msg) {
     return PLATFORM_NAME_COLORS[sp] || null;
 }
 
-// Relay platform → icon badge (replaces the old "[Twitch]/[RS]" text prefixes).
+// Relay platform → icon badge (replaces the old "[Twitch]/[Kick]" text prefixes).
 const RELAY_BADGE = {
     twitch:        { icon: 'fa-brands fa-twitch',  color: '#9146ff', label: 'Twitch' },
     kick:          { icon: 'fa-solid fa-bolt',     color: '#53fc18', label: 'Kick' },
     youtube:       { icon: 'fa-brands fa-youtube', color: '#ff0000', label: 'YouTube' },
     yt:            { icon: 'fa-brands fa-youtube', color: '#ff0000', label: 'YouTube' },
-    rs:            { icon: 'fa-solid fa-robot',    color: '#7dd3fc', label: 'RobotStreamer' },
-    robotstreamer: { icon: 'fa-solid fa-robot',    color: '#7dd3fc', label: 'RobotStreamer' },
+    // The chat places (Go live's "Also in"): the colours of OpenVibe.Chat's list of platforms (public/web/relay-platforms.js).
+    discord:       { icon: 'fa-brands fa-discord',  color: '#5865f2', label: 'Discord' },
+    telegram:      { icon: 'fa-brands fa-telegram', color: '#26a5e4', label: 'Telegram' },
 };
-// The badge says where the line comes from (12-28, the owner: a robot did not say "RobotStreamer"): its hover tip and its
-// name for a screen reader are "from <site>"; RobotStreamer wears its own mark (Shared brands.js, drawn by ov-glyphs.js),
-// and its two letters when that has not loaded.
+// The badge says where the line comes from: its hover tip and its name for a screen reader are "from <site>".
 function relayBadgeHTML(platform) {
     const key = (platform || '').toLowerCase();
     const b = RELAY_BADGE[key];
     if (!b) return '';
-    const mark = key === 'rs' || key === 'robotstreamer' ? '<i data-ov-brand="robotstreamer" aria-hidden="true"></i>' : `<i class="${b.icon}" aria-hidden="true"></i>`;
-    return `<span class="chat-badge chat-relay-badge" data-relay="${key === 'rs' ? 'robotstreamer' : key}" data-tip="from ${b.label}" role="img" aria-label="from ${b.label}" style="--relay-color:${b.color}">${mark}</span>`;
+    const mark = `<i class="${b.icon}" aria-hidden="true"></i>`;
+    return `<span class="chat-badge chat-relay-badge" data-relay="${key}" data-tip="from ${b.label}" role="img" aria-label="from ${b.label}" style="--relay-color:${b.color}">${mark}</span>`;
 }
 
 // ── the chat settings moved to chat-core.js (2026-11-07): every page needs it, the chat UI does not.
@@ -836,7 +835,6 @@ function applyChannelEmoteScale(percent) {
 function _isTTSEnabledForSource(sourcePlatform) {
     const src = (sourcePlatform || '').toLowerCase();
     if (!src || src === 'native' || src === 'live') return chatSettings.ttsSrcNative !== false;
-    if (src === 'rs' || src === 'robotstreamer') return chatSettings.ttsSrcRS !== false;
     if (src === 'kick') return chatSettings.ttsSrcKick !== false;
     if (src === 'youtube') return chatSettings.ttsSrcYoutube !== false;
     if (src === 'twitch') return chatSettings.ttsSrcTwitch !== false;
@@ -1495,6 +1493,7 @@ async function hydrateWidgetOnly({ reason = 'open' } = {}) {
     // An answer asked for by the account that was here before (signed out while it came: _chatReaderChanged) is that
     // account's: neither drawn nor kept in this browser's copy.
     const gen = _fcwGen, stale = () => gen !== _fcwGen;
+    let cardsRead = false;
     const feed = (rows) => {
         if (!Array.isArray(rows) || !rows.length) return 0;
         const prev = _loadingHistory; _loadingHistory = true;
@@ -1508,6 +1507,10 @@ async function hydrateWidgetOnly({ reason = 'open' } = {}) {
         container.replaceChildren();
         _fcwIds.clear(); _fcwLastId = 0;
         feed(page && page.messages);
+        _chatEvLiveNewsList(page?.messages);
+        const visible = getChatEl().messages?.querySelectorAll(_CHAT_EV_GLOBAL_CARD);
+        const covered = new Set((Array.isArray(page?.messages) ? page.messages : []).filter(m => typeof m.live_card?.live === 'boolean').map(m => String(m.id)));
+        cardsRead = !visible || [...visible].every(el => covered.has(el.dataset.evId));
         try { _chatCacheWrite('global', { kind: 'global', data: page }); } catch { /* */ }
     };
     try {
@@ -1525,12 +1528,15 @@ async function hydrateWidgetOnly({ reason = 'open' } = {}) {
                 if (d.messages && d.messages.length) { feed(d.messages); _fcwCacheAppend(d.messages); }
                 // What was deleted while the widget was away (Chat returns deleted_ids with cursor reads).
                 if (Array.isArray(d.deleted_ids) && d.deleted_ids.length) removeMessagesFromDom(d.deleted_ids, 'global');
+                _chatEvLiveNewsList(d.live_cards);
+                cardsRead = Array.isArray(d.live_cards);
             }
         } else {
             await fresh();
         }
         if (stale()) return;
         _fcwHydratedAt = _fcwRefreshedAt = Date.now();
+        return cardsRead;
     } catch (err) {
         console.warn(`[chat] widget history (${reason}) failed:`, err && err.message);
     } finally { if (!stale()) _fcwHydrating = false; }
@@ -1561,6 +1567,7 @@ function _chatReaderChanged() {
     // The room's copy in the making belongs to who left: it is dropped, with its timer, and a read of theirs that is still
     // on its way (a history, a rejoin's catch-up) is not drawn or kept for the next reader.
     _chatCacheForget();
+    _chatEvCardStates.clear();
     _chatHydrateGen++;
     _chatRejoinGen++;
     _chatHydrating = false;
@@ -1650,6 +1657,7 @@ async function _catchUpRejoinedStream(streamId, container) {
 
 /** Delta rows extend the cached global copy so the next cold open starts from them. */
 function _fcwCacheAppend(rows) {
+    if (!_chatCacheMayKeep()) return;
     try {
         const key = _chatCacheKey('global');
         const raw = localStorage.getItem(key);
@@ -1670,7 +1678,7 @@ function _fcwRefreshIfRelevant(reason) {
     const container = document.getElementById('fcw-messages');
     if (!container) return;
     if (!_fcwOpen && !container.querySelector('.chat-msg')) return; // never opened: nothing to keep current
-    hydrateWidgetOnly({ reason }).catch(() => {});
+    return hydrateWidgetOnly({ reason }).catch(() => {});
 }
 
 async function hydrateActiveChatHistory(streamId, { clear = false } = {}) {
@@ -1845,6 +1853,29 @@ function _chatCacheKey(room) {
     const who = (typeof currentUser !== 'undefined' && currentUser && currentUser.id) ? `u${currentUser.id}` : 'anon';
     return `${_CHAT_CACHE_PREFIX}${who}:${room}`;
 }
+// The sign-in this page's reader came with: its token's subject (the token itself when it is not a JWT), read when this file
+// loads and at each sign-in or sign-out in this page. A sign-out in another window of this browser (app.js logout(), the
+// /logout page) forgets every copy, and this page's currentUser never hears of it: a signed-in reader's copy is written only
+// while the browser still holds that same sign-in, so a late line, card, edit or read here does not put it back for whoever
+// is at the browser now. A token the other window renewed for the same sign-in keeps the copy going.
+function _chatSignInMark() {
+    let t = null;
+    try { t = localStorage.getItem('token'); } catch { return null; }
+    if (!t) return null;
+    try {
+        const claims = JSON.parse(atob(String(t).split('.')[1].replace(/-/g, '+').replace(/_/g, '/')));
+        const sub = claims && (claims.sub ?? claims.id);
+        if (sub != null && sub !== '') return `sub:${sub}`;
+    } catch { /* not a JWT */ }
+    return `token:${t}`;
+}
+// Taken again first thing in this page's own sign-in or sign-out (the 'openvibe-auth-changed' handler below, before it
+// rebuilds the socket or draws the pane again).
+let _chatCacheSignIn = _chatSignInMark();
+function _chatCacheMayKeep() {
+    const signedIn = typeof currentUser !== 'undefined' && currentUser && currentUser.id;
+    return !signedIn || _chatSignInMark() === _chatCacheSignIn;
+}
 /**
  * Whose copy this is. A held line (`held`: Chat gives it only to who moderates the room) is kept in a copy stamped with
  * its reader's key. One without the stamp (written before it existed, or by a late write of the account that was here
@@ -1881,6 +1912,7 @@ function _chatCacheRead(room) {
     } catch { return null; }
 }
 function _chatCacheWrite(room, payload) {
+    if (!_chatCacheMayKeep()) { _chatCacheForget(); return; }
     try {
         const scope = payload.kind === 'global' ? 'global' : _chatActiveScope();
         const trim = (arr, source) => (Array.isArray(arr) ? arr.filter((m) => _chatKeep(m, source)).slice(-_CHAT_CACHE_ROWS) : []);
@@ -1914,7 +1946,7 @@ function _chatCacheForget() {
 /** The live entry, while it is still the copy of who is here now. */
 function _chatCacheLiveEntry() {
     const c = _chatCacheLive;
-    if (c.entry && c.key !== _chatCacheKey(c.room)) _chatCacheForget();
+    if (c.entry && (c.key !== _chatCacheKey(c.room) || !_chatCacheMayKeep())) _chatCacheForget();
     return c.entry;
 }
 function _chatCacheNoteLive(msg) {
@@ -2112,6 +2144,8 @@ function initChat(streamId, channelUserId = null) {
             nextMsgs.innerHTML = '';
             // The rows move; a list's own Shared ov-scroll parts stay with it.
             for (const node of Array.from(prevMsgs.childNodes)) if (!_chatIsScrollPart(node)) nextMsgs.appendChild(node);
+            // Same channel: a failed catch-up must not let the retry paint an older copy over these rows.
+            nextMsgs.dataset.channel = String(channelUserId);
             _catchUpRejoinedStream(streamId, nextMsgs).catch(() => { });
         } else if (nextMsgs && !_chatRowCount(nextMsgs)) {
             hydrateActiveChatHistory(streamId, { clear: true }).catch(() => { });
@@ -2471,8 +2505,12 @@ function _reconnectChatWs(streamId) {
         _chatConnState('connected');
         // Messages sent while we were away are only in the history. Refill it — but not under a reader
         // who has scrolled back, since reloading history redraws the list.
-        if ((outage > 1500 && !_chatUserScrolledUp) || _chatStaleTries) hydrateActiveChatHistory(streamId).catch(() => {});
-        _fcwRefreshIfRelevant('reconnect');
+        const refreshHistory = (outage > 1500 && !_chatUserScrolledUp) || _chatStaleTries;
+        if (refreshHistory) hydrateActiveChatHistory(streamId).catch(() => {});
+        const widgetRefresh = _fcwRefreshIfRelevant('reconnect');
+        if (!refreshHistory && !streamId && !chatChannelUserId) {
+            Promise.resolve(widgetRefresh).then(cardsRead => { if (!cardsRead) _chatEvRefreshGlobalCards(ws); });
+        }
     };
 
     ws.onmessage = (e) => {
@@ -3001,6 +3039,9 @@ function handleChatMessage(msg) {
             break;
         case 'chat_embeds':
             _applyChatEmbeds(msg);
+            break;
+        case 'live-card':
+            _chatEvLiveNews(msg.message);
             break;
         case 'decor-updated':
             _applyDecorUpdated(msg);
@@ -3589,7 +3630,7 @@ function buildChatMessageEl(msg, opts = {}) {
     // Attach source platform for relay user identification
     // Live relay messages carry role 'external'; history-loaded ones don't (null role),
     // and messages forwarded to the GLOBAL feed can arrive without source_platform at all —
-    // so also detect relay from the "[RS]/[Twitch]/…" username prefix. Keep dataset.isRelay
+    // so also detect relay from the "[Twitch]/[Kick]/…" username prefix. Keep dataset.isRelay
     // and dataset.sourcePlatform in sync with the badge/avatar (which already use this
     // fallback) so the right-click menu shows the relay menu, not the generic profile one.
     const _relayPlatformDetected = (isRelayPlatform(msg.source_platform) ? msg.source_platform : '') ||
@@ -3682,11 +3723,11 @@ function buildChatMessageEl(msg, opts = {}) {
     const coreUsername = esc(msg.core_username || '');
     const nameAttrs = chatNameAttrs(msg);
     const nameMarked = !!nameAttrs;
-    // Avatar initial: strip any "[Twitch]/[Kick]/[RS]" relay prefix so external
+    // Avatar initial: strip any "[Twitch]/[Kick]" relay prefix so external
     // users show their real first letter instead of "[".
     const _rawName = chatPersonLabel(msg).replace(/^\[[^\]]+\]\s*/, '');
     const avatarInitial = esc((_rawName.charAt(0) || '?').toUpperCase());
-    // Relay platform badge (icon) replaces the "[Twitch]/[RS]" text prefix. The
+    // Relay platform badge (icon) replaces the "[Twitch]/[Kick]" text prefix. The
     // visible name is the clean name; data-username keeps the prefix so relay
     // moderation still identifies the platform + external user.
     const _relayPlatform = (msg.source_platform || parseRelayUsername(msg.username || '').platform || '').toLowerCase();
@@ -4047,7 +4088,7 @@ function addSystemMessage(text, isError = false, source = null) {
 function getChatAvatarHTML(msg) {
     let nameColor = relayColorFor(msg) || msg.color || msg.profile_color || getRoleColor(msg.role);
     if (chatSettings.readableColors || _chatLightTheme()) nameColor = ensureReadableColor(nameColor);
-    // Strip any "[Twitch]/[Kick]/[RS]" relay prefix so the initial is the real letter.
+    // Strip any "[Twitch]/[Kick]" relay prefix so the initial is the real letter.
     const raw = chatPersonLabel(msg).replace(/^\[[^\]]+\]\s*/, '');
     const initial = esc((raw.charAt(0) || '?').toUpperCase());
     return msg.avatar_url
@@ -4200,7 +4241,11 @@ function _chatEventOf(m) {
         // The stream it announced (12-23): Live names its first frame first-<stream id>.jpg; a channel's own row also
         // carries the stream, a global one does not. Its card asks whether that broadcast is still on.
         const sid = Number((/\/api\/thumbnails\/first-(\d{1,12})\.jpg$/.exec(thumb || '') || [])[1]) || (!m.is_global && Number(m.stream_id)) || 0;
-        return { kind: 'live', id: m.id, name, username: streamerUsername, url, subject, at, key, thumb, streamId: Number.isSafeInteger(sid) && sid > 0 ? sid : null };
+        // Older Global history rows may have no stream id or picture. Chat sends their current display state alongside
+        // the announcement, so use that boolean rather than inventing a stream to ask about.
+        const liveCard = m.live_card && typeof m.live_card.live === 'boolean' ? { live: m.live_card.live } : null;
+        if (liveCard) liveCard.checked_at = _chatEvCardTime(m.live_card);
+        return { kind: 'live', id: m.id, name, username: streamerUsername, url, subject, at, key, thumb, streamId: Number.isSafeInteger(sid) && sid > 0 ? sid : null, liveCard };
     }
     const rd = text.match(_CHAT_EV_RUNDOWN_RE);
     if ((meta && meta.rundown_episode) || rd) {
@@ -4342,6 +4387,54 @@ function _chatEvFreshen(el, at) {
  * them at once, a line loaded from history the same as a new one. An ended one loses Watch, says "stream ended" and
  * offers its public recording when there is one. A failed read changes nothing (Watch stays) and is asked again;
  * an answer that comes late lands on whatever card names that stream then, never on one a fold moved on. */
+// Global's pictureless cards have a message id, not necessarily a stream id. Chat already supplies the public
+// display state in history and in live-card updates. Keep only that boolean and its stamp, never guess a stream.
+const _chatEvCardStates = new Map();
+const _CHAT_EV_GLOBAL_CARD = '.chat-ev--live[data-chat-scope="global"][data-chat-global-post="1"]:not([data-ev-stream]):not(.chat-msg-deleted):not(.chat-ev--here)';
+function _chatEvCardTime(st) {
+    const at = Number(st?.checked_at);
+    return Number.isFinite(at) && at > 0 ? at : 0;
+}
+function _chatEvCardState(id, st, news = false) {
+    if (!id || !/^\d+$/.test(id)) return st || null;
+    const was = _chatEvCardStates.get(id), at = _chatEvCardTime(st);
+    if (!st || typeof st.live !== 'boolean' || (was && (was.checked_at > at || (was.checked_at === at && !news)))) return was || null;
+    const state = { live: st.live, checked_at: at };
+    _chatEvCardStates.delete(id); _chatEvCardStates.set(id, state);
+    if (_chatEvCardStates.size > 1000) _chatEvCardStates.delete(_chatEvCardStates.keys().next().value);
+    return state;
+}
+function _chatEvLiveNews(msg) {
+    const id = _chatId(msg?.id), st = msg?.live_card;
+    if (!id || !/^\d+$/.test(id) || !_chatGlobalPost(msg) || typeof st?.live !== 'boolean' || !_chatEvCardTime(st)) return;
+    const state = _chatEvCardState(id, st, true);
+    for (const el of document.querySelectorAll(_CHAT_EV_GLOBAL_CARD)) if (el.dataset.evId === id) _chatEvApply(el, state);
+}
+function _chatEvLiveNewsList(rows) {
+    if (Array.isArray(rows)) rows.forEach(_chatEvLiveNews);
+}
+// A Global reconnect that does not redraw history (e.g. a reader scrolled up) needs only the existing
+// public delta's card states. No rows are added, no other history is touched, and a replaced page ignores it.
+// The socket is either standalone Global's (chatWs, no channel open) or the cross-feed beside a channel
+// (_globalFeedWs): its Global cards missed the same updates while it was away. A reply that comes after its
+// socket was replaced, or after the page moved to another room, is dropped.
+function _chatEvCardFeedCurrent(ws) {
+    if (!ws) return false;
+    if (ws === chatWs) return !chatStreamId && !chatChannelUserId;
+    return ws === _globalFeedWs && !!(chatStreamId || chatChannelUserId);
+}
+async function _chatEvRefreshGlobalCards(ws) {
+    const container = getChatEl().messages, gen = _chatHydrateGen;
+    if (!_chatEvCardFeedCurrent(ws) || !container) return;
+    const rows = [...container.querySelectorAll(_CHAT_EV_GLOBAL_CARD)];
+    const after = Math.max(0, ...rows.map(el => /^\d+$/.test(el.dataset.evId || '') ? Number(el.dataset.evId) : 0));
+    if (!after) return;
+    try {
+        const data = await api(`/chat/global/history?after_id=${after}&limit=200`);
+        if (!_chatEvCardFeedCurrent(ws) || gen !== _chatHydrateGen || getChatEl().messages !== container) return;
+        _chatEvLiveNewsList(data?.live_cards);
+    } catch { /* an unknown answer leaves the existing public state */ }
+}
 const _chatEvStates = new Map();   // stream id → { live, vod_id, settled }
 const _chatEvAskedAt = new Map();  // stream id → when it was last asked
 const _chatEvAsking = new Set();   // stream ids in flight
@@ -4379,8 +4472,13 @@ function _chatEvApply(el, st) {
     replay.setAttribute('aria-label', who && who.textContent ? `Watch the replay of ${who.textContent}'s stream` : 'Watch the replay');
 }
 /** Point a card at its stream (or at none) and ask about it. */
-function _chatEvTrack(el, sid) {
-    if (!sid) { delete el.dataset.evStream; _chatEvApply(el, null); return; }
+function _chatEvTrack(el, sid, liveCard = null) {
+    if (!sid) {
+        delete el.dataset.evStream;
+        const state = el.matches(_CHAT_EV_GLOBAL_CARD) ? _chatEvCardState(el.dataset.evId, liveCard) : liveCard;
+        _chatEvApply(el, state);
+        return;
+    }
     el.dataset.evStream = String(sid);
     const st = _chatEvStates.get(sid);
     _chatEvApply(el, st || null);
@@ -4615,7 +4713,7 @@ function renderChatEventCard(ev, opts = {}) {
             const faceEl = recent.querySelector('.chat-ev-face');
             if (faceEl && ev.username) faceEl.src = ev.subject ? `https://openvibe.network/avatar/u/${ev.subject}?s=64` : `https://openvibe.network/avatar/${encodeURIComponent(ev.username)}?s=64`;
             // The newer announcement's stream is the one the card is about now (an ended first one must not hide Watch).
-            if (!recent.classList.contains('chat-ev--here')) _chatEvTrack(recent, ev.streamId);
+            if (!recent.classList.contains('chat-ev--here')) _chatEvTrack(recent, ev.streamId, ev.liveCard);
             }
             return;
         }
@@ -4736,7 +4834,7 @@ function renderChatEventCard(ev, opts = {}) {
     _chatRowReply(el, _chatEventReplyFor(ev));
     el.classList.add('chat-event-compact');
     _chatAppendEvent(container, el, ev.kind);
-    if (ev.kind === 'live' && !here) _chatEvTrack(el, ev.streamId);
+    if (ev.kind === 'live' && !here) _chatEvTrack(el, ev.streamId, ev.liveCard);
     if (!_loadingHistory) {
         if (typeof _chatTrim === 'function') _chatTrim(container, MAIN_CHAT_MAX_MESSAGES);
         if (typeof queueFullscreenChatEntry === 'function') {
@@ -4883,6 +4981,7 @@ function _deployCss() {
 .chat-deploy-reload{flex:none;display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 11px 0 9px;border:0;border-radius:999px;background:var(--accent-strong, var(--accent, #3472d8));color:var(--on-accent-strong, var(--on-accent,#fff));font:700 .74rem/1 inherit;cursor:pointer;transition:filter .15s,transform .15s}
 .chat-deploy-reload i{font-size:.8rem;transition:transform .45s var(--ov-ease-out,ease)}.chat-deploy-reload:hover i{transform:rotate(calc(180deg * var(--ov-move,1)))}.chat-deploy-reload:active{transform:scale(.96)}
 @media (pointer:coarse){.chat-deploy-reload{height:36px}}
+.chat-deploy-short .chat-deploy-h{cursor:default}.chat-deploy-short .chat-deploy-h::after{display:none}.chat-deploy-short .chat-deploy-reload{min-height:44px;min-width:44px}
 .chat-deploy-d{margin:6px 0 0;font-size:.8rem;line-height:1.35;color:var(--text-secondary,#a8b3c4);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.chat-deploy.is-open .chat-deploy-d,.chat-deploy:not(.is-collapsed) .chat-deploy-d{-webkit-line-clamp:unset}
 .chat-deploy-f a:focus-visible,.chat-deploy-more:focus-visible,.chat-deploy-reload:focus-visible{outline:2px solid var(--accent,#3b82f6);outline-offset:2px;border-radius:6px}
 @container (max-width:300px){.chat-deploy li{grid-template-columns:minmax(0,1fr)}.chat-deploy li a{display:none}.chat-deploy-a{margin-left:0;width:100%;justify-content:space-between}}`;
@@ -4902,15 +5001,19 @@ function renderDeployCard(data, opts = {}) {
     // Raw event subjects remain in the full patch notes. Only visitor news belongs on the card.
     // If the helper has not loaded, do not fall back to showing internal prose.
     const commits = _deployVisible(data.commits);
-    if (!commits.length) { if (el) el.remove(); return; }
+
     // A redraw (Live named workshop-only commits) changes what the card lists, nothing else: it stays where it is,
     // is not announced again, and keeps the Reload button a live update gave it.
     const redraw = !!opts.redraw;
     const live = redraw ? !!(el && el._ovLive) : !!opts.live;
+    // Chat already filtered the whole event. Only that literal empty live payload gets the short notice.
+    const shortOnly = live && Array.isArray(data.commits) && !data.commits.length && Array.isArray(data.fresh) && data.fresh.length > 0 && typeof OpenVibeDeployNews !== 'undefined';
+    if (!commits.length && !shortOnly) { if (el) el.remove(); return; }
+    if (shortOnly && el && el._ovLive && !redraw && el._ovDeploy?.updated_at === data.updated_at && el.classList.contains('chat-deploy-short')) return el;
     const fresh = new Set(data.fresh || []);
     // An old Chat consumer can fold a workshop-only release into an existing visible card.
     // Do not move or re-announce that card when no fresh commit is visitor news.
-    if (live && !redraw && fresh.size && !commits.some(c => fresh.has(c.hash))) return;
+    if (live && !redraw && !shortOnly && fresh.size && !commits.some(c => fresh.has(c.hash))) return;
     const first = _parseMsgTime(data.first_at) || new Date(), last = _parseMsgTime(data.updated_at) || first;
     const SHOW = 3;
     const wasOpen = el && el.classList.contains('is-open');
@@ -4918,6 +5021,7 @@ function renderDeployCard(data, opts = {}) {
     const wasExpanded = !el || !el.classList.contains('is-collapsed');
     if (!el) { el = document.createElement('div'); el.className = 'chat-msg system chat-deploy'; if (id) el.dataset.deployId = id.replace(/[^\w-]/g, ''); }
     el._ovLive = live;
+    el.classList.toggle('chat-deploy-short', shortOnly);
     el._ovDeploy = data;   // redrawn from this when Live names a commit as workshop-only (_deployRedraw)
     const range = first.getTime() === last.getTime() || Math.abs(last - first) < 60000 ? _deployTime(last) : _deployTime(first, first.toDateString() !== last.toDateString()) + ' – ' + _deployTime(last, first.toDateString() !== last.toDateString());
     const deploys = Number(data.deploys) || 1;
@@ -4932,8 +5036,9 @@ function renderDeployCard(data, opts = {}) {
     }
     const make = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
     const top = make('div', 'chat-deploy-top');
-    const toggle = make('button', 'chat-deploy-h'); toggle.type = 'button'; toggle.setAttribute('aria-expanded', String(!!wasExpanded));
-    const title = commits.length + ' update' + (commits.length === 1 ? '' : 's') + ' shipped';
+    const toggle = make(shortOnly ? 'div' : 'button', 'chat-deploy-h');
+    if (!shortOnly) { toggle.type = 'button'; toggle.setAttribute('aria-expanded', String(!!wasExpanded)); }
+    const title = shortOnly ? 'Updates shipped' : commits.length + ' update' + (commits.length === 1 ? '' : 's') + ' shipped';
     const clock = make('span', 'chat-deploy-t', range + (deploys > 1 ? ' · ' + deploys + ' deploys' : '')); clock.title = last.toLocaleString();
     toggle.append(make('b', '', '🚀 ' + title), clock); top.append(toggle);
     if (reloadable) { const reload = _chatActionBtn('chat-deploy-reload','fa-rotate-right','Reload'); reload.append(make('span','','Reload')); top.append(reload); }
@@ -4948,15 +5053,16 @@ function renderDeployCard(data, opts = {}) {
     const foot = make('div','chat-deploy-f');
     if (rest > 0) { const more=make('button','chat-deploy-more',wasOpen?'Show fewer':'and '+rest+' more'); more.type='button'; more.setAttribute('aria-expanded',String(!!wasOpen)); foot.append(more); }
     const links=make('span','chat-deploy-a'); const notes=make('a','','Patch notes'); notes.href='/updates'; notes.target='_blank'; notes.rel='noopener'; links.append(notes); foot.append(links);
-    el.replaceChildren(top,desc,list,foot);
+    if (shortOnly) el.replaceChildren(top);
+    else el.replaceChildren(top,desc,list,foot);
     _chatRowReply(el,_chatEventReply('chat', data.id, title, '/updates', '🚀'));
     for (const alias of data.ids || []) _chatReplyAlias(el,_chatEventReply('chat', alias, title, '/updates','🚀'));
     if (id) el.dataset.msgId = id;
-    _deploySummary(el, commits);
+    if (!shortOnly) _deploySummary(el, commits);
     if (wasOpen) el.classList.add('is-open');
-    el.classList.toggle('is-collapsed', !wasExpanded);
+    el.classList.toggle('is-collapsed', !shortOnly && !wasExpanded);
     const head = el.querySelector('.chat-deploy-h');
-    head.addEventListener('click', () => { const open = el.classList.toggle('is-collapsed') === false; head.setAttribute('aria-expanded', String(open)); });
+    if (!shortOnly) head.addEventListener('click', () => { const open = el.classList.toggle('is-collapsed') === false; head.setAttribute('aria-expanded', String(open)); });
     const more = el.querySelector('.chat-deploy-more');
     if (more) more.addEventListener('click', () => { const open = el.classList.toggle('is-open'); more.textContent = open ? 'Show fewer' : 'and ' + rest + ' more'; more.setAttribute('aria-expanded', String(open)); });
     const reload = el.querySelector('.chat-deploy-reload');
@@ -5964,7 +6070,7 @@ function showChatContextMenu(event) {
     const msgEl = target.closest('.chat-msg');
     const msgId = msgEl?.dataset?.msgId || null;
     const sourcePlatform = msgEl?.dataset?.sourcePlatform || '';
-    // Fall back to source_platform AND the "[RS]/[Twitch]/…" username prefix so relay
+    // Fall back to source_platform AND the "[Twitch]/[Kick]/…" username prefix so relay
     // users are recognised even when a message was forwarded to the global feed without
     // role/source_platform — otherwise they'd get the generic profile menu (Message/Channel)
     // instead of the relay menu with AI Insight.
@@ -6520,7 +6626,7 @@ function ctxDeleteRelayMessages(relayUsername) {
 // signal for BOTH cases.
 function isRelayPlatform(p) {
     p = (p || '').toLowerCase();
-    return p === 'rs' || p === 'twitch' || p === 'kick' || p === 'youtube';
+    return p === 'twitch' || p === 'kick' || p === 'youtube' || p === 'discord' || p === 'telegram';
 }
 
 function parseRelayUsername(prefixedUsername) {
@@ -6589,7 +6695,7 @@ function ctxUnbanRelayUser(prefixedUsername) {
 }
 
 /**
- * Render context menu for relayed external users (Twitch, Kick, YouTube, RS).
+ * Render context menu for relayed external users (Twitch, Kick, YouTube).
  */
 function renderRelayContextMenu(menu, username, sourcePlatform) {
     const { platform, externalUsername } = parseRelayUsername(username);
@@ -7356,6 +7462,8 @@ function _openGlobalFeed() {
         _globalFeedReconnectDelay = 3000; // back to the first step only once a socket opened
         ws.send(JSON.stringify({ type: 'join', token: token || undefined }));
         console.log('[CrossFeed] Global feed connected');
+        // Global cards already beside the channel missed any live-card update while this feed was away.
+        _chatEvRefreshGlobalCards(ws);
     };
 
     ws.onmessage = (e) => {
@@ -7371,12 +7479,12 @@ function _openGlobalFeed() {
         _globalFeedWs = null;
         if (e && e.code === 4029) _globalFeedReconnectDelay = _GLOBAL_FEED_RECONNECT_MAX; // per-address cap: back off
         // Auto-reconnect if still desired, spread like the main socket so viewers do not all retry at once
-        const wantFeed = chatStreamId && (chatSettings.showGlobalInStream || chatSettings.showAllStreamsInStream);
+        const wantFeed = (chatStreamId || chatChannelUserId) && (chatSettings.showGlobalInStream || chatSettings.showAllStreamsInStream);
         if (wantFeed) {
             const delay = _globalFeedReconnectDelay * (0.75 + Math.random() * 0.5);
             _globalFeedReconnectTimer = setTimeout(() => {
                 _globalFeedReconnectTimer = null;
-                if (chatStreamId && (chatSettings.showGlobalInStream || chatSettings.showAllStreamsInStream)) {
+                if ((chatStreamId || chatChannelUserId) && (chatSettings.showGlobalInStream || chatSettings.showAllStreamsInStream)) {
                     _openGlobalFeed();
                 }
             }, delay);
@@ -7404,6 +7512,7 @@ function _closeGlobalFeed() {
 
 function _handleGlobalFeedMessage(msg) {
     if (!msg) return;
+    if (msg.type === 'live-card') { _chatEvLiveNews(msg.message); return; }
     if (msg.type === 'decor-updated') { _applyDecorUpdated(msg); return; }
     if (msg.type === 'delete-messages') { removeMessagesFromDom(msg.ids, 'global'); return; }
     if (msg.type === 'purge') { _chatApplyPurgeRange(msg, 'global'); return; }
@@ -8074,6 +8183,7 @@ function toggleChatSettings(btn) {
     }
     syncSettingsPanelUI();
     _voiceRow(panel.querySelector('[data-voice-row]'));
+    _keepMineRow(panel);
     // Close when clicking outside (the voice picker opens in the page's top layer: inside too)
     setTimeout(() => {
         const closer = (e) => {
@@ -8085,6 +8195,34 @@ function toggleChatSettings(btn) {
         };
         document.addEventListener('click', closer);
     }, 0);
+}
+
+/**
+ * "Keep mine on OpenVibe" (Chat's /api/chat/one-chat/keep-mine): this person's lines never go out with One chat
+ * everywhere. Shown only to a signed-in person while Chat has One chat everywhere switched on (`available`).
+ */
+async function _keepMineRow(panel) {
+    const parts = panel ? panel.querySelectorAll('[data-keep-mine]') : [];
+    if (!parts.length || !currentUser) return;
+    let s = null;
+    try { s = await api('/chat/one-chat'); } catch { return; }
+    if (!s || s.available !== true || !panel.isConnected) return;
+    const input = panel.querySelector('label[data-keep-mine] input');
+    input.checked = !!s.keep_mine;
+    parts.forEach((n) => { n.hidden = false; });
+}
+
+async function _keepMineSet(input) {
+    input.disabled = true;
+    try {
+        const s = await api('/chat/one-chat/keep-mine', { method: 'PUT', body: { keep: input.checked } });
+        input.checked = !!(s && s.keep_mine);
+    } catch (e) {
+        input.checked = !input.checked;
+        toast((e && e.message) || 'Could not save that. Try again.', 'error');
+    } finally {
+        input.disabled = false;
+    }
 }
 
 function deleteMyChatMessagesNow() {
@@ -8207,6 +8345,11 @@ function buildSettingsPanelHTML() {
         </div>
         <div class="csp-section">
             <div class="csp-title"><i class="fa-solid fa-user-shield"></i> Privacy</div>
+            <label class="csp-row" data-keep-mine hidden>
+                <span>Keep mine on OpenVibe</span>
+                <input type="checkbox" onchange="_keepMineSet(this)">
+            </label>
+            <p class="csp-hint" data-keep-mine hidden>Your lines stay here: they never go out to Twitch, Kick or YouTube chats.</p>
             <p class="csp-hint csp-self-delete-hint">Control how long your own messages stay in chat history.</p>
             <label class="csp-row">
                 <span>Auto-Delete My Messages</span>
@@ -8307,10 +8450,6 @@ function buildSettingsPanelHTML() {
             <label class="csp-row">
                 <span>Native chat</span>
                 <input type="checkbox" data-setting="ttsSrcNative" onchange="onChatSettingChange(this)">
-            </label>
-            <label class="csp-row">
-                <span>RobotStreamer relay</span>
-                <input type="checkbox" data-setting="ttsSrcRS" onchange="onChatSettingChange(this)">
             </label>
             <label class="csp-row">
                 <span>Kick relay</span>
@@ -9043,7 +9182,7 @@ function _fcwAddMessage(msg) {
 
 /** Dragging support for the floating widget header */
 function fcwStartDrag(e) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || e.target.closest('button')) return;
     _fcwDragging = true;
     const widget = document.getElementById('floating-chat-widget');
     if (!widget) return;
@@ -9131,6 +9270,8 @@ document.addEventListener('ov:fragment', () => {
 // message with the new token so the server upgrades the connection.
 // On logout, reconnect so the server assigns a fresh anon identity.
 window.addEventListener('openvibe-auth-changed', (e) => {
+    // The sign-in whose copies of the rooms this page may keep (_chatCacheMayKeep), before anything here writes one.
+    _chatCacheSignIn = _chatSignInMark();
     const readerChanged = _chatReaderChanged();
     let rebuilt = false;
     const token = e.detail?.token || null;

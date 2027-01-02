@@ -744,12 +744,12 @@ let dvrState = {
     linkSeekLiveProbeAt: 0, // when history was last re-read while waiting for a future shared moment to enter the stream
 };
 
-function loadExternalScriptOnce(src) {
+function loadExternalScriptOnce(src, ready) {
     if (!src) return Promise.reject(new Error('Missing script URL'));
     if (externalScriptPromises.has(src)) return externalScriptPromises.get(src);
 
-    const promise = new Promise((resolve, reject) => {
-        const key = encodeURIComponent(src);
+    const key = encodeURIComponent(src);
+    const request = new Promise((resolve, reject) => {
         const existing = document.querySelector(`script[data-external-src="${key}"]`);
         if (existing) {
             if (existing.dataset.loaded === 'true') {
@@ -757,7 +757,7 @@ function loadExternalScriptOnce(src) {
                 return;
             }
             existing.addEventListener('load', () => resolve(), { once: true });
-            existing.addEventListener('error', () => reject(new Error(`Failed to load ${src}`)), { once: true });
+            existing.addEventListener('error', () => { existing.remove(); reject(new Error(`Failed to load ${src}`)); }, { once: true });
             return;
         }
 
@@ -769,9 +769,16 @@ function loadExternalScriptOnce(src) {
             script.dataset.loaded = 'true';
             resolve();
         };
-        script.onerror = () => reject(new Error(`Failed to load ${src}`));
+        // Forget the failed element with its promise: a retry cannot wait on an already-fired error.
+        script.onerror = () => { script.remove(); reject(new Error(`Failed to load ${src}`)); };
         document.head.appendChild(script);
-    }).catch((err) => {
+    });
+    // A caller that needs an export may reject an empty download. A failed or empty load forgets its tag as well as
+    // the promise: a dead tag left behind would take a retry's listeners and never answer it.
+    const promise = (ready ? request.then(() => {
+        if (!ready()) throw new Error(`Incomplete script load: ${src}`);
+    }) : request).catch((err) => {
+        document.querySelector(`script[data-external-src="${key}"]`)?.remove();
         externalScriptPromises.delete(src);
         throw err;
     });
@@ -1357,8 +1364,12 @@ function initJSMPEG(endpoint, stream) {
     const host = window.location.hostname;
     const port = endpoint.videoPort || endpoint.video_port || endpoint.wsPort || 9710;
     const wsProtocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    // The server names the relay's own host (a CDN in front of the site does not pass its ports).
-    const wsUrl = endpoint.wsUrl || `${wsProtocol}://${host}:${port}`;
+    // The server names the relay's own host (a CDN in front of the site does not pass its ports). A named unlisted slot's
+    // picture opens with its name (jsmpeg-relay.js asks stream-gate.js), as its other reads by number do; one no name
+    // opens, with the view ticket its streamer or staff were given (the relay's host gets no ov_token cookie).
+    const ask = [stream && stream.unlisted && stream.managed_stream_slug && `slot=${encodeURIComponent(stream.managed_stream_slug)}`,
+        endpoint.viewTicket && `ticket=${encodeURIComponent(endpoint.viewTicket)}`].filter(Boolean).join('&');
+    const wsUrl = `${endpoint.wsUrl || `${wsProtocol}://${host}:${port}`}${ask ? `/?${ask}` : ''}`;
     const bufferProfile = getJsmpegBufferProfile();
 
     _setPlayerStatus({
@@ -1650,6 +1661,10 @@ async function initWebRTC(stream, options = {}) {
         const _takeBackSfuViewer = () => {
             const held = player && player._sfuResume;
             if (!_takeBackDue() || held.ws === player.ws) return false;
+            // A cleared watchSent armed the open handler's fallback. Only the take-back
+            // (or its refusal) should decide whether this connected transport needs a watch.
+            _watchOnWelcome = false;
+            if (_viewerRewatchTimer) { clearTimeout(_viewerRewatchTimer); _viewerRewatchTimer = null; }
             held.ws = player.ws;
             if (sendPlayerSignal({ type: 'sfu-viewer-resume', transportId: held.transportId, key: held.key })) return true;
             // The ask could not go (the socket is backed up or closing): no answer will come, so watch again now.
@@ -1770,7 +1785,7 @@ async function initWebRTC(stream, options = {}) {
             for (let i = 0; i < 4 && before !== null; i++) {
                 await new Promise((r) => setTimeout(r, 250));
                 const n = await _arrivedCount(transport);
-                arriving = n !== null && n > before;
+                arriving = n === null ? null : n > before;
                 if (arriving || n === null) break;
             }
             if (!player || _myGen !== _playerGen || _viewerIntentionalClose || player._sfuRecvTransport !== transport) return;   // replaced meanwhile
@@ -1884,13 +1899,13 @@ async function initWebRTC(stream, options = {}) {
                             hint: 'If this takes a while, the live feed may still be warming up on the server.',
                             showDiagnostics: true,
                         });
+                        _takeBackSfuViewer();
                         // The server sends this as it starts listening, so the open handler's ask goes now. A studio
                         // that is connected said 'broadcaster-ready' first and that ask already went: never a second.
                         if (_watchOnWelcome) {
                             _watchOnWelcome = false;
                             if (_viewerRewatchTimer && !_watchedJustNow(2000)) scheduleViewerRewatch(0);
                         }
-                        _takeBackSfuViewer();
                         break;
                     case 'sfu-viewer-resumed':
                         // The answer to the take-back: kept, the picture never stopped; not kept, watch again as today.
@@ -4193,17 +4208,17 @@ function _dvrPreviewPaint(clientX, fingerY) {
         const lo = Math.max(box.left, wrapRect.left) - wrapRect.left + half;
         const hi = Math.min(box.right, wrapRect.right) - wrapRect.left - half;
         prev.style.left = `${Math.max(lo, Math.min(clientX - wrapRect.left, Math.max(lo, hi)))}px`;
-        if (dvrState.previewFingerY == null) return true;
+        const r = prev.getBoundingClientRect();
+        if (dvrState.previewFingerY == null) return r.top >= box.top + 2;
         // A finger covers the bar under it, and a fingertip is about 44 px across: the card ends 24 px above where it
         // touches, and fits in the player above that.
-        const r = prev.getBoundingClientRect();
         const raise = Math.max(0, r.bottom - (dvrState.previewFingerY - 24));
         if (raise) prev.style.bottom = `calc(100% + ${8 + Math.ceil(raise)}px)`;
         return r.top - raise >= box.top + 2;
     };
     prev.classList.remove('is-small', 'is-tight');
     prev.hidden = false;
-    // A phone's player is short: a smaller picture, else the time alone, rather than a card cut off by the player's top.
+    // A short player: a smaller picture, else the time alone, rather than a card cut off by the player's top.
     if (!place()) { prev.classList.add('is-small'); if (!place()) { prev.classList.replace('is-small', 'is-tight'); place(); } }
     const thumb = prev.querySelector('.dvr-preview-thumb');
     if (thumb && cell && cell.url) {

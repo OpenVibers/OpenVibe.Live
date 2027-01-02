@@ -133,4 +133,51 @@ router.post('/openre/slots', guard('live.openre.slot.bind'), async (req, res) =>
     }
 });
 
+// ── Live now, here and elsewhere (live.live_now.read) ───────────────────────────
+// GET /internal/live-now/:subject → { openvibe, twitch, kick, youtube, since, checked_at } (server/live-now): OpenVibe.Chat
+// covers private messages while somebody streams anywhere. null: nothing linked there, or it cannot be told.
+router.get('/live-now/:subject', guard('live.live_now.read'), async (req, res) => {
+    try {
+        return res.json(await require('../live-now').liveNow(req.params.subject));
+    } catch (err) {
+        if (err.status === 400) return http.sendProblem(res, 400, 'request.invalid', { detail: err.message, ctx: http.requestContext(req.headers) });
+        console.error('[Internal] live-now error:', err.message);
+        return res.status(500).json({ ok: false, error: 'live-now failed' });
+    }
+});
+
+// ── Live's one feed (live.openre.feed.write) ─────────
+// A new OpenRestream WebRTC worker took over a feed Live sends (its old one drains) and asks for it
+// (server/openre/live-feed.js move()). Only OpenRestream itself; the feed is announced again, so the answer is 202.
+const OPENRE_ONLY = { checkClaims: (c) => c.sub === 'svc:openre' && c.actor_type === 'service' && !c.on_behalf_of };
+router.put('/openre/feeds/:id', guard('live.openre.feed.write', OPENRE_ONLY), (req, res) => {
+    const ctx = http.requestContext(req.headers);
+    const b = req.body || {};
+    if (!/^[1-9][0-9]{0,15}$/.test(req.params.id) || typeof b.session_id !== 'string' || !b.session_id) {
+        return http.sendProblem(res, 400, 'request.invalid', { detail: 'a Live stream id and the session_id of the new worker', ctx });
+    }
+    if (!require('../openre/live-feed').move(Number(req.params.id), { sessionId: b.session_id })) {
+        return http.sendProblem(res, 404, 'live.feed_not_found', { detail: 'Live sends no feed for this stream', ctx });
+    }
+    return res.status(202).json({ live_stream_id: req.params.id, moving: true });
+});
+
+// ── The RTMP door (live.openre.feed.write, OpenRestream only; LIVE_RTMP_DOOR, off: 404) ─────────
+// OpenRestream holds an OBS connection and asks whether its key is Live's (server/streaming/rtmp-door.js). The answer
+// is not logged: a yes carries the one-time name the push uses.
+router.post('/openre/rtmp-key', guard('live.openre.feed.write', OPENRE_ONLY), async (req, res) => {
+    const ctx = http.requestContext(req.headers);
+    const door = require('../streaming/rtmp-door');
+    if (!door.enabled()) return http.sendProblem(res, 404, 'request.not_found', { detail: 'the RTMP door is off', ctx });
+    try {
+        const b = req.body || {};
+        const out = await door.ask({ key: b.key, address: b.address });
+        res.set('Cache-Control', 'no-store');
+        return res.status(out.status).json(out.body);
+    } catch (err) {
+        console.error('[Internal] openre/rtmp-key error:', err.message);
+        return res.status(500).json({ error: 'rtmp-key failed' });
+    }
+});
+
 module.exports = router;

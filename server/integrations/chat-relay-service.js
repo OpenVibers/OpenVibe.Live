@@ -11,16 +11,16 @@
  *   - Messages are transformed to OpenVibe.Live chat format with `role: 'external'`
  *   - Bridges auto-reconnect with exponential backoff on disconnect
  *   - All bridges are cleaned up when the stream ends
- *
- * Uses the same pattern as robotstreamer-service.js chat bridges.
  */
 const { logRelay } = require('../chat/relay-log');
+const roomOwner = require('./room-owner');
 const WebSocket = require('ws');
 const https = require('https');
 const http = require('http');
 
 const db = require('../db/database');
 const chatReads = require('../chat/chat-reads');
+const destinationsOf = (userId) => require('../openre/destinations').forUser(userId);
 
 // Kick's chat runs on Pusher with an app key Kick changes now and then (32cbd69e… stopped working in October 2026 with
 // "App key … not in this cluster"). Kick's own web client asks web.kick.com which realtime provider and credentials to
@@ -132,13 +132,15 @@ class ChatRelayService {
         if (!stream?.id || !stream?.user_id) return;
 
         // Load destinations scoped to this stream's managed_stream_id (slot),
-        // falling back to all user destinations if stream has no slot
+        // falling back to all user destinations if stream has no slot. The person's own store: Live's rows, or
+        // OpenRestream and the relay switches the Restream tab saved for a person on it (server/openre/destinations.js).
+        const store = await destinationsOf(stream.user_id);
         let destinations;
         if (stream.managed_stream_id) {
-            destinations = await db.getRestreamDestinationsByManagedStream(stream.managed_stream_id) || [];
+            destinations = await store.ofSlot(stream.managed_stream_id) || [];
         } else {
             // Legacy: un-slotted destinations only
-            const all = await db.getRestreamDestinationsByUserId(stream.user_id) || [];
+            const all = await store.ofUser(stream.user_id) || [];
             destinations = all.filter(d => !d.managed_stream_id);
         }
         for (const dest of destinations) {
@@ -271,7 +273,15 @@ class ChatRelayService {
         const liveStreams = await db.getLiveStreamsByUserId(userId) || [];
         if (!liveStreams.length) return;
 
-        const allDests = await db.getRestreamDestinationsByUserId(userId) || [];
+        let allDests;
+        try {
+            allDests = await (await destinationsOf(userId)).ofUser(userId) || [];
+        } catch (err) {
+            // Not read (OpenRestream did not answer): the bridges stay as they are rather than all stopping. A relay
+            // switched off was stopped by its route already (restream-routes.js stopForDestination).
+            console.warn(`[ChatRelay] Destinations of user ${userId} not read: ${err.message}`);
+            return;
+        }
 
         for (const stream of liveStreams) {
             // Filter destinations to those matching this stream's slot
@@ -449,15 +459,17 @@ class ChatRelayService {
             const channel = stream?.channel_id ? await db.getChannelById(stream.channel_id) : (stream ? await db.getChannelByUserId(stream.user_id) : null);
             hidden = !!(channel && chatReads.isRelayUserHidden(channel.id, bridge.platform, username));
         } catch { /* non-critical — allow message through on error */ }
+        // A log code typed by the room's owner, as the platform says it (extras.owner: { badge, login }; room-owner.js).
+        const ownsChannel = roomOwner.relayOwnsRoom(bridge.platform, bridge.channelName, extras.owner, String(message || ''));
         logRelay({ platform: bridge.platform, channel: bridge.channelName || null, channelName: bridge.channelName || null,
-            username, message, avatarUrl: extras.avatar || extras.avatar_url || null, streamId: bridge.streamId, hidden });
+            username, message, avatarUrl: extras.avatar || extras.avatar_url || null, streamId: bridge.streamId, hidden, ownsChannel });
         if (hidden) return; // Silently drop messages from hidden relay users
 
         // Chat persists, broadcasts, records the first chat and reads it aloud in one call.
         // Not awaited: the relay socket hands lines in sequence, and the welcome check ahead of
         // the send must not stall it. The catch keeps a surprise rejection off the process.
         const delivery = require('../chat/chat-delivery');
-        return this._deliverToChat(delivery, bridge, username, prefixedUsername, color, extras, String(message || '')).catch(() => { /* logged in chat-reads / chat-client */ });
+        return this._deliverToChat(delivery, bridge, username, prefixedUsername, color, { ...extras, ownsChannel }, String(message || '')).catch(() => { /* logged in chat-reads / chat-client */ });
     }
 
     /**
@@ -522,7 +534,7 @@ class ChatRelayService {
         try {
             const pc = require('./powerchat-platform');
             const stream = await db.getStreamById(bridge.streamId);
-            if (stream?.user_id && await pc.destRelayEnabled(bridge.destId) && await pc.slotRelayEnabled(bridge.streamId)) {
+            if (stream?.user_id && await pc.destRelayEnabled(bridge.destId, stream.user_id) && await pc.slotRelayEnabled(bridge.streamId)) {
                 await pc.forwardChat(stream.user_id, {
                     chatterName: prefixedUsername,
                     externalChatterId: `${bridge.platform}:${username}`,
@@ -563,8 +575,8 @@ class ChatRelayService {
 
     async _deliverToChat(delivery, bridge, username, prefixedUsername, color, extras, message) {
         // A channel's !sound commands (and the ones with a picture) work for Twitch, Kick and YouTube chatters too, as
-        // they do for OpenVibe accounts and RobotStreamer (12-16, the owner: "users on other platforms … can't use
-        // emotes or sound commands"). A registered !sound is played by Chat, attributed to the relayed name, and its
+        // they do for OpenVibe accounts (12-16, the owner: "users on other platforms … can't use emotes or sound
+        // commands"). A registered !sound is played by Chat, attributed to the relayed name, and its
         // raw "!cmd" text is not mirrored as well — the same as a native chatter.
         if (await this._relaySoundCommand(delivery, bridge, prefixedUsername, color, extras, message)) return;
         let first = false;
@@ -581,7 +593,7 @@ class ChatRelayService {
         await delivery.moderate('relay-record', { platform: bridge.platform, username });
         delivery.after(delivery.message({
             stream_id: bridge.streamId, username: prefixedUsername, message, message_type: 'chat', is_global: false,
-            source_platform: bridge.platform, mirror: true,
+            source_platform: bridge.platform, mirror: true, owns_channel: extras.ownsChannel === true ? true : undefined,
             frame: { role: 'external', profile_color: color, avatar_url: extras.avatar_url || undefined },
             tts: { identity_key: `${bridge.platform}:${prefixedUsername}` },
         }), (id) => this._relayFollowUps(bridge, username, prefixedUsername, message, extras, id));
@@ -635,12 +647,16 @@ class ChatRelayService {
 
                     // Parse display-name from tags if available
                     let displayName = username;
+                    let broadcaster = false;
                     if (tagsStr) {
                         const dnMatch = tagsStr.match(/display-name=([^;]*)/);
                         if (dnMatch && dnMatch[1]) displayName = dnMatch[1];
+                        const badges = /(?:^|;)badges=([^;]*)/.exec(tagsStr);
+                        broadcaster = !!badges && badges[1].split(',').some((b) => b.startsWith('broadcaster/'));
                     }
 
-                    this._broadcastMessage(bridge, displayName, message).catch(e => console.warn('[ChatRelay] Twitch message:', e.message));
+                    // The login (IRC prefix) and Twitch's broadcaster badge say who owns the room; the display name never does.
+                    this._broadcastMessage(bridge, displayName, message, { owner: { badge: broadcaster, login: username } }).catch(e => console.warn('[ChatRelay] Twitch message:', e.message));
                 }
             }
         });
@@ -762,7 +778,9 @@ class ChatRelayService {
                     const payload = safeJsonParse(msg.data);
                     if (!payload?.sender?.username || !payload?.content) break;
 
-                    this._broadcastMessage(bridge, payload.sender.username, payload.content).catch(e => console.warn('[ChatRelay] Kick message:', e.message));
+                    const badges = Array.isArray(payload.sender.identity?.badges) ? payload.sender.identity.badges : [];
+                    const owner = { badge: badges.some((b) => b && b.type === 'broadcaster'), login: typeof payload.sender.slug === 'string' ? payload.sender.slug : null };
+                    this._broadcastMessage(bridge, payload.sender.username, payload.content, { owner }).catch(e => console.warn('[ChatRelay] Kick message:', e.message));
                     break;
                 }
 
@@ -1031,7 +1049,7 @@ class ChatRelayService {
                         const name = it.authorDetails && it.authorDetails.displayName;
                         const sn = it.snippet || {};
                         const text = sn.displayMessage || (sn.textMessageDetails && sn.textMessageDetails.messageText);
-                        if (name && text) await this._broadcastMessage(bridge, name, text);
+                        if (name && text) await this._broadcastMessage(bridge, name, text, { owner: { badge: it.authorDetails.isChatOwner === true } });
                     }
                 }
                 bridge._ytFirstPoll = false;
@@ -1161,7 +1179,8 @@ class ChatRelayService {
                 const username = renderer.authorName?.simpleText || 'YouTube User';
                 const messageParts = renderer.message?.runs?.map(r => r.text || '').join('') || '';
                 if (messageParts) {
-                    await this._broadcastMessage(bridge, username, messageParts);
+                    const owner = Array.isArray(renderer.authorBadges) && renderer.authorBadges.some((b) => b?.liveChatAuthorBadgeRenderer?.icon?.iconType === 'OWNER');
+                    await this._broadcastMessage(bridge, username, messageParts, { owner: { badge: owner } });
                 }
             }
 

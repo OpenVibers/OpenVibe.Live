@@ -71,9 +71,10 @@ const away = (sel, width, state, chat) => (sel === '#btn-stats' && width <= 420)
 
 // Words, not presses: no 44 px floor, and a screen reader reads their text.
 const READOUT = new Set(['#dvr-time-display', '#uptime-badge', '#dvr-preview']);
-// What today's bar lacks (docs/player-controls.md, "What the walk found"): Shared's timeline has both (a named slider,
-// 44 px buttons), so with the shared bar they are demanded. Nothing else may join them.
-const TODAY = { '#dvr-progress-bar': 'name', '#dvr-share-btn': 'size' };
+// What today's bar lacks (docs/player-controls.md, "What the walk found"): Shared's timeline has a named slider
+// and 44 px buttons, but its 28 px track still lacks a 44 px touch target. Nothing else may join these gaps.
+const TODAY = { '#dvr-progress-bar': ['name', 'size'], '#dvr-share-btn': ['size'] };
+const SHARED_TODAY = { '#dvr-progress-bar': ['size'] };
 // Tab: every control in the row takes the focus in turn. Live's own bar is no slider (its keys are the player's, ← and →,
 // walked below), so with the switch off it is the one control Tab passes; the shared bar is a slider and is demanded.
 const TAB_TODAY = new Set(['#dvr-progress-bar']);
@@ -315,8 +316,9 @@ const inPage = [setup, rewind, stage, vertical, measure, preview, tabbed].map((f
                         `${L}: ${r.name} is on the video, not below it (${JSON.stringify(c)} in ${JSON.stringify(m.box)})`);
                     assert.ok(c.reached, `${L}: a press on ${r.name} reaches it, not ${c.at} (${JSON.stringify(c)} in ${JSON.stringify(m.box)})`);
                     if (READOUT.has(r.sel)) continue;
-                    if (touch && r.sel !== '#dvr-progress-bar' && (shared || TODAY[r.sel] !== 'size')) assert.ok(c.height >= 44, `${L}: ${r.name} is at least 44 px tall on touch (${JSON.stringify(c)})`);
-                    if (shared || TODAY[r.sel] !== 'name') assert.ok(await spoken(at(r)), `${L}: a screen reader names ${r.name}`);
+                    const gaps = (shared ? SHARED_TODAY : TODAY)[r.sel] || [];
+                    if (touch && !gaps.includes('size')) assert.ok(c.height >= 44, `${L}: ${r.name} is at least 44 px tall on touch (${JSON.stringify(c)})`);
+                    if (!gaps.includes('name')) assert.ok(await spoken(at(r)), `${L}: a screen reader names ${r.name}`);
                 }
                 if (shared) assert.strictEqual(await spoken('#video-overlay .ovtl-track'), 'Seek', `${L}: the shared bar is a slider named "Seek"`);
                 if (folded.length) await p.evaluate('document.querySelector("#video-overlay .ov-player-more").click()');

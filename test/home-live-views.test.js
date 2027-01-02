@@ -42,7 +42,7 @@ const src = home.slice(start, home.indexOf('\n}', start) + 2);
 const blank = () => '';
 const deps = {
     channelPath: (name) => '/@' + name, _streamTopics: () => [], esc: String,
-    ovLabelsAttr: blank, _thumbTint: blank, thumbImg: blank, _stageLive: blank, _liveBg: blank, _livePill: () => '<span class="stream-card-live"></span>',
+    ovLabelsAttr: blank, _thumbTint: blank, thumbImg: blank, _stageLive: blank, _livePill: () => '<span class="stream-card-live"></span>',
     streamTypeBadge: blank, ovLabelChips: blank, _avatarSpan: blank, _ovNameAttr: blank,
     _cardAiHTML: blank, _catChipHtml: blank, _catInferred: blank, formatUptime: () => '0m', formatDuration: blank, timeAgo: blank, videoHref: blank,
     ovViewAttr: (kind, id) => kind === 'stream' ? ` data-ov-view="live:stream:${id}"` : '',

@@ -132,6 +132,11 @@
                             </div>
                         </div>
                     </div>
+                    <!-- Everybody plays: the stream's poll, under the player (public/js/everybody-plays.js, LIVE_POLLS) -->
+                    <section class="ov-poll ch-poll" id="ch-poll" hidden></section>
+                    <!-- A stage game's keys on a phone held upright: their own strip under the picture, under the robot's
+                         frame (channel.css .ch-bot-keys; shown only once the frame has said its game takes keys). -->
+                    <div class="ch-bot-keys-room" aria-hidden="true"></div>
                     <!-- OpenVibe.Bot robot panel for a channel bound to a robot (LIVE_BOT_EMBED; filled by public/js/bot-embed.js) -->
                     <!-- One head row: the name, two places for the controls (on the video, under it), and three icons: pop
                          out, hide, the robot's own page (12-01, the owner: four modes were "a hot mess"; the row and the

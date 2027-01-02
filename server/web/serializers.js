@@ -43,7 +43,7 @@ function publicManagedStream(ms) {
 /** A channel row as anyone may see it. `weather_enabled` replaces the ZIP it is derived from. */
 function publicChannel(ch) {
     if (!ch || typeof ch !== 'object') return ch;
-    const out = omit(ch, [...ALWAYS_SECRET, 'weather_zip', 'vod_recording_enabled', 'force_vod_recording_disabled', 'bot_robot_id', 'bot_controls_mode']);
+    const out = omit(ch, [...ALWAYS_SECRET, 'weather_zip', 'vod_recording_enabled', 'force_vod_recording_disabled', 'bot_robot_id', 'bot_controls_mode', 'raids_from']);
     if (!('weather_enabled' in out)) out.weather_enabled = !!(ch.weather_zip && ch.weather_detail && ch.weather_detail !== 'off');
     return out;
 }
@@ -69,6 +69,18 @@ function publicBenchPoll(row) {
     const voteCounts = typeof row.vote_counts === 'string' ? JSON.parse(row.vote_counts) : row.vote_counts;
     return { round_id: row.round_id, stream_id: Number(row.stream_id), kind_id: row.kind_id, prompt: row.prompt, status: row.status,
         closes_at: row.closes_at, entries: entries || null, vote_counts: voteCounts || null, judgement_id: row.judgement_id || null };
+}
+
+/**
+ * A media request as the queue and its managers see it. Server file paths (file_path) and raw yt-dlp
+ * output (last_error: hosts, ports, HTTP errors) stay on the server; `failed` says there was an error.
+ * The player's own failure reason comes from GET /queue/:id/stream-url, which already decides who sees it.
+ */
+function publicMediaRequest(r) {
+    if (!r || typeof r !== 'object') return r;
+    const { file_path, last_error, ...rest } = r;
+    void file_path;
+    return { ...rest, failed: !!last_error };
 }
 
 // ── Feed items (server/content/feed.js) ───────────────────────────────────────────────────────
@@ -123,8 +135,6 @@ const CHAT_PREVIEW_RELAYS = {
     kick: { platform: 'kick', color: '#53fc18' },
     youtube: { platform: 'youtube', color: '#ff0000' },
     yt: { platform: 'youtube', color: '#ff0000' },
-    rs: { platform: 'rs', color: '#7dd3fc' },
-    robotstreamer: { platform: 'rs', color: '#7dd3fc' },
 };
 const CHAT_PREVIEW_ROLE_COLORS = { owner: '#f39c12', admin: '#f39c12', streamer: '#e74c3c', global_mod: '#2ecc71', mod: '#2ecc71', moderator: '#2ecc71', subscriber: '#3498db' };
 const CHAT_PREVIEW_ADMIN_ROLES = new Set(['owner', 'admin']);
@@ -221,4 +231,4 @@ function findSecrets(value, path = '$', out = []) {
     return out;
 }
 
-module.exports = { ALWAYS_SECRET, omit, publicManagedStream, publicChannel, publicStream, publicUserProfile, publicBenchPoll, publicFeedItem, publicChatPreviewMessage, findSecrets };
+module.exports = { ALWAYS_SECRET, omit, publicManagedStream, publicChannel, publicStream, publicUserProfile, publicBenchPoll, publicMediaRequest, publicFeedItem, publicChatPreviewMessage, findSecrets };

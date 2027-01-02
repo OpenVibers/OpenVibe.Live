@@ -8,17 +8,17 @@ const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
 
 const el = (cls = '') => {
     const classes = new Set(cls.split(' ').filter(Boolean));
-    const e = { style: {}, kids: [], isConnected: false, classList: { add: (...c) => c.forEach((x) => classes.add(x)), remove: (...c) => c.forEach((x) => classes.delete(x)), contains: (c) => classes.has(c) },
+    const e = { style: { setProperty: (k, v) => e.said.push([k, v]) }, said: [], kids: [], isConnected: false, classList: { add: (...c) => c.forEach((x) => classes.add(x)), remove: (...c) => c.forEach((x) => classes.delete(x)), contains: (c) => classes.has(c), toggle: (c, on) => (on ? classes.add(c) : classes.delete(c), on) },
         appendChild(k) { e.kids.push(k); k.isConnected = true; k.up = e; return k; }, remove() { e.isConnected = false; if (e.up) e.up.kids = e.up.kids.filter((x) => x !== e); }, querySelector: () => null };
     return e;
 };
-function page({ ends = false } = {}) {
+function page({ ends = false, viewport, innerHeight } = {}) {
     const body = el('fcw-body'), widget = el(), heard = {}, went = [], mounts = [];
     widget.querySelector = (s) => (s === '.fcw-body' ? body : null);
     const frame = { contentWindow: { posted: [], postMessage(m, o) { this.posted.push([m, o]); } } };
     const root = { document: { getElementById: (id) => (id === 'floating-chat-widget' ? widget : null), createElement: () => el() },
         addEventListener: (n, fn) => { heard[n] = fn; }, removeEventListener: (n) => { delete heard[n]; },
-        OpenVibeChatEmbed: { mount(host, o) { const h = { frame, gone: 0, destroy() { h.gone++; } }; mounts.push({ host, o, h }); return h; } } };
+        OpenVibeChatEmbed: { mount(host, o) { const h = { frame, gone: 0, destroy() { h.gone++; } }; mounts.push({ host, o, h }); return h; } }, visualViewport: viewport, innerHeight };
     new Function('window', 'getStoredAuthToken', 'doLogin', 'fcwMinimize', 'navigate', '_chatHopWouldEndBroadcast', 'toast', 'console', read('public/js/chat-window.js'))(
         root, () => 'person-token', () => went.push('login'), () => went.push('minimized'), (p) => went.push(p), () => ends, (t) => went.push(['toast', t]), { info() {} });
     return { root, widget, body, heard, went, mounts, frame, chat: root.OVLiveChatWindow };
@@ -61,14 +61,17 @@ function page({ ends = false } = {}) {
 }
 {
     // A phone's keyboard: the window learns the height it leaves; a page zoomed by hand does not count as one.
-    const p = page(), said = [];
-    p.widget.style.setProperty = (k, v) => said.push([k, v]);
-    const v = p.root.visualViewport = { height: 321.4, scale: 1, addEventListener: (n, fn) => { v.on = fn; }, removeEventListener: (n, fn) => { if (v.on === fn) v.on = null; } };
+    const v = { height: 321.4, scale: 1, addEventListener: (n, fn) => { v.on = fn; }, removeEventListener: (n, fn) => { if (v.on === fn) v.on = null; } };
+    const p = page({ viewport: v, innerHeight: 321 }), keyboard = () => p.widget.classList.contains('is-keyboard');
+    assert.strictEqual(typeof v.on, 'function', 'listens from the start, before any frame');
     p.chat.mount();
-    v.height = 150; v.on();
-    v.scale = 2; v.height = 75; v.on();
-    assert.deepStrictEqual(said, [['--fcw-vh', '321px'], ['--fcw-vh', '150px']]);
-    p.chat.unmount(); assert.strictEqual(v.on, null, 'nothing listens after the window is gone');
+    assert.ok(!keyboard(), 'a low window with no keyboard keeps where it was dragged');
+    v.height = 300; v.on(); assert.ok(!keyboard(), 'a browser bar is not a keyboard');
+    v.height = 150; v.on(); assert.ok(keyboard(), 'a keyboard: the window stays above it');
+    v.scale = 2; v.height = 75; v.on(); assert.ok(keyboard(), 'a zoom changes nothing');
+    assert.deepStrictEqual(p.widget.said.filter((x, i, a) => !i || x[1] !== a[i - 1][1]), [['--fcw-vh', '321px'], ['--fcw-vh', '300px'], ['--fcw-vh', '150px']]);
+    p.chat.unmount(); assert.strictEqual(typeof v.on, 'function', 'Live\'s own list, back after the frame, still follows the keyboard');
+    v.scale = 1; v.height = 321; v.on(); assert.ok(!keyboard(), 'the keyboard gone: the window is free again');
 }
 {
     const p = page({ ends: true });

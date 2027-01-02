@@ -26,6 +26,7 @@ function chunkOpensVod(stream, buffer) {
 const { requireAuth, optionalAuth } = require('../auth/auth');
 const permissions = require('../auth/permissions');
 const access = require('./access');
+const { isPublic } = require('./lookups');
 const { inVodTime, resolveMapping, streamBounds } = require('./vod-time');
 const { captionLang, speechRowLang, trackLang } = require('../ai/caption-lang');
 const { mediaPlanOf, verifiedSourceRevision } = require('./source-revision');
@@ -427,7 +428,7 @@ router.get('/:id/live-info', optionalAuth, async (req, res) => {
 router.get('/', optionalAuth, async (req, res) => {
     try {
         const out = await media.listVods(await usernameToUserId(req.query), { whole: true });
-        const vods = (await Promise.all((out?.vods || (Array.isArray(out) ? out : [])).filter(v => !isGhostVod(v)).map(withUserFields))).map((v) => takeViews(v));
+        const vods = (await Promise.all((out?.vods || (Array.isArray(out) ? out : [])).filter(isPublic).filter(v => !isGhostVod(v)).map(withUserFields))).map((v) => takeViews(v));
         res.json({
             vods,
             total: out?.total ?? vods.length,
@@ -471,13 +472,16 @@ router.post('/bulk-delete-old', requireAuth, async (req, res) => {
             const t = Date.parse(String(row.created_at || '').replace(' ', 'T') + (String(row.created_at || '').includes('Z') ? '' : 'Z'));
             return Number.isFinite(t) && t <= cutoff;
         };
-        let vodCount = 0, clipCount = 0;
+        let vodCount = 0, clipCount = 0, vodFailed = 0, clipFailed = 0;
         if (deleteVods) {
             const out = await media.listVods({ user_id: req.user.id, include_private: 1, limit: 1000 });
             for (const v of (out?.vods || [])) {
                 if (!tooOld(v) || v.is_recording) continue;
-                if (action === 'delete') { if (await media.deleteVod(v.id).then(() => true, () => false)) await purge.afterDelete('vod', v.id); }
-                else await media.updateVod(v.id, { visibility: action }).then(() => require('../rundown/visibility').noteVodChange(v.id, v.stream_id, action, [])).catch(() => {});
+                // Only what Media confirmed counts: a refused or timed-out call is reported as failed, not done.
+                const ok = await (action === 'delete' ? media.deleteVod(v.id) : media.updateVod(v.id, { visibility: action })).then(() => true, () => false);
+                if (!ok) { vodFailed++; continue; }
+                if (action === 'delete') await purge.afterDelete('vod', v.id);
+                else await require('../rundown/visibility').noteVodChange(v.id, v.stream_id, action, []).catch(() => {});
                 vodCount++;
             }
         }
@@ -488,13 +492,15 @@ router.post('/bulk-delete-old', requireAuth, async (req, res) => {
                 // A clip of another channel is under that channel's rules here too, as it is one by one (clips.js).
                 const { deleteRight, visibilityRight } = require('./clips').rights;
                 if (await (action === 'delete' ? deleteRight : visibilityRight)(req.user, c) !== 'yes') continue;
-                if (action === 'delete') { if (await media.deleteClip(c.id).then(() => true, () => false)) await purge.afterDelete('clip', c.id); }
-                else await media.updateClip(c.id, { visibility: action }).catch(() => {});
+                const ok = await (action === 'delete' ? media.deleteClip(c.id) : media.updateClip(c.id, { visibility: action })).then(() => true, () => false);
+                if (!ok) { clipFailed++; continue; }
+                if (action === 'delete') await purge.afterDelete('clip', c.id);
                 clipCount++;
             }
         }
-        if (action !== 'delete') return res.json({ olderThanDays, action, updated: { vods: vodCount, clips: clipCount } });
-        res.json({ olderThanDays, deleted: { vods: vodCount, clips: clipCount }, filesDeleted: { vods: vodCount, clips: clipCount }, fileDeleteErrors: 0 });
+        const failed = { vods: vodFailed, clips: clipFailed };
+        if (action !== 'delete') return res.json({ olderThanDays, action, updated: { vods: vodCount, clips: clipCount }, failed });
+        res.json({ olderThanDays, deleted: { vods: vodCount, clips: clipCount }, filesDeleted: { vods: vodCount, clips: clipCount }, fileDeleteErrors: 0, failed });
     } catch (err) {
         mediaErr(res, err, 'Failed to bulk delete old media');
     }
@@ -644,13 +650,26 @@ async function contextRecap(req, data) {
     if (!sid) return { recap: null, own: false };
     try {
         const recaps = require('../recap/recap');
-        const r = await recaps.getRecap(sid);
-        if (!r || !r.write) return { recap: null, own: false };
-        const view = { stream_id: sid, grade: r.write.grade, headline: r.write.headline, moment: r.write.moment || null };
-        // Asked of the stored report itself (exact): the same chain read decides, and a superseded one is not shown.
-        if (await recaps.shownToEveryone(r.stream && r.stream.id != null ? r.stream.id : sid, { exact: true })) return { recap: view, own: false };
-        const owner = r.streamer && r.streamer.id != null ? r.streamer.id : (data.streamer && data.streamer.id);
-        return req.user && req.user.id != null && Number(req.user.id) === Number(owner) ? { recap: view, own: true } : { recap: null, own: false };
+        // Made from the report as it is stored after the waits below (recaps.unchangedSince): the AI's words removed while
+        // Media was asked, a rebuild or an erase is made again from its new version; still changing after a few tries, no
+        // report line this time (2026-12-31 review of 16c8ca15).
+        for (let attempt = 0; attempt < recaps.SETTLE_TRIES; attempt++) {
+            const stored = await recaps.storedRecap(sid);
+            // Its "moment" line and headline name only clips Media lists as public now (withClipsNow).
+            const r = stored && await recaps.withClipsNow(stored.report);
+            if (!r || !r.write) return { recap: null, own: false };
+            const view = { stream_id: sid, grade: r.write.grade, headline: r.write.headline, moment: r.write.moment || null };
+            // Asked of the stored report itself (exact): the same chain read decides, and a superseded one is not shown.
+            let out;
+            if (await recaps.shownToEveryone(r.stream && r.stream.id != null ? r.stream.id : sid, { exact: true })) out = { recap: view, own: false };
+            else {
+                const owner = r.streamer && r.streamer.id != null ? r.streamer.id : (data.streamer && data.streamer.id);
+                if (!(req.user && req.user.id != null && Number(req.user.id) === Number(owner))) return { recap: null, own: false };
+                out = { recap: view, own: true };
+            }
+            if (await recaps.unchangedSince(stored)) return out;
+        }
+        return { recap: null, own: false };
     } catch { return { recap: null, own: false }; }
 }
 
@@ -1763,3 +1782,4 @@ module.exports.isGhostVod = isGhostVod;
 module.exports.chunkOpensVod = chunkOpensVod;
 module.exports.pipsForVod = pipsForVod;
 module.exports.presentRecordingShape = presentRecordingShape;
+module.exports.contextRecap = contextRecap;

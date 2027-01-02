@@ -9,7 +9,8 @@
  *     (Producer 'trace' events, asked for until the first one), so a source that sends and leaves within a second is
  *     seen. Aggregate stats cannot prove media: their transport bytes include padding-only packets;
  *   - RTMP: a complete audio or video message with a media body arrives on the publisher's RTMP stream.
- *     The watch starts before the database has resolved the stream. Codec configuration and control aren't media;
+ *     The watch starts before the database has resolved the stream. Codec configuration and control aren't media.
+ *     It goes on until the publication ends and keeps when media last came (flow, for the recorder and dead air);
  *   - JSMPEG: the first MPEG picture slice or complete MP2 audio frame in each encoder request;
  *   - a mirrored OpenRestream session: it is live when Live is told (the note is made in server/openre/).
  * Nothing starts at boot or at module load (drill mode, test/drill-mode.test.js): a watch begins when a producer or a
@@ -34,6 +35,17 @@ const RETRY_MS = [250, 1000];
 // until it binds or expires, even if the socket has already started another publication.
 const watching = new Map();
 const RTMP_EVIDENCE_WAIT_MS = 5 * 60 * 1000;
+
+// Whether an RTMP publisher still sends (12-31: OBS connected 15 to 35 minutes sending nothing; the recorder made 11 to 15
+// parts of the server's last cached seconds). Each publication keeps `flow` = { at, count }: when its latest audio or
+// video message with a media body came, and how many came. Two numbers written in place per message: no allocation and
+// no timer. `clock` is what `at` is read from (a test runs it by hand).
+const clock = { now: () => Date.now() };
+const MEDIA_FRESH_MS = 10 * 1000;
+/** Media arrived within the last 10 s (or `withinMs`). A publication that sent nothing yet is not flowing. */
+function mediaFlowing(flow, withinMs = MEDIA_FRESH_MS) {
+    return !!flow && flow.count > 0 && clock.now() - flow.at <= withinMs;
+}
 
 /**
  * Stamp streams.media_seen_at for a stream, once. → true when this call is the one that stamped it. Never rejects.
@@ -114,7 +126,7 @@ function watchSfuProducer(roomId, producer) {
  */
 function watchRtmpSession(nms, sessionId, { trackPicture = false } = {}) {
     const idle = { bind() {}, forget() {}, isCurrent: () => false, recordingReady: () => false,
-        waitForPicture: async () => 'gone' };
+        waitForPicture: async () => 'gone', flow: { at: 0, count: 0 } };
     const key = String(sessionId);
     if (watching.has(key)) return idle; // NMS does not accept another publish until the current one unpublishes.
     const session = nms?.getSession?.(sessionId);
@@ -127,6 +139,7 @@ function watchRtmpSession(nms, sessionId, { trackPicture = false } = {}) {
     let pictureTimer, picturePromise, resolvePicture;
     let socket = session.socket;
     let release;
+    const flow = { at: 0, count: 0 };
     const unwatch = () => {
         release?.();
         release = null;
@@ -137,7 +150,6 @@ function watchRtmpSession(nms, sessionId, { trackPicture = false } = {}) {
         clearTimeout(pictureTimer);
         resolvePicture?.(state);
         resolvePicture = null;
-        if (sent || closedEvidence) unwatch();
     };
     const detach = () => {
         unwatch();
@@ -145,9 +157,9 @@ function watchRtmpSession(nms, sessionId, { trackPicture = false } = {}) {
         socket = null;
         if (watching.get(key) === entry) watching.delete(key);
     };
+    // The evidence is settled, but the watch goes on until the publication ends (detach): it keeps `flow`.
     const closeEvidence = () => {
         closedEvidence = true;
-        if (picture !== 'pending') unwatch();
         clearTimeout(expiry);
     };
     const forget = () => {
@@ -166,10 +178,11 @@ function watchRtmpSession(nms, sessionId, { trackPicture = false } = {}) {
         else forget();
     };
     release = watchRtmpMediaPayload(session, (kind) => {
-        if (kind === 'video') finishPicture('video');
+        flow.at = clock.now();
+        flow.count++;
+        if (picture === 'pending' && kind === 'video') finishPicture('video');
         if (sent || closedEvidence) return;
         sent = true;
-        if (picture !== 'pending') unwatch();
         if (id) void stamp();
     });
     const isCurrent = () => watching.get(key) === entry && nms.getSession(sessionId) === session
@@ -198,6 +211,7 @@ function watchRtmpSession(nms, sessionId, { trackPicture = false } = {}) {
         },
         streamPath: session.publishStreamPath,
         messageStreamId: session.publishStreamId,
+        flow,
     };
     const expiry = setTimeout(closeEvidence, RTMP_EVIDENCE_WAIT_MS).unref();
     watching.set(key, entry);
@@ -253,4 +267,4 @@ function jsmpegRequestNotifier(streamKey, { onMedia = null } = {}) {
     };
 }
 
-module.exports = { note, watchSfuProducer, watchRtmpSession, endRtmpSession, noteJsmpegKey, jsmpegStreamIdForKey, jsmpegRequestNotifier, streamIdOfRoom, _noted: noted, _watching: watching };
+module.exports = { note, watchSfuProducer, watchRtmpSession, endRtmpSession, mediaFlowing, MEDIA_FRESH_MS, noteJsmpegKey, jsmpegStreamIdForKey, jsmpegRequestNotifier, streamIdOfRoom, _noted: noted, _watching: watching, _clock: clock };

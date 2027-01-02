@@ -151,7 +151,11 @@ async function exercise() {
         await settle();
         OVLabels.apply();
         await settle();
+        // Nothing plays by itself (2027-01-01): the thumbnail stands there until somebody asks for the live picture.
+        check(!video() && !one('.hf-media canvas'), 'the card opened as a picture');
+        await ask();
     };
+    const ask = async () => { const b = one('.hf-peek'); if (b && !b.hidden && b.getAttribute('aria-pressed') !== 'true') { b.click(); await settle(); } };
     const refresh = async url => { stream.preview_url = url; fire(30000); await settle(); };
     const frame = async v => {
         check(v, 'expected a video waiting for a frame');
@@ -186,6 +190,8 @@ async function exercise() {
                 still();
                 one('.ov-labels-gate').click();
                 await settle();
+                still();   // opened, it is a picture like any other
+                await ask();
             }
             await playable();
         });
@@ -291,6 +297,7 @@ async function exercise() {
             stream.endpoint = { videoPort: 9714, wsUrl: 'ws://relay.invalid:9714' };
             fire(30000);
             await settle();
+            if (!from) await ask();   // the live picture that was on moves by itself; a thumbnail waits for a hand
             check(window.relay !== first && relay.url === 'ws://relay.invalid:9714', 'the relay is opened where the stream is now');
             check(!first || first.destroyed, 'the old relay is released');
             relayPending();
@@ -352,6 +359,8 @@ async function exercise() {
         await mount(null);
         still();
         await refresh(playlist);
+        still();   // a playlist that comes later plays no more by itself than one that was there
+        await ask();
         await playable();
         await refresh(null);
         still();
@@ -372,6 +381,7 @@ async function exercise() {
         still();
         one('.ov-labels-gate').click();
         await settle();
+        await ask();
         await playable();
     });
     await run('previous release app.js: Show starts the player', async () => {
@@ -382,6 +392,7 @@ async function exercise() {
             still();
             one('.ov-labels-gate').click();
             await settle();
+            await ask();
             await playable();
         } finally { window.previousRelease = false; }
     });
@@ -785,6 +796,7 @@ async function exercise() {
         still();
         const img = one('.hf-frame');
         await refresh(playlist);
+        await ask();
         const pending = video();
         check(img.isConnected && pending && getComputedStyle(pending).visibility === 'hidden', 'the still stays the picture while the playlist starts');
         await frame(pending);

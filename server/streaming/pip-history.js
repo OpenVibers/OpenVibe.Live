@@ -37,7 +37,10 @@ async function tick(nowMs = Date.now()) {
         const start = history.epochMs(host.started_at);
         if (start == null) continue;
         const nowSec = Math.max(0, Math.round((nowMs - start) / 100) / 10);
-        const live = (await db.getPipsForManagedStream(host.managed_stream_id)).filter((p) => p.live && p.stream_id);
+        // A viewer's read, on purpose: every VOD reader gets these spans (vods.js pipsForVod knows no reader), so the
+        // streamer's own unlisted slot over a listed stream is not kept, as it is not shown live (its stream's number
+        // and title would point at the slot whose name is the only key to it).
+        const live = (await db.getPipsForManagedStream(host.managed_stream_id, { own: false })).filter((p) => p.live && p.stream_id);
         if (!live.length) continue;
         const open = await db.all(`SELECT id, at_sec, end_sec, detail FROM stream_history
             WHERE stream_id = ? AND kind = 'pip' AND end_sec >= ? ORDER BY id DESC LIMIT 50`, [host.id, nowSec - (TICK_MS * 1.5) / 1000]);

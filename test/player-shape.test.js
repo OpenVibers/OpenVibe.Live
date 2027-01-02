@@ -31,17 +31,17 @@ function element(tag, props = {}) {
         classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c), contains: (c) => classes.has(c), toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)) },
         addEventListener(t, f) { (listeners[t] = listeners[t] || []).push(f); },
         fire(t) { for (const f of listeners[t] || []) f(); },
-        setAttribute() {}, insertBefore(c) { this.children.unshift(c); },
-        getContext: () => ({ drawImage() {} }),
+        setAttribute() {}, insertBefore(c) { this.children.unshift(c); }, append(...all) { this.children.push(...all); },
+        getContext() { const el = this; return { drawImage() { el.painted = (el.painted || 0) + 1; }, fillRect() {} }; },
         get firstChild() { return this.children[0] || null; },
         vars,
     }, props);
 }
 
 function load({ store = {}, reduce = false, motion = null } = {}) {
-    const observers = [], resizes = [];
+    const observers = [], resizes = [], ticks = [];
     const ctx = {
-        window: {}, console, Math, JSON, Number, Object, setInterval: () => 1, clearInterval() {},
+        window: {}, console, Math, JSON, Number, Object, Date, setInterval: (f, ms) => { ticks.push({ f, ms }); return ticks.length; }, clearInterval() {},
         document: { hidden: false, createElement: (t) => element(t), documentElement: { getAttribute: (k) => (k === 'data-ov-motion' ? motion : null) } },
         navigator: {},
         matchMedia: () => ({ matches: reduce }),
@@ -54,7 +54,7 @@ function load({ store = {}, reduce = false, motion = null } = {}) {
     ctx.window.window = ctx.window;
     vm.createContext(ctx);
     vm.runInContext(read('public/js/player-shape.js'), ctx);
-    return { api: ctx.window.OVPlayerShape, store, mutate: () => observers.forEach((o) => o.cb()), resize: () => resizes.forEach((o) => o.cb()) };
+    return { ticks, api: ctx.window.OVPlayerShape, store, mutate: () => observers.forEach((o) => o.cb()), resize: () => resizes.forEach((o) => o.cb()) };
 }
 
 const ratio = (box) => Number(box.vars['--video-ar']);
@@ -193,6 +193,34 @@ const near = (a, b) => Math.abs(a - b) < 0.001;
     reads = 0;
     api.hint(box, 16 / 9);
     assert.strictEqual(reads, 0, 'a new shape reads nothing either');
+}
+
+// ── The sides flow (2027-01-01, the owner: "super jarring and not smooth/seamless"): each sample is painted into the layer
+//    nobody sees and melts in for exactly as long as the next one takes to come. ──
+{
+    const { api, resize, ticks } = load();
+    const box = element('div', { clientWidth: 1370, clientHeight: 668 });
+    const video = element('video', { videoWidth: 608, videoHeight: 1080, readyState: 4 });
+    api.watch(video, box, { key: 'upright' });
+    video.fire('playing');
+    api.hint(box, 608 / 1080);
+    resize();
+    const glow = box.children[0], [under, over] = glow.children;
+    assert.ok(glow.classList.contains('is-on') && under.painted && over.painted, 'both layers start with a picture');
+    assert.strictEqual(ticks.length, 1);
+    const shown = () => over.classList.contains('is-in');
+    for (let n = 0; n < 6; n++) {
+        const before = [under.painted, over.painted], was = shown();
+        ticks[0].f();
+        assert.deepStrictEqual([under.painted, over.painted, shown()], [...before, was], 'nothing is painted while a fade is under way, whatever the clock says');
+        over.fire('transitionend');
+        assert.strictEqual(shown(), !was, 'the fade ended: the other layer comes in');
+        assert.ok(was ? over.painted === before[1] && under.painted > before[0] : under.painted === before[0] && over.painted > before[1], 'only the hidden layer was painted');
+    }
+    const css = read('public/css/features/channel.css');
+    const fade = /\.player-shape-glow \.is-over \{[^}]*transition: opacity ([\d.]+)s linear/.exec(css);
+    assert.ok(fade && Math.abs(fade[1] * 1000 - ticks[0].ms) < 1, 'the fade lasts from one sample to the next, at an even pace');
+    assert.ok(!/\.player-shape-glow[^{]*\{[^}]*filter/.test(css), 'and nothing is blurred on every sample');
 }
 
 console.log('✅ player shape: any ratio, resolution drops ignored, turns followed, remembered per channel, thumbnail hint, canvas, wiring, no forced layout');

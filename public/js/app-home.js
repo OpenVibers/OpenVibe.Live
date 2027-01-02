@@ -5,14 +5,21 @@
    route (public/features.json); it runs after app.js and relies on app.js globals.
    ═══════════════════════════════════════════════════════════════ */
 
+/** How many of the AI viewers the Watching number counts: '' with none, else "includes N AI viewers", "includes X of N
+ *  AI viewers" or "N AI viewers not counted". No included count (a server before it) counts them all, as it did then.
+ *  The home's Watching title and the stats panel (stats-nerds.js) both say it with these words. */
+function _homeAiCountWords(aiNow, aiIncludedNow) {
+    const raw = Math.max(0, Number(aiNow) || 0);
+    if (!raw) return '';
+    const included = aiIncludedNow == null || aiIncludedNow === '' || !Number.isFinite(Number(aiIncludedNow)) ? raw : Math.max(0, Number(aiIncludedNow));
+    if (included >= raw) return `includes ${raw} AI viewers`;
+    if (included > 0) return `includes ${included} of ${raw} AI viewers`;
+    return `${raw} AI viewers not counted`;
+}
 /** Title for the Watching reading: the raw AI share stays visible, but only the counted part is said to be included. */
 function _homeWatchTitle(aiNow, aiIncludedNow) {
-    const raw = Math.max(0, Number(aiNow) || 0);
-    if (!raw) return 'Viewers watching right now';
-    const included = aiIncludedNow == null || aiIncludedNow === '' || !Number.isFinite(Number(aiIncludedNow)) ? raw : Math.max(0, Number(aiIncludedNow));
-    if (included >= raw) return `Viewers watching right now · includes ${raw} AI viewers`;
-    if (included > 0) return `Viewers watching right now · includes ${included} of ${raw} AI viewers`;
-    return `Viewers watching right now · ${raw} AI viewers not counted`;
+    const words = _homeAiCountWords(aiNow, aiIncludedNow);
+    return `Viewers watching right now${words ? ` · ${words}` : ''}`;
 }
 /**
  * Stale-while-revalidate for public GET payloads.
@@ -142,8 +149,11 @@ let _heroCopyPaused = false;
 function _heroFillLine(line, phrase) {
     const act = line.querySelector('.hero-activity');
     line.querySelector('.hero-rotate').textContent = phrase;
-    act.textContent = OVHomeHeroCopy.activity(_heroSloganView?.activities, phrase);
-    act.toggleAttribute('data-compact', OVHomeHeroCopy.compactActivity(act.textContent));
+    const H = window.OVHomeHeroCopy;
+    if (H) {
+        act.textContent = H.activity(_heroSloganView?.activities, phrase);
+        act.toggleAttribute('data-compact', H.compactActivity(act.textContent));
+    }
 }
 
 function _setHeroAudience(copy, phrase) {
@@ -235,7 +245,8 @@ function _measureHeroCopy(copy, all) {
 }
 
 // The headline and the line under it turn word by word (12-26, the owner: "make this way more animated/effects in a smooth
-// seamless way"): the old words lift and dissolve, the new ones rise into focus, and a glint runs over them. Both are drawn
+// seamless way"): the old words lift and fade, the new ones rise into place (only what the browser moves without painting:
+// 2027-01-01, a blur and a glint on each word kept the page busy). Both are drawn
 // by copies laid over the line; the line itself holds its words, its place and its name for a screen reader all the while.
 // The words change at once; the copies are laid over the line in the Frame's beat, from the box it reads there (12-29:
 // read here, it laid out a page that had just changed). The line keeps its box while its words change (its room is kept
@@ -257,17 +268,16 @@ function _heroGhost(line, at) {
     }
     return { ghost, words };
 }
-function _heroTurn(line, old, at, { rise, blur, step }) {
+function _heroTurn(line, old, at, { rise, step, wait = 230 }) {
     const was = _heroGhost(old, at), now = _heroGhost(line, at), moves = [], place = line.parentElement;
     place.append(was.ghost, now.ghost);
-    was.words.forEach((w, i) => moves.push(w.animate([{ opacity: 1, transform: 'none', filter: 'blur(0)' }, { opacity: 0, transform: `translateY(-${rise}em)`, filter: `blur(${blur}px)` }],
+    was.words.forEach((w, i) => moves.push(w.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: `translateY(-${rise}em)` }],
         { duration: 280, delay: i * step * .3, easing: 'cubic-bezier(.4,0,.8,.5)', fill: 'both' })));
     now.words.forEach((w, i) => {
-        moves.push(w.animate([{ opacity: 0, transform: `translateY(${rise}em) scale(.97)`, filter: `blur(${blur}px)` }, { opacity: 1, transform: 'none', filter: 'blur(0)' }],
-            { duration: 640, delay: 230 + i * step, easing: 'cubic-bezier(.16,1,.3,1)', fill: 'both' }));
-        moves.push(w.animate([{ backgroundPosition: '100% 0' }, { backgroundPosition: '0% 0' }], { duration: 820, delay: 560 + i * step * 1.3, easing: 'ease-in-out', fill: 'both' }));
+        moves.push(w.animate([{ opacity: 0, transform: `translateY(${rise}em) scale(.97)` }, { opacity: 1, transform: 'none' }],
+            { duration: 640, delay: wait + i * step, easing: 'cubic-bezier(.16,1,.3,1)', fill: 'both' }));
     });
-    const all = 560 + now.words.length * step * 1.3 + 820, hold = line.animate([{ opacity: 0 }, { opacity: 0 }], { duration: all });
+    const all = wait + now.words.length * step + 640, hold = line.animate([{ opacity: 0 }, { opacity: 0 }], { duration: all });
     let over = false;
     const end = () => {
         if (over) return;
@@ -287,6 +297,22 @@ function _stopHeroCopyTimers(copy) {
     }
 }
 
+// One line of the hero says its next words, with the turn where it can be seen.
+function _turnHeroLine(track, timer, line, calm, head) {
+    // There's no blank frame preceding a word change. Calm rotates half as often and changes in place; Off and
+    // Pause remove both clocks. A headline nobody has in view just changes.
+    const old = !calm && line?.animate && !line.hidden && line.cloneNode(true);
+    track.show(track.values[track.index]);
+    if (old) _heroBeat(head ? 'ov-hero-turn' : track.beat || 'ov-hero-turn-quip', () => {
+        const box = line.getBoundingClientRect();
+        const at = box.height && box.bottom >= 0 && box.top <= innerHeight && !line.hidden
+            && { left: line.offsetLeft, top: line.offsetTop, width: line.offsetWidth, height: line.offsetHeight };
+        return at && (() => { if (track.timer === timer) track.animation = _heroTurn(line, old, at, track.turn || (head ? { rise: .5, step: 46 } : { rise: .4, step: 26 })); });
+    });
+}
+
+const _heroTalks = copy => [copy.audience, copy.quip].some(t => t.node && t.values.length > 1);
+
 function _syncHeroCopy(view) {
     const copy = view.copy;
     _stopHeroCopyTimers(copy);
@@ -304,28 +330,29 @@ function _syncHeroCopy(view) {
             track.index = Math.max(0, track.values.indexOf(track.node.textContent));
             track.show(track.values[track.index]);
         }
+        if (track === copy.way && !_heroTalks(copy)) {   // no lines that turn, so no Pause either: Go live names the browser,
+            const k = track.held ? Math.max(0, track.values.indexOf(track.held.dataset.way)) : 0;   // or the way held
+            if (track.index !== k) track.show(track.values[track.index = k]);
+            continue;
+        }
         if (stopped || track.values.length < 2) continue;
         const timer = track.timer = setInterval(function rotateHeroCopy() {
-            if (track.timer !== timer || !_heroSlogansCurrent(view) || document.hidden || _heroResting()) return;
-            track.index = (track.index + 1) % track.values.length;
-            track.animation?.cancel();
-            track.animation = null;
-            const head = track === copy.audience, line = head ? copy.generated : track.node;
-            // There's no blank frame preceding a word change. Calm rotates half as often and changes in place; Off and
-            // Pause remove both clocks. A headline nobody has in view just changes.
-            const old = !calm && line?.animate && !line.hidden && line.cloneNode(true);
-            track.show(track.values[track.index]);
-            if (old) _heroBeat(head ? 'ov-hero-turn' : 'ov-hero-turn-quip', () => {
-                const box = line.getBoundingClientRect();
-                const at = box.height && box.bottom >= 0 && box.top <= innerHeight && !line.hidden
-                    && { left: line.offsetLeft, top: line.offsetTop, width: line.offsetWidth, height: line.offsetHeight };
-                return at && (() => { if (track.timer === timer) track.animation = _heroTurn(line, old, at, head ? { rise: .5, blur: 9, step: 46 } : { rise: .4, blur: 6, step: 26 }); });
-            });
+            if (track.timer !== timer || track.held || !_heroSlogansCurrent(view)) return;
+            const turn = (index) => {
+                track.index = index;
+                track.animation?.cancel();
+                track.animation = null;
+                const head = track === copy.audience;
+                _turnHeroLine(track, timer, head ? copy.generated : track.node, calm, head);
+            };
+            if (track === copy.way && track.index && _heroResting()) return turn(0);   // Go live rests at the browser
+            if (document.hidden || _heroResting()) return;
+            turn((track.index + 1) % track.values.length);
         }, track.interval * (calm ? 2 : 1));
     }
     if (copy.authored && copy.tracks.some(t => t.node && t.kept !== t.values)) _measureHeroCopy(copy);
     if (copy.button) {
-        copy.button.hidden = motion === 'off' || !copy.tracks.some(t => t.node && t.values.length > 1);
+        copy.button.hidden = motion === 'off' || !_heroTalks(copy);
         copy.button.setAttribute('aria-pressed', String(_heroCopyPaused));
         copy.button.firstElementChild.dataset.ovIcon = _heroCopyPaused ? 'play' : 'pause';
     }
@@ -337,8 +364,16 @@ function _mountHeroCopy(view) {
     const track = (id, interval) => ({ node: find(id), interval, values: none, kept: none, index: 0 });
     const audience = track('hero-rotate', 5200);
     const quip = track('hero-quip', 6800);
+    // The third track (the owner, 12-31: "make this text change … since there is many dif ways to stream"): the words behind
+    // Go live are the ways under it, one after the other; the way they name is marked there, and a way a hand or the
+    // keyboard is on is named at once and stays.
+    const way = track('hero-way', 2400), ways = [...view.page.querySelectorAll('.hero-methods a[data-way]')];
+    way.values = way.kept = ways.map(a => a.dataset.way);
+    way.beat = 'ov-hero-turn-way';
+    way.turn = { rise: .7, step: 40, wait: 90 };   // small words: Go live never stands alone for long
+    way.show = words => { way.node.textContent = words; ways.forEach(a => a.classList.toggle('is-way', a.dataset.way === words)); };
     const copy = view.copy = {
-        audience, quip, tracks: [audience, quip], button: find('hero-copy-pause'),
+        audience, quip, way, tracks: [audience, quip, way], button: find('hero-copy-pause'),
         authored: find('hero-tagline-static'), generated: find('hero-tagline-generated'),
     };
     const fit = () => { if (copy.authored) _measureHeroCopy(copy, 1); };
@@ -360,6 +395,20 @@ function _mountHeroCopy(view) {
     copy.sync = () => _syncHeroCopy(view);
     copy.toggle = () => { _heroCopyPaused = !_heroCopyPaused; copy.sync(); };
     copy.button?.addEventListener('click', copy.toggle);
+    if (way.node && ways.length) { way.index = Math.max(0, way.values.indexOf(way.node.textContent)); way.show(way.values[way.index]); }
+    // A hand and the keyboard hold apart: the hand's way is named while it is there, and when it leaves the way the
+    // keyboard is still on comes back; only when neither holds does the change go on.
+    const hold = () => {
+        const a = way.held = way.hand || way.key || null;
+        const k = a ? ways.indexOf(a) : _heroTalks(copy) ? way.index : 0;   // let go with no lines that turn: the browser again
+        if (k !== way.index) { way.index = k; way.animation?.cancel(); way.animation = null; way.show(way.values[k]); }
+    };
+    for (const a of way.node ? ways : []) {
+        a.addEventListener('pointerenter', () => { way.hand = a; hold(); });
+        a.addEventListener('focus', () => { way.key = a; hold(); });
+        a.addEventListener('pointerleave', () => { if (way.hand === a) way.hand = null; hold(); });
+        a.addEventListener('blur', () => { if (way.key === a) way.key = null; hold(); });
+    }
     copy.display = () => { copy.sync(); fit(); };   // a new text size or theme font needs its own room
     window.addEventListener('ov:display', copy.display);
 }
@@ -397,76 +446,22 @@ function animateHeightChange(wrap, mutate, opts = {}) {
     }, duration + 40);
 }
 
-/* The pair under a tile (12-11, the owner on the home stats: "1.1k what? Like how much time? … these percentages look
-   weird … fill up the bottom space half and half … make it all consistent"). Every tile ends in the same two equal
-   halves across its width, flat: on the left what happened (the 7 days' gain, "7 days", or the 24-hour average), on
-   the right how it compares (an arrow and a percentage, "new", "quiet"). The legend under the strip says it in words
-   once; the tooltip spells out both numbers. */
-function _heroHalf(cls, html) { return { cls, html }; }
-function _heroPairHTML(tip, left, right) {
-    const half = (h) => `<span class="hsp ${h.cls}">${h.html}</span>`;
-    return `<span class="hero-stat-delta hero-stat-pair" title="${esc(tip)}">${half(left)}${right ? half(right) : ''}</span>`;
+/* The stat board's cells, numbers and pills are drawn by home-hero-copy.js `board`, the module the server's first paint
+   draws the same board with (server/seo/pages.js): a second copy here drifted from the server's once already. The names
+   below are the ones this file's poller (_applyHeroStatsLive) rewrites a pill or a number with, in place. */
+const _heroBoard = () => window.OVHomeHeroCopy?.board;
+// A failed first-paint helper tag is remembered by the loader. Ask its small ready feature to recover it,
+// at most three times per visit, without blocking the first paint or the stats poll.
+function _tryHeroCopy(view) {
+    if (_heroBoard() || view.heroCopyLoading || (view.heroCopyTries || 0) >= 3 || !window.ov?.load) return;
+    view.heroCopyTries = (view.heroCopyTries || 0) + 1;
+    view.heroCopyLoading = true;
+    window.ov.load('homeHeroCopy').catch(() => {}).finally(() => { view.heroCopyLoading = false; });
 }
-/** The comparison half: an arrow and a percentage against the seven days before; null when there is no week before. */
-function _heroTrendHalf(w, pw) {
-    w = Number(w); pw = Number(pw);
-    if (!Number.isFinite(w) || !Number.isFinite(pw)) return null;
-    if (pw === 0) return w > 0 ? _heroHalf('is-new', 'new') : null;
-    const pct = Math.round(((w - pw) / pw) * 100);
-    if (pct === 0) return _heroHalf('is-flat', '<i></i>0%');
-    return _heroHalf(pct > 0 ? 'is-up' : 'is-down', `<i></i>${Math.abs(pct)}%`);
-}
-
-function _baselineDeltaHTML(now, avg, peak, window = '24h', shownNow = now) {
-    const n = Number(now) || 0;
-    const shown = Number.isFinite(Number(shownNow)) ? Number(shownNow) : n;
-    const a = Number(avg);
-    const fmtAvg = (v) => (v < 10 ? String(Math.round(v * 10) / 10) : _fmtCount(Math.round(v)));
-    const shownWords = `${_fmtCount(shown)} right now${shown !== n ? ` (${_fmtCount(n)} with all AI viewers)` : ''}`;
-    if (!Number.isFinite(a) || a <= 0) {
-        const tip = n > 0 ? `${shownWords} — nothing recorded in the last ${window}` : `Nothing in the last ${window}`;
-        return _heroPairHTML(tip, _heroHalf('is-flat', '24 h'), _heroHalf(n > 0 ? 'is-up' : 'is-flat', n > 0 ? 'first' : 'quiet'));
-    }
-    const bits = [shownWords, `${fmtAvg(a)} on average over the last ${window}`];
-    if (Number.isFinite(Number(peak))) bits.push(`peak ${_fmtCount(Math.round(peak))}`);
-    const left = _heroHalf('is-flat', `avg ${fmtAvg(a)}`);
-    // Nobody right now is not a crash: "-100%" in red read as broken on a quiet hour.
-    if (n === 0) return _heroPairHTML(bits.join(' · '), left, _heroHalf('is-flat', 'quiet'));
-    const pct = Math.round(((n - a) / a) * 100);
-    return _heroPairHTML(bits.join(' · '), left, _heroHalf(pct > 0 ? 'is-up' : pct < 0 ? 'is-down' : 'is-flat', `<i></i>${Math.abs(pct)}%`));
-}
-
-/**
- * The pill of a number that already is a seven-day window (people who chatted this week): only how it compares with
- * the week before. "+66 7d" under a chip reading 66 said the same number twice.
- */
-function _heroWindowDeltaHTML(w, pw) {
-    if (w == null || pw == null) return '';
-    w = Number(w); pw = Number(pw);
-    if (!Number.isFinite(w) || !Number.isFinite(pw)) return '';
-    const trend = _heroTrendHalf(w, pw);
-    if (!trend) return '';
-    return _heroPairHTML(`${_fmtCount(w)} in the last 7 days, against ${_fmtCount(pw)} the seven days before`, _heroHalf('is-flat', '7 days'), trend);
-}
-/** A running total's pair: what the last 7 days added, and how that compares with the 7 days before. */
-function _heroRecentDeltaHTML(rec, u = '') {
-    if (!rec) return '';
-    const w = rec.w == null ? NaN : Number(rec.w);
-    const pw = rec.pw == null ? NaN : Number(rec.pw);
-    if (!Number.isFinite(w)) return '';
-    if (w === 0 && !Number.isFinite(pw)) return '';
-    const prev = Number.isFinite(pw) ? `, against ${_fmtCount(pw)}${u} the seven days before` : '';
-    const amount = w === 0 ? '0' : `${w > 0 ? '+' : '-'}${_fmtCount(Math.abs(w))}${u}`;
-    return _heroPairHTML(`${_fmtCount(Math.abs(w))}${u} in the last 7 days${prev}`,
-        _heroHalf(w === 0 ? 'is-flat' : w > 0 ? 'is-up' : 'is-down', `<b>${amount}</b>`), _heroTrendHalf(w, pw));
-}
-
-function _heroStatFmt(n) {
-    n = Math.max(0, Math.round(n || 0));
-    if (n >= 1000000) return (n / 1000000).toFixed(n >= 10000000 ? 0 : 1).replace(/\.0$/, '') + 'M';
-    if (n >= 100000) return Math.round(n / 1000) + 'k';
-    return n.toLocaleString();
-}
+function _baselineDeltaHTML(now, avg, peak, window = '24h', shownNow = now) { return _heroBoard().baseline(now, avg, peak, window, shownNow); }
+function _heroWindowDeltaHTML(w, pw) { return _heroBoard().week(w, pw); }
+function _heroRecentDeltaHTML(rec, u = '') { return _heroBoard().recent(rec, u); }
+function _heroStatFmt(n) { return _heroBoard()?.fmt(n) ?? Math.max(0, Math.round(Number(n) || 0)).toLocaleString('en-US'); }
 function _heroCountUp(el, target) {
     const dur = 1100, start = performance.now();
     const step = (now) => {
@@ -476,12 +471,6 @@ function _heroCountUp(el, target) {
         if (t < 1) requestAnimationFrame(step); else el.textContent = _heroStatFmt(target);
     };
     requestAnimationFrame(step);
-}
-/* "Right now": the live numbers, and with nobody live what there is instead (home-hero-copy.js `now`, which the server's
-   first paint draws with too). Without that script, or an answer from before it, the live numbers alone as before. */
-function _heroNowSection(row, spark, quiet) {
-    if (window.OVHomeHeroCopy && OVHomeHeroCopy.now) return OVHomeHeroCopy.now.section(row, spark, quiet || null);
-    return `<section class="hsd-now" aria-label="Right now"><h3><span class="hsd-pulse" aria-hidden="true"></span>Right now</h3><div class="hsd-now-row">${row}</div>${spark}</section>`;
 }
 function renderHeroStats(stats) {
     try { _renderHeroStats(stats); }
@@ -493,61 +482,50 @@ function renderHeroStats(stats) {
 function _renderHeroStats(stats) {
     const wrap = document.getElementById('hero-stats');
     if (!wrap || !stats) return;
+    const view = _heroSloganView;
+    if (!_heroBoard()) {
+        // The printed strip is still useful. Keep a full answer for one enhancement when the helper comes back.
+        if (view) { view.heroBoardWaiting = stats; _applyHeroStatsLive(wrap, view, stats); }
+        _startHeroStatsLive();
+        return;
+    }
+    if (view) view.heroBoardWaiting = null;
     // One stat BOARD: every themed group is a full-width row (kicker on the left, chips
     // on a shared column grid), so rows line up edge to edge instead of floating as
     // differently-sized islands. Chips keep short uniform labels (full meaning in the
     // title tooltip) so a long label never dwarfs its number.
     const R = stats.recent || {};
-    // Declared here, above every use: both the full board and the headline strip read it, and the
-    // board is built first. A const declared between them is a temporal dead zone, which is how
-    // this function came to render an empty board twice today.
-    const CC = stats.concurrency || {};
     // Whether OpenVibe is taking money at all (the server's answer, from Billing). No answer counts as closed.
     const moneyOpen = stats.paymentsOpen === true;
     const groups = [];
+
+    // The board's cells and markup are home-hero-copy.js `board`'s, the server's first paint's too. The full board takes
+    // its cells from there, with its own longer words where it says more than the strip.
+    const B = _heroBoard(), C = B.cells(stats, _homeWatchTitle);
 
     // ── Right now ────────────────────────────────────────────────
     // Every number appears once on the board. Visitors and "anons" were the same table (each new address is given an
     // anon name) shown twice, so they are one chip; the weekly figures say only how they compare with the week before.
     const now = [
-        { key: 'liveNow', metric: 'liveNow', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h), cls: stats.liveNow > 0 ? 'hero-stat--live' : '', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', num: stats.liveNow, label: 'Live', title: stats.liveNow > 0 ? 'Streams live right now' : 'Nobody is live right now — check Recently Online below' },
-        { key: 'viewersNow', metric: 'viewersNow', deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow), cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', icon: 'fa-eye', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow) },
-        { key: 'weeklyActive', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', desc: 'Distinct chatters in the last 7 days: signed-in people, anons and chatters relayed from Twitch, Kick and YouTube, each counted once.', metric: 'active', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
+        { ...C.liveNow, title: stats.liveNow > 0 ? 'Streams live right now' : 'Nobody is live right now — check Recently Online below' },
+        { ...C.viewersNow, icon: 'fa-eye' },
+        { ...C.weeklyActive, desc: 'Distinct chatters in the last 7 days: signed-in people, anons and chatters relayed from Twitch, Kick and YouTube, each counted once.' },
         ...(stats.streamedWeek != null ? [{ key: 'streamedWeek', icon: 'fa-tower-broadcast', num: stats.streamedWeek, label: 'Went live', title: 'People who went live in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.streamedWeek, stats.prevStreamedWeek) }] : []),
     ];
-    // Viewers over the last 24 hours (5-minute samples): trends read better than a snapshot. It opens the
-    // Watching chart on its last 24 hours.
-    const trend = Array.isArray(stats.viewerTrend) ? stats.viewerTrend : [];
-    if (trend.length >= 2 && trend.some(t => (t.viewers || 0) > 0)) {
-        const max = Math.max(...trend.map(t => t.viewers || 0), 1);
-        const aiPeak = Math.max(0, ...trend.map(t => Number(t.ai_viewers) || 0));
-        const aiNow = Math.max(0, Number(trend[trend.length - 1].ai_viewers) || 0);
-        const aiNote = aiPeak > 0 ? ` · includes up to ${aiPeak} AI viewers` : '';
-        const W = 220, H = 34;
-        const xy = trend.map((t, i) => [(i / (trend.length - 1) * W).toFixed(1), (H - 2 - ((t.viewers || 0) / max) * (H - 6)).toFixed(1)]);
-        const line = xy.map(p => p.join(',')).join(' ');
-        const area = `M0,${H} L${xy.map(p => p.join(',')).join(' L')} L${W},${H} Z`;
-        const tip = { label: 'Viewers, last 24 hours', title: `Viewers watching over the last 24 hours, sampled every 5 minutes · peak ${max}${aiNote}`, metric: 'viewersNow' };
-        now.push({
-            spark: true,
-            html: `<div class="hero-stat hero-stat--spark hero-stat--clickable" data-metric="viewersNow" data-days="1" data-tip="${esc(JSON.stringify(tip))}" role="button" tabindex="0" aria-label="Viewers over the last 24 hours, peak ${max}${aiPeak > 0 ? `, includes up to ${aiPeak} AI viewers` : ''} — show over time">
-                <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
-                    <path d="${area}" class="hero-spark-area"/>
-                    <polyline points="${line}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
-                </svg><span class="hero-stat-label">Viewers · 24h · peak ${max}${aiNow > 0 ? ` · ${aiNow} AI now` : ''}</span></div>`,
-        });
-    }
+    // The viewers line of the last 24 hours opens the Watching chart.
+    const spark = B.spark(stats.viewerTrend, true);
+    if (spark) now.push({ spark: true, html: spark });
     groups.push({ kicker: 'Right now', icon: 'fa-bolt', rows: now });
 
     // ── Community ────────────────────────────────────────────────
     groups.push({
         kicker: 'Community', icon: 'fa-people-group', rows: [
-            { key: 'anons', icon: 'fa-user-plus', num: stats.anons, label: 'Visitors', metric: 'visitors', title: 'Addresses that have visited Live', desc: 'Each new address that visits Live is given an anonymous name (anon1234), so this counts visits from new addresses: no account, no tracking. A phone that changes networks counts again, so it is more than the number of people.', recent: R.anons },
-            { key: 'users', icon: 'fa-users', num: stats.users, label: 'Accounts', metric: 'users', title: 'People with an account on OpenVibe.Live', recent: R.users },
-            { key: 'streamers', recent: R.streamers, icon: 'fa-satellite-dish', num: stats.streamers, label: 'Streamers', metric: 'streamers', title: 'People who have gone live here', desc: `People who have gone live here. "+" is new streamers: people whose first stream was in that window.${stats.streamedWeek != null ? ` ${_fmtCount(stats.streamedWeek)} went live in the last 7 days.` : ''}` },
-            { icon: 'fa-heart', num: stats.follows, label: 'Follows', metric: 'follows', title: 'Channel follows', recent: R.follows },
-            { key: 'chatMessages', icon: 'fa-comments', num: stats.chatMessages, label: 'Messages', metric: 'messages', title: 'Chat messages sent', recent: R.messages },
-            { key: 'hoursWatched', recent: R.hoursWatched, unit: 'h', icon: 'fa-couch', num: stats.hoursWatched, label: 'Hours watched', metric: 'hoursWatched', title: 'Hours people have spent watching streams here' },
+            { ...C.anons, title: 'Addresses that have visited Live', desc: 'Each new address that visits Live is given an anonymous name (anon1234), so this counts visits from new addresses: no account, no tracking. A phone that changes networks counts again, so it is more than the number of people.' },
+            { ...C.users, icon: 'fa-users' },
+            { ...C.streamers, title: 'People who have gone live here', desc: `People who have gone live here. "+" is new streamers: people whose first stream was in that window.${stats.streamedWeek != null ? ` ${_fmtCount(stats.streamedWeek)} went live in the last 7 days.` : ''}` },
+            C.follows,
+            { ...C.chatMessages, title: 'Chat messages sent' },
+            { ...C.hoursWatched, label: 'Hours watched' },
         ],
     });
 
@@ -558,7 +536,7 @@ function _renderHeroStats(stats) {
     // With payments open the money four count from the Vibes relaunch: while all four are zero they are one chip
     // ("none yet since 17 Oct"), not four bare zeros that read as a dead site. Nothing is hidden.
     const money = [
-        { icon: 'fa-hand-holding-dollar', num: stats.vibesTipped, label: 'Vibes tipped', metric: 'vibes', title: 'Vibes tipped to streamers (100 Vibes = $1), on Live, PowerChat and OpenVibe.Tips', recent: R.vibes },
+        C.vibesTipped,
         { recent: R.supporters, icon: 'fa-hand-holding-heart', num: stats.supporters, label: 'Supporters', metric: 'supporters', title: 'People who have tipped a streamer' },
         { icon: 'fa-cart-shopping', num: stats.vibesBought, label: 'Vibes bought', metric: 'vibesBought', title: 'Vibes bought with real money (PowerChat, card, PayPal, crypto)', recent: R.vibesBought },
         { icon: 'fa-star', num: stats.activeSubs, label: 'Subs', metric: 'subs', title: 'Active channel subscriptions', recent: R.subs },
@@ -576,11 +554,11 @@ function _renderHeroStats(stats) {
             // OpenCoins are network-wide; channel points below are per channel. Shown only when the wallet service
             // answered: zeroed chips would read as "nobody has any". (Coins held was coins earned less 50 spent: gone.)
             ...(stats.coinsEarned != null ? [
-                { recent: R.coinsEarned, icon: 'fa-circle-dollar-to-slot', num: stats.coinsEarned, label: 'Coins earned', title: 'OpenCoins earned across the whole network — the site-wide currency you get for watching, chatting and using the tools', desc: `OpenCoins earned across the whole network: the site-wide currency you get for watching, chatting and using the tools.${stats.coinsCirculating != null ? ` ${_fmtCount(stats.coinsCirculating)} are in wallets right now.` : ''}` },
+                C.coinsEarned,
                 { recent: R.coinsSpent, icon: 'fa-basket-shopping', num: stats.coinsSpent, label: 'Coins spent', title: 'OpenCoins spent on emotes, themes, cosmetics and sounds' },
                 { recent: R.coinHolders, icon: 'fa-wallet', num: stats.coinHolders, label: 'Wallets', title: 'People holding OpenCoins' },
             ] : []),
-            { icon: 'fa-coins', num: stats.pointsEarned, label: 'Points earned', metric: 'points', title: 'Channel points earned by viewers (watching, chatting, following) — per channel, unlike OpenCoins', recent: R.points },
+            C.pointsEarned,
             { icon: 'fa-gift', num: stats.pointsSpent, label: 'Points spent', metric: 'pointsSpent', title: `Channel points spent on rewards · ${_fmtCount(stats.redemptions || 0)} rewards redeemed`, recent: R.pointsSpent, sub: stats.redemptions ? `${_fmtCount(stats.redemptions)} rewards` : '' },
             ...(moneyOpen ? [{ recent: R.goals, icon: 'fa-bullseye', num: stats.goalsActive, label: 'Goals', title: `Donation goals running now · ${stats.goalsReached || 0} reached so far`, sub: stats.goalsReached ? `${_fmtCount(stats.goalsReached)} reached` : '' }] : [
                 { icon: 'fa-gift', num: stats.redemptions, label: 'Point rewards redeemed', title: 'Rewards people reached with channel points' },
@@ -591,11 +569,7 @@ function _renderHeroStats(stats) {
     // ── Archive ──────────────────────────────────────────────────
     groups.push({
         kicker: 'Archive', icon: 'fa-box-archive', rows: [
-            { key: 'liveSessions', icon: 'fa-tower-broadcast', num: stats.liveSessions, label: 'Streams', metric: 'sessions', title: 'Streams started here, all time', recent: R.sessions },
-            { icon: 'fa-film', num: stats.vods, label: 'VODs', metric: 'vods', title: 'Recorded videos', recent: R.vods },
-            { icon: 'fa-scissors', num: stats.clips, label: 'Clips', metric: 'clips', title: 'Clips created', recent: R.clips },
-            { icon: 'fa-clock', num: stats.streamHours, label: 'Hours archived', metric: 'hours', title: 'Hours of video kept in the archive', recent: R.hours, unit: 'h' },
-            { icon: 'fa-brain', num: stats.aiMemories, label: 'AI moments', metric: 'aiMoments', title: 'Moments the AI remembers across every stream', recent: R.aiMoments },
+            C.liveSessions, C.vods, C.clips, C.hoursArchived, C.aiMoments,
             // The emotes series is gone (OpenVibe.Chat owns the table; Live stopped reading it in T3
             // N+2), so the chip and its chart are skipped — `stats.emotes` is null, the same "no series"
             // signal the OpenCoins chips use. No other markup changes.
@@ -606,86 +580,16 @@ function _renderHeroStats(stats) {
         ],
     });
 
-    // Rolling-window deltas: the small sub-line is "+N in 7d" (was the cryptic "+N wk"); the
-    // custom tooltip (data-tip, see _heroTooltip) spells out 24h / 7d / 30d and what the
-    // number means. Every chip with a series behind it is clickable → over-time chart.
-    const recSub = (rec, u = '') => (rec && rec.w > 0) ? `+${_fmtCount(rec.w)}${u} in 7d` : '';
-    /**
-     * The seven-day picture on a chip: how much it moved, and whether that beat the week before.
-     *
-     * One number on its own says nothing — "+2 this week" could be a record or a collapse. So the
-     * pill carries both: the gain over the last seven days, and next to it the change against the
-     * seven days before that, as a percentage. The triangle is drawn in CSS rather than set as an
-     * icon glyph, so it stays crisp and tiny at this size.
-     *
-     * `rec` is { w, pw }: this window and the one before it. Either may be absent, and the pill
-     * degrades to whichever half it has rather than disappearing.
-     */
-    /**
-     * The two instantaneous readings — streams live and people watching — against what's normal.
-     *
-     * A seven-day total makes no sense for a reading, but "busier than usual" does, and the
-     * five-minute sampler has a week of history to compare against. Averages ignore samples where
-     * nothing was happening, so an empty night doesn't make every afternoon look like a record.
-     */
-    const recDelta = _heroRecentDeltaHTML;
-    const chip = (r) => {
-        if (r.html) return r.html; // pre-rendered chips (the sparkline)
-        const sub = r.sub || recSub(r.recent, r.unit || '');
-        const tip = {
-            label: r.label, title: r.title || '', desc: r.desc || '',
-            recent: r.recent ? { d: r.recent.d, w: r.recent.w, m: r.recent.m, unit: r.unit || '' } : null,
-            metric: r.metric || null,
-        };
-        const unknown = (r.key === 'chatMessages' || r.key === 'weeklyActive') && !Number.isFinite(r.num);
-        const clickable = !!r.metric;
-        const aiNow = Number(r.ai) || 0;
-        const aiSpan = r.metric === 'viewersNow' ? ` <span class="hero-stat-ai" data-ai="${aiNow}"${aiNow > 0 ? '' : ' hidden'}>· ${aiNow} AI</span>` : '';
-        const aria = r.metric === 'viewersNow' ? `${r.label}${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time` : `${r.label} — show over time`;
-        return `<div class="hero-stat ${r.cls || ''} ${clickable ? 'hero-stat--clickable' : ''}" ${r.key ? `data-stat="${r.key}"` : ''} data-tip="${esc(JSON.stringify(tip))}" ${clickable ? `data-metric="${r.metric}" role="button" tabindex="0" aria-label="${esc(aria)}"` : ''}><i class="fa-solid ${r.icon}"></i><div class="hero-stat-meta"><span class="hero-stat-num" ${unknown ? 'aria-label="Unavailable"' : `data-n="${r.num || 0}"`}>${unknown ? '—' : _heroStatFmt(r.num || 0)}</span><span class="hero-stat-label">${r.label}${aiSpan}${clickable ? ' <i class="fa-solid fa-chart-line hero-stat-chart-hint"></i>' : ''}</span>${sub && !r.recent ? `<span class="hero-stat-sub">${sub}</span>` : ''}</div>${unknown ? '' : r.deltaHTML || recDelta(r.recent, r.unit || '')}</div>`;
-    };
-    // The full board is four groups and two dozen chips. Shown by default it pushed every live
-    // stream on the site below the fold, and because it only arrives once the stats request lands
-    // it was also the single biggest source of layout shift on the page — the content underneath
-    // jumped down by the height of the whole board, several seconds in.
-    //
-    // So: a fixed-height headline strip by default, the full board one tap away. The strip's
-    // height is reserved in CSS, so filling it in moves nothing.
-    // Seven live numbers, three to a row. These are the ones that move — every other number on
-    // the board is an all-time total that changes once an hour at best, so it lives under the
-    // toggle. Each is keyed so the poller below can roll it to a new value without a re-render.
-    const HEADLINE = [
-        { key: 'liveNow', metric: 'liveNow', icon: stats.liveNow > 0 ? 'fa-circle' : 'fa-circle-dot', cls: stats.liveNow > 0 ? 'hero-stat--live' : '', num: stats.liveNow, label: 'Live', title: 'Streams live right now', deltaHTML: _baselineDeltaHTML(stats.liveNow, CC.liveAvg24h, CC.livePeak24h) },
-        { key: 'viewersNow', metric: 'viewersNow', icon: 'fa-user-group', cls: stats.viewersNow > 0 ? 'hero-stat--live' : '', num: stats.viewersNow, label: 'Watching', ai: Number(stats.aiViewersNow) || 0, title: _homeWatchTitle(stats.aiViewersNow, stats.aiViewersIncludedNow), deltaHTML: _baselineDeltaHTML(stats.viewersAnalyticsNow ?? stats.viewersNow, CC.viewersAvg24h, CC.viewersPeak24h, '24h', stats.viewersNow) },
-        { key: 'weeklyActive', metric: 'active', icon: 'fa-fire', num: stats.weeklyActive, label: 'Chatted', title: 'People who chatted in the last 7 days', deltaHTML: _heroWindowDeltaHTML(stats.weeklyActive, stats.prevWeeklyActive) },
-        { key: 'anons', metric: 'visitors', icon: 'fa-user-plus', num: stats.anons, label: 'Visitors', title: 'Addresses that have visited Live (each is given an anon name)', recent: R.anons },
-        { key: 'chatMessages', metric: 'messages', icon: 'fa-comments', num: stats.chatMessages, label: 'Messages', title: 'Chat messages sent, all time', recent: R.messages },
-        { key: 'streamers', metric: 'streamers', icon: 'fa-satellite-dish', num: stats.streamers, label: 'Streamers', title: 'People who have gone live here ("+" is new streamers)', recent: R.streamers },
-        { key: 'liveSessions', metric: 'sessions', icon: 'fa-tower-broadcast', num: stats.liveSessions, label: 'Streams', title: 'Streams started here, all time', recent: R.sessions },
-        { key: 'users', metric: 'users', icon: 'fa-user-group', num: stats.users, label: 'Accounts', title: 'People with an account on OpenVibe.Live', recent: R.users },
-        { key: 'hoursWatched', metric: 'hoursWatched', icon: 'fa-couch', num: stats.hoursWatched, label: 'Watch hrs', title: 'Hours people have spent watching streams here', recent: R.hoursWatched, unit: 'h' },
-    ];
-    // 12-20 (the owner: "now super ugly and too long and not showing all the cool stats it used to show … improve, add
-    // more stats, organize and think about layout better and improve both desktop and mobile"): one compact dashboard.
-    // "Right now" (live, watching, chatted this week and the 24-hour viewers line) sits beside a dense grid of twelve
-    // totals, each with its week, instead of nine tall tiles in three labelled rows; the full board stays one tap away.
-    const byKey = (k) => HEADLINE.find((x) => x.key === k);
-    const byLabel = (label) => groups.flatMap((g) => g.rows).find((r) => r && r.label === label);
-    const spark = now.find((r) => r.spark);
-    const GRID = [byKey('anons'), byKey('users'), byKey('streamers'), byLabel('Follows'), byKey('chatMessages'), byKey('hoursWatched'),
-        byKey('liveSessions'), byLabel('VODs'), byLabel('Clips'), byLabel('AI moments'), byLabel('Hours archived'),
-        // The economy cell: tips once there are any; before that the coins the wallet reported, else channel points when
-        // that number exists; never a zero for a number nobody answered (12-20 review).
-        (moneyOpen && Number(stats.vibesTipped) > 0 && byLabel('Vibes tipped'))
-            || (stats.coinsEarned != null && byLabel('Coins earned'))
-            || (stats.pointsEarned != null && byLabel('Points earned'))
-            || null].filter(Boolean);
+    // Every cell is drawn by the shared `board` (a chip with a series behind it opens its over-time chart; data-tip is
+    // the tooltip _heroTooltip shows). The strip is a fixed-height headline by default, the full board one tap away:
+    // shown by default the full board pushed every live stream below the fold and was the page's biggest layout shift.
+    const chip = (r) => B.chip(r, true);
     // Always starts collapsed. Persisting "expanded" meant every reload rendered and counted up
     // two dozen extra chips before the page had finished loading, for a view the reader asked for
     // once, days ago. The toggle still holds for as long as they're on the page.
     const open = false;
     wrap.innerHTML = `
-        <div class="hero-stat-strip hsd">${_heroNowSection(['liveNow', 'viewersNow', 'weeklyActive'].map(byKey).filter(Boolean).map(chip).join(''), spark ? spark.html : '', stats.quiet)}<section class="hsd-grid" aria-label="People and all time">${GRID.map(chip).join('')}</section></div>
+        ${B.strip(stats, { live: true, watchTitle: _homeWatchTitle })}
         <div class="hero-stat-legend hero-stat-key" role="list" aria-label="What the small numbers mean">
             <span class="hsk" role="listitem" title="New in the last 7 days"><span class="hsp is-up"><b>+#</b></span><span class="hsk-t">new this week</span></span>
             <span class="hsk" role="listitem" title="Against the week before (a live number: against its 24-hour average)"><span class="hsp is-up"><i></i>%</span><span class="hsk-t">vs the week before</span></span>
@@ -864,38 +768,43 @@ function _applyHeroStatsLive(wrap, view, d, late = false) {
     const counts = { ...d, ...view.chatCounts };
     const outages = view.chatCountOutages;
 
-    // Deltas move too — refresh them in place rather than rebuilding the chip.
-    const DELTA_FOR = {
-        users: counts.recent?.users, anons: counts.recent?.anons,
-        streamers: counts.recent?.streamers,
-        liveSessions: counts.recent?.sessions,
-        hoursWatched: counts.recent?.hoursWatched,
-    };
-    // Keep the same chip and focus in both views. One unknown window hides the comparison
-    // without hiding a verified count; a later complete pair can restore the pill.
-    const comparison = outages.includes('weeklyActive') || outages.includes('prevWeeklyActive')
-        ? '' : _heroWindowDeltaHTML(counts.weeklyActive, counts.prevWeeklyActive);
-    _setHeroStatDelta(wrap, 'weeklyActive', comparison);
-    const messageDelta = outages.includes('chatMessages') || !Number.isFinite(counts.chatMessages)
-        ? '' : _heroRecentDeltaHTML(view.recentMessages);
-    _setHeroStatDelta(wrap, 'chatMessages', messageDelta);
-    // The two instantaneous readings are re-rendered whole: their pill is a percentage
-    // against a moving baseline, not a running total, so patching one number isn't enough.
-    const cc = d.concurrency || {};
-    const reBase = [['liveNow', d.liveNow, cc.liveAvg24h, cc.livePeak24h], ['viewersNow', d.viewersAnalyticsNow ?? d.viewersNow, cc.viewersAvg24h, cc.viewersPeak24h, d.viewersNow]];
-    for (const [key, now, avg, peak, shown] of reBase) {
-        wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => {
-            const html = _baselineDeltaHTML(now, avg, peak, '24h', shown);
-            // Replacing the node every ten seconds whether or not it changed was a steady
-            // stream of mutations for every observer watching the board.
-            if (html && el.outerHTML !== html) el.outerHTML = html;
-        });
-    }
-    for (const [key, rec] of Object.entries(DELTA_FOR)) {
-        if (outages.includes(key)) continue;
-        const html = _heroRecentDeltaHTML(rec, key === 'hoursWatched' ? 'h' : '');
-        if (!html) continue;
-        wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta:not(.hero-stat-stale-note)`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
+    if (_heroBoard()) {
+        // Deltas move too — refresh them in place rather than rebuilding the chip.
+        const DELTA_FOR = {
+            users: counts.recent?.users, anons: counts.recent?.anons,
+            streamers: counts.recent?.streamers,
+            liveSessions: counts.recent?.sessions,
+            hoursWatched: counts.recent?.hoursWatched,
+        };
+        // Keep the same chip and focus in both views. One unknown window hides the comparison
+        // without hiding a verified count; a later complete pair can restore the pill.
+        const comparison = outages.includes('weeklyActive') || outages.includes('prevWeeklyActive')
+            ? '' : _heroWindowDeltaHTML(counts.weeklyActive, counts.prevWeeklyActive);
+        _setHeroStatDelta(wrap, 'weeklyActive', comparison);
+        const messageDelta = outages.includes('chatMessages') || !Number.isFinite(counts.chatMessages)
+            ? '' : _heroRecentDeltaHTML(view.recentMessages);
+        _setHeroStatDelta(wrap, 'chatMessages', messageDelta);
+        // The two instantaneous readings are re-rendered whole: their pill is a percentage
+        // against a moving baseline, not a running total, so patching one number isn't enough.
+        const cc = d.concurrency || {};
+        const reBase = [['liveNow', d.liveNow, cc.liveAvg24h, cc.livePeak24h], ['viewersNow', d.viewersAnalyticsNow ?? d.viewersNow, cc.viewersAvg24h, cc.viewersPeak24h, d.viewersNow]];
+        for (const [key, now, avg, peak, shown] of reBase) {
+            wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta`).forEach(el => {
+                const html = _baselineDeltaHTML(now, avg, peak, '24h', shown);
+                // Replacing the node every ten seconds whether or not it changed was a steady
+                // stream of mutations for every observer watching the board.
+                if (html && el.outerHTML !== html) el.outerHTML = html;
+            });
+        }
+        for (const [key, rec] of Object.entries(DELTA_FOR)) {
+            if (outages.includes(key)) continue;
+            const html = _heroRecentDeltaHTML(rec, key === 'hoursWatched' ? 'h' : '');
+            if (!html) continue;
+            wrap.querySelectorAll(`[data-stat="${key}"] .hero-stat-delta:not(.hero-stat-stale-note)`).forEach(el => { if (el.outerHTML !== html) el.outerHTML = html; });
+        }
+    } else {
+        // Do not leave comparisons from the printed snapshot beside newer numbers.
+        wrap.querySelectorAll('[data-stat] .hero-stat-delta:not(.hero-stat-stale-note)').forEach(el => el.remove());
     }
     for (const [key, value] of Object.entries(counts)) {
         if (key === 'recent' || key === 'chatCountOutages') continue;
@@ -920,7 +829,17 @@ function _applyHeroStatsLive(wrap, view, d, late = false) {
     // Somebody went live, or the last one ended: the panel turns in place, the same height either way. Every answer
     // is applied: the first with facts builds the quiet layer under a board drawn without it, and one without them
     // (null, the read unavailable) shows the live numbers rather than keeping an older "Nobody is live".
-    if (!late && window.OVHomeHeroCopy && OVHomeHeroCopy.now) OVHomeHeroCopy.now.apply(wrap.querySelector('.hsd-now'), d.quiet || null);
+    if (!late) {
+        if (window.OVHomeHeroCopy?.now) window.OVHomeHeroCopy.now.apply(wrap.querySelector('.hsd-now'), d.quiet || null);
+        else {
+            // The helper cannot redraw the quiet layer. Show the confirmed numeric row instead of old quiet words.
+            const now = wrap.querySelector('.hsd-now');
+            now?.removeAttribute('data-quiet');
+            const row = now?.querySelector('.hsd-now-row'), quiet = now?.querySelector('.hsd-quiet');
+            row?.removeAttribute('inert'); row?.removeAttribute('aria-hidden');
+            quiet?.setAttribute('inert', ''); quiet?.setAttribute('aria-hidden', 'true');
+        }
+    }
     // The "Live" chip glows when anyone is on air. The Watching chip's visible AI split and its tooltip/aria
     // disclosure follow the same poll, not just the first render.
     const aiNow = Number(d.aiViewersNow) || 0;
@@ -930,14 +849,16 @@ function _applyHeroStatsLive(wrap, view, d, late = false) {
         chip.classList.toggle('hero-stat--live', n > 0);
         if (chip.dataset.stat !== 'viewersNow') return;
         const ai = chip.querySelector('.hero-stat-ai');
-        if (ai) { ai.textContent = aiNow > 0 ? `· ${aiNow} AI` : ''; ai.dataset.ai = String(aiNow); ai.hidden = !(aiNow > 0); }
+        if (ai) { ai.textContent = aiNow > 0 ? `· ${aiNow} AI` : ''; ai.dataset.ai = String(aiNow); ai.dataset.aiIncluded = String(aiIncludedNow); ai.hidden = !(aiNow > 0); }
         let tip = null; try { tip = JSON.parse(chip.dataset.tip || 'null'); } catch { tip = null; }
         if (tip) {
             tip.title = _homeWatchTitle(aiNow, aiIncludedNow);
             chip.dataset.tip = JSON.stringify(tip);
         }
-        chip.setAttribute('aria-label', `Watching${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time`);
+        if (chip.dataset.metric) chip.setAttribute('aria-label', `Watching${aiNow > 0 ? ` · ${aiNow} AI` : ''} — show over time`);
     });
+    // An open stats panel says the same current numbers as the board (stats-nerds.js, loaded on the first chart click).
+    if (typeof window !== 'undefined' && typeof window.refreshStatsNerds === 'function') window.refreshStatsNerds();
 }
 function _startHeroStatsLive() {
     if (_heroStatsTimer) return;
@@ -959,6 +880,14 @@ function _startHeroStatsLive() {
             _heroStatsBackoff = 0;
             view.liveStats = d;
             _rememberHeroChatStats(view, d, true);
+            _tryHeroCopy(view);
+            if (view.heroBoardWaiting && _heroBoard()) {
+                const full = view.heroBoardWaiting;
+                const stats = { ...full, ...d, recent: { ...full.recent, ...d.recent }, ...view.chatCounts };
+                if (view.chatCountOutages.includes('weeklyActive') || view.chatCountOutages.includes('prevWeeklyActive')) stats.prevWeeklyActive = null;
+                stats.recent.messages = view.chatCountOutages.includes('chatMessages') ? null : view.recentMessages;
+                renderHeroStats(stats);
+            }
             _applyHeroStatsLive(wrap, view, d);
             next(BASE);
         } catch {
@@ -1101,7 +1030,7 @@ function renderHeroBackground(media, moments) {
     // Unless the server painted this frame (seo/pages.js): set it and restart the Ken Burns drift.
     // A frame already showing drifts anew: it goes for one frame drawn without it, never by a layout forced here (12-29).
     if (!(layers[0].style.backgroundImage || '').includes(frames[0])) {
-        layers[0].style.backgroundImage = `linear-gradient(var(--hero-veil, rgba(0,0,0,0.5)), var(--hero-veil, rgba(0,0,0,0.5))), url("${frames[0]}")`;
+        layers[0].style.backgroundImage = `url("${frames[0]}")`;
         if (layers[0].classList.contains('active')) {
             layers[0].classList.remove('active');
             requestAnimationFrame(() => requestAnimationFrame(() => { if (version === _heroBgVersion && !_heroBgActive) layers[0].classList.add('active'); }));
@@ -1119,9 +1048,8 @@ function renderHeroBackground(media, moments) {
         const pre = new Image();
         pre.onload = () => {
             if (version !== _heroBgVersion) return;
-            // The veil is part of the frame's own background rather than a filter or an overlay element: either of those
-            // becomes a second full-hero layer on top of an animating one. Its colour is the theme's (--hero-veil, style.css).
-            el.style.backgroundImage = `linear-gradient(var(--hero-veil, rgba(0,0,0,0.5)), var(--hero-veil, rgba(0,0,0,0.5))), url("${frames[idx]}")`;
+            // No veil over it: the layer is as faint as the picture should be (home.css), one layer less to draw.
+            el.style.backgroundImage = `url("${frames[idx]}")`;
             el.classList.add('active');   // it has rested since it last showed: its drift starts anew
             layers[_heroBgActive].classList.remove('active');
             _heroBgActive = next;
@@ -1244,7 +1172,7 @@ function _applyHeroSlogans(view, input) {
         view.confirmed = false;
         view.activities = [];
         _stopHeroCopyTimers(copy);
-        for (const track of copy.tracks) {
+        for (const track of [copy.audience, copy.quip]) {   // the ways to go live are the page's own words
             track.next = null;
             track.values = [];
         }
@@ -1256,7 +1184,7 @@ function _applyHeroSlogans(view, input) {
         return true;
     }
 
-    const batch = OVHomeHeroCopy.parse(input);
+    const batch = window.OVHomeHeroCopy?.parse(input);
     if (!batch || batch.updated_at < view.updatedAt || (batch.updated_at === view.updatedAt && view.confirmed)
         || (view.withdrawn && (!Number.isSafeInteger(observed) || observed <= view.observedAt))) return false;
     view.withdrawn = false;
@@ -1304,6 +1232,7 @@ async function loadHeroData() {
         loading: true, clock: null, retry: null, overdue: null,
     };
     _mountHeroCopy(view);
+    _tryHeroCopy(view);
     view.updatedAt = Number(view.copy.authored?.dataset.heroRevision) || 0;
     view.observedAt = Number(view.copy.authored?.dataset.heroObservedAt) || 0;
     view.withdrawn = view.copy.authored?.dataset.heroWithdrawn === 'true';
@@ -1472,7 +1401,7 @@ function startSloganCountdown(view, nextAt) {
     };
     if (nextAt) el.dataset.nextAt = String(nextAt);
     else delete el.dataset.nextAt;
-    if (!nextAt) { _showSloganTimer(el, false); ensureRefreshPoll(); return; }
+    if (!nextAt || !window.OVHomeHeroCopy) { _showSloganTimer(el, false); ensureRefreshPoll(); return; }
     const tick = () => {
         if (!_heroSlogansCurrent(view)) { _stopHeroSlogans(view); return; }
         const now = Date.now();
@@ -2107,7 +2036,7 @@ function loadHomeFeedGlimpse() {
     state.scope = scope;
     let near = false, serial = 0, ownComments = null;
     // As many cards as fill whole rows of home.css's grid: 1 column (3), 2 or 3 columns (6), 4 columns from 1500 px (8).
-    const wide = window.matchMedia('(min-width: 700px)'), widest = window.matchMedia('(min-width: 1500px)');
+    const wide = window.matchMedia('(min-width: 700px)'), middle = window.matchMedia('(min-width: 1100px)'), widest = window.matchMedia('(min-width: 1500px)');
     const live = () => !scope.disposed && list.isConnected && _homeIsActive();
     const wait = () => {
         section.hidden = false; list.classList.remove('is-ready');
@@ -2116,6 +2045,7 @@ function loadHomeFeedGlimpse() {
     const mount = async () => {
         if (!near || !live()) return;
         const id = ++serial, glimpse = widest.matches ? 8 : wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
+        const columns = widest.matches ? 4 : middle.matches ? 3 : wide.matches ? 2 : 1;
         let entry = state.sizes.get(glimpse);
         if (!(entry && entry.viewerKey === viewerKey && Date.now() < entry.until)) entry = null;
         if (!entry || list.firstElementChild !== entry.el) wait();
@@ -2135,6 +2065,7 @@ function loadHomeFeedGlimpse() {
             const ready = await entry.ready;
             if (!live() || id !== serial) return;
             if (!ready) { section.hidden = true; list.replaceChildren(); return; }
+            _homeFeedTrimPartial(entry, columns);
             list.classList.add('is-ready');
             if (list.firstElementChild !== entry.el) list.replaceChildren(entry.el);
         } catch { if (live() && id === serial) { section.hidden = true; list.replaceChildren(); } }
@@ -2157,6 +2088,7 @@ function loadHomeFeedGlimpse() {
         list.replaceChildren();
     });
     scope.listen(wide, 'change', mount);
+    scope.listen(middle, 'change', mount);
     scope.listen(widest, 'change', mount);
     scope.listen(window, 'openvibe-auth-changed', () => { closeComments(); void mount(); });
     const start = () => { if (!near && live()) { near = true; void mount(); } };
@@ -2693,6 +2625,7 @@ function renderRecentlyOnline(containerId, streamers, append) {
         if (value != null) node.textContent = String(value);
         return node;
     };
+    const summaries = [];
     for (const s of streamers) {
         const facts = s.recent_facts || {};
         const channelHref = '/@' + encodeURIComponent(s.username || '');
@@ -2757,7 +2690,7 @@ function renderRecentlyOnline(containerId, streamers, append) {
             });
             about.append(more);
             // "More" only where the three lines cut something off; the text fades out there (.is-cut) and More is under it.
-            requestAnimationFrame(() => { const cut = summary.scrollHeight > summary.clientHeight + 2; more.hidden = !cut; about.classList.toggle('is-cut', cut); });
+            summaries.push({ summary, about, more });
         }
         card.append(about);
         const history = el('div', 'recent-streamer-history');
@@ -2776,10 +2709,17 @@ function renderRecentlyOnline(containerId, streamers, append) {
             else if (unrecorded) row.title = 'This stream was not recorded';
             else if (partial) row.title = `Only ${formatDuration(rec)} of this ${formatDuration(len)} stream was recorded`;
             const thumb = el('span', 'recent-stream-thumb');
-            const made = replay ? `/api/thumbnails/generate/vod/${encodeURIComponent(h.vod_id)}` : null;
-            const src = _sgThumbSrc(h.thumbnail_url) || made;
+            const dark = replay && h.picture_dark === true;
+            const made = replay && !dark ? `/api/thumbnails/generate/vod/${encodeURIComponent(h.vod_id)}` : null;
+            const src = dark ? null : _sgThumbSrc(h.thumbnail_url) || made;
             const blank = () => { thumb.querySelectorAll('img, i').forEach((n) => n.remove()); thumb.classList.add('is-blank'); const i = el('i', 'fa-solid ' + (h.is_live ? 'fa-tower-broadcast' : didntStart ? 'fa-video-slash' : unrecorded ? 'fa-camera-slash' : 'fa-play')); i.setAttribute('aria-hidden', 'true'); thumb.prepend(i); };
-            if (src) {
+            let darkBody = null;
+            if (dark) {
+                thumb.classList.add('is-blank', 'is-dark');
+                darkBody = el('span', 'recent-stream-dark-body');
+                darkBody.append(el('span', 'recent-stream-no-picture', 'No picture'));
+                thumb.append(darkBody);
+            } else if (src) {
                 const img = el('img');
                 img.alt = ''; img.loading = 'lazy'; img.decoding = 'async';
                 img.onerror = () => { if (made && img.dataset.made !== '1') { img.dataset.made = '1'; img.src = made; } else blank(); };
@@ -2794,7 +2734,7 @@ function renderRecentlyOnline(containerId, streamers, append) {
                 : unrecorded ? 'Not recorded' + span(len)
                     : replay ? 'Replay' + (partial ? ` · ${formatDuration(rec)} of ${formatDuration(len)}` : span(rec))
                         : 'Stream' + span(len);
-            thumb.append(el('span', 'recent-stream-tag', tag));
+            (darkBody || thumb).append(el('span', 'recent-stream-tag', tag));
             row.append(thumb, el('span', 'recent-stream-title', h.title || 'Stream'));
             history.append(row);
         }
@@ -2805,9 +2745,14 @@ function renderRecentlyOnline(containerId, streamers, append) {
                 row.href = channelHref + (ms.slug ? '/' + encodeURIComponent(ms.slug) : '');
                 row.title = 'Open this channel';
                 const thumb = el('span', 'recent-stream-thumb is-blank');
-                if (ms.vod_thumbnail) { const img = el('img'); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async'; img.src = _sgThumbSrc(ms.vod_thumbnail); img.onerror = () => img.remove(); thumb.classList.remove('is-blank'); thumb.append(img); }
+                const liveThumb = ms.is_live && ms.live_thumbnail;
+                const dark = !liveThumb && ms.picture_dark === true;
+                const src = dark ? null : _sgThumbSrc(liveThumb || ms.vod_thumbnail);
+                let darkBody = null;
+                if (dark) { thumb.classList.add('is-dark'); darkBody = el('span', 'recent-stream-dark-body'); darkBody.append(el('span', 'recent-stream-no-picture', 'No picture')); thumb.append(darkBody); }
+                else if (src) { const img = el('img'); img.alt = ''; img.loading = 'lazy'; img.decoding = 'async'; img.src = src; img.onerror = () => img.remove(); thumb.classList.remove('is-blank'); thumb.append(img); }
                 else { const i = el('i', 'fa-solid fa-tower-broadcast'); i.setAttribute('aria-hidden', 'true'); thumb.append(i); }
-                thumb.append(el('span', 'recent-stream-tag', ms.last_live_at ? 'Live ' + timeAgo(ms.last_live_at) : 'Channel'));
+                (darkBody || thumb).append(el('span', 'recent-stream-tag', ms.last_live_at ? 'Live ' + timeAgo(ms.last_live_at) : 'Channel'));
                 row.append(thumb, el('span', 'recent-stream-title', ms.title));
                 history.append(row);
             }
@@ -2819,6 +2764,17 @@ function renderRecentlyOnline(containerId, streamers, append) {
         }
         card.append(history);
         container.append(card);
+    }
+    if (summaries.length) {
+        // Read all clamps before revealing any buttons. Share the Frame's read/write beat with the rest of the page.
+        const read = () => {
+            const cuts = summaries.filter(({ summary }) => summary.isConnected).map(({ summary, about, more }) =>
+                ({ about, more, cut: summary.scrollHeight > summary.clientHeight + 2 }));
+            return () => cuts.forEach(({ about, more, cut }) => { more.hidden = !cut; about.classList.toggle('is-cut', cut); });
+        };
+        const F = window.OpenVibeFrame;
+        if (F?.measure) F.measure(summaries, read);
+        else requestAnimationFrame(() => read()());
     }
     homeDecorateNames(container);
 }
@@ -3011,6 +2967,20 @@ async function loadHomePastes(opts) {
 
 // Markup for a single stream card (live or recent). Extracted so the home page
 // can reconcile the live grid in place for real-time updates.
+// A live card wears its own frame as a soft backdrop under its words (plan ask 286). The frame is painted once into a
+// picture 48 px wide and shown as large as the card: that is a blur by itself. 2027-01-01: a CSS blur of 30 px over the
+// whole frame was worked out again for every live card on each step of a scroll. Painted whenever a live card's picture
+// arrives or changes; an NSFW card keeps none (data-no-back). A canvas that is only shown needs nobody's permission.
+function _liveBack(img) {
+    const card = img.closest && img.closest('.stream-card.is-live:not([data-no-back])');
+    if (!card || !img.closest('.stream-card-thumb') || !img.naturalWidth) return;
+    let back = card.querySelector(':scope > .live-back');
+    if (!back) { back = document.createElement('canvas'); back.className = 'live-back'; back.width = 48; back.height = 27; back.setAttribute('aria-hidden', 'true'); card.prepend(back); }
+    const small = document.createElement('canvas'); small.width = 12; small.height = 7;
+    for (const [c, from] of [[small, img], [back, small]]) { const x = c.getContext('2d'); if (!x) return; x.imageSmoothingQuality = 'high'; x.drawImage(from, 0, 0, c.width, c.height); }
+}
+document.addEventListener('load', (e) => { if (e.target && e.target.tagName === 'IMG') _liveBack(e.target); }, true);
+
 /**
  * The colour a card's picture sits on until it arrives (plan L52: "a fake thumbnail… so it is not jarring"): the
  * streamer's own profile colour, or one drawn from their name, so a grid fills in colour rather than grey boxes.
@@ -3172,9 +3142,8 @@ function streamCardHTML(s, isLive) {
     const shown = topics.filter((t) => t !== cat).slice(0, 2);
     // 286 ("when they're live … sets the background based on … their thumbnail"): a live card wears its own frame as a
     // soft backdrop (style.css .stream-card.is-live), a LIVE pill, and the live ring on the face.
-    const liveBg = isLive && !s.is_nsfw ? _liveBg(thumb) : '';
     return `
-        <a class="stream-card${isLive ? ' is-live' : ''}"${liveBg ? ` style="--live-bg:${esc(liveBg)}"` : ''}${ovLabelsAttr(s)}${typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : ''}${isLive ? ` data-topics="${esc(topics.join('|'))}" data-user="${esc(String(s.user_id || ''))}"` : ''} data-stream-id="${esc(String(s.id || ''))}"${typeof previewAttrs === 'function' ? previewAttrs(s.is_nsfw ? null : (isLive ? s : { preview_url: s.vod_preview_url, preview_webm_url: s.vod_preview_webm_url })) : ''} href="${esc(navUrl)}" onclick="return handleLinkClick(event, '${esc(navUrl)}')">
+        <a class="stream-card${isLive ? ' is-live' : ''}"${isLive && s.is_nsfw ? ' data-no-back' : ''}${ovLabelsAttr(s)}${typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : ''}${isLive ? ` data-topics="${esc(topics.join('|'))}" data-user="${esc(String(s.user_id || ''))}"` : ''} data-stream-id="${esc(String(s.id || ''))}"${typeof previewAttrs === 'function' ? previewAttrs(s.is_nsfw ? null : (isLive ? s : { preview_url: s.vod_preview_url, preview_webm_url: s.vod_preview_webm_url })) : ''} href="${esc(navUrl)}" onclick="return handleLinkClick(event, '${esc(navUrl)}')">
             <div class="stream-card-thumb" data-ov-preview-box style="--thumb-tint:${esc(_thumbTint(s))}" data-ov-labels-media>
                 ${thumbImg(thumb, 'fa-circle-nodes', s.title, !isLive && s.vod_id ? `/api/thumbnails/generate/vod/${s.vod_id}` : null)}
                 ${isLive && !s.is_nsfw ? _stageLive(s) : ''}
@@ -3243,13 +3212,6 @@ function renderStreamGrid(containerId, streams, isLive) {
     c.innerHTML = streams.map(s => streamCardHTML(s, isLive)).join('');
     if (empty) { empty.style.display = 'none'; c.appendChild(empty); }
     if (isLive) _liveCentreWatch(c);
-}
-
-/** A live card's backdrop: its own frame, only from our own addresses (a CSS url() never carries a stranger's). */
-function _liveBg(u) {
-    const v = String(u || '');
-    if (!/^(\/[^/]|https:\/\/([a-z0-9-]+\.)*openvibe\.(live|media|video)\/)/i.test(v) || /["'()\\\s]/.test(v)) return '';
-    return `url("${v}")`;
 }
 
 /**
@@ -3352,8 +3314,6 @@ function _updateLiveCard(card, s) {
     // Thumbnail: live cards render a placeholder icon (no <img>) until the first frame
     // is captured. Crossfade if an <img> exists, else swap the placeholder for one.
     if (s.thumbnail_url) {
-        const bg = _liveBg(s.thumbnail_url);
-        if (bg && !s.is_nsfw) card.style.setProperty('--live-bg', bg);
         const thumbBox = card.querySelector('.stream-card-thumb');
         const img = thumbBox && thumbBox.querySelector('img');
         if (img) {
@@ -3686,7 +3646,9 @@ function homeRailTail(rail, left) {
         if (typeof fn !== 'function') return;
         rail.loading = true;
         skel.forEach((s) => s.classList.add('is-loading'));
-        Promise.resolve(fn({ more: Math.min(left, HOME_RAIL_BATCH) })).catch(() => {}).finally(() => { rail.loading = false; skel.forEach((s) => s.classList.remove('is-loading')); });
+        const finish = () => { rail.loading = false; skel.forEach((s) => s.classList.remove('is-loading')); };
+        try { Promise.resolve(fn({ more: Math.min(left, HOME_RAIL_BATCH) })).catch(() => {}).finally(finish); }
+        catch { finish(); }
     };
     // rootMargin on the right: the batch starts loading about a card before the placeholders come into view.
     rail.tailObserver = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) more(); },

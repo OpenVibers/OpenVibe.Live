@@ -15,6 +15,7 @@
  * POST   /api/admin/money/freeze           - Owner: freeze/unfreeze Live money writes { on, reason }
  * POST   /api/admin/money/actions/:id/resolve - Owner: re-send a Billing action whose outcome is unknown
  * GET    /api/admin/security/stream-key-exposure - Owner: slots whose key may still be one exposed until 2026-09-17
+ * GET    /api/admin/ai/live-pieces         - Live speech pieces per stream: p50/p95 delay, sent, cached, silent, failed
  * GET    /api/admin/settings               - Get all site settings
  * PUT    /api/admin/settings               - Update site settings (bulk)
  * PUT    /api/admin/settings/:key          - Update a single setting
@@ -249,6 +250,8 @@ router.post('/users/:id/ban', async (req, res) => {
             `INSERT INTO bans (user_id, reason, banned_by, expires_at) VALUES (?, ?, ?, ?)`,
             [req.params.id, reason || 'Banned by admin', req.user.id, expires]
         );
+        // Their OBS through OpenRestream's door is closed there; its reconnect is asked of Live again and refused.
+        require('../streaming/rtmp-door').soon((door) => door.endForUser(req.params.id, 'ban'));
 
         await delivery.logModeration({
             scope_type: 'site',
@@ -329,15 +332,16 @@ router.delete('/streams/:id', async (req, res) => {
 
         await db.endStream(req.params.id, 'staff');
         // A force-end must actually take the stream down everywhere, not just flip is_live:
-        // outbound forwarders (RobotStreamer passthrough, ffmpeg restreams, chat relays), the
+        // outbound forwarders (ffmpeg restreams, chat relays), the
         // signaling room and its viewers, the SFU room and any voice channel.
-        try { require('../integrations/robotstreamer-service').stopForStream(stream.id); } catch (e) { console.warn('[Admin] RS stop failed:', e.message); }
         try { require('../streaming/restream-manager').stopAllForStream(stream.id); } catch (e) { console.warn('[Admin] restream stop failed:', e.message); }
         try { require('../integrations/chat-relay-service').stopForStream(stream.id); } catch { /* non-critical */ }
         try { require('../integrations/ai-chatbot-service').stopForStream(stream.id); } catch { /* non-critical */ }
         try { require('../streaming/broadcast-server').endStream(stream.id); } catch { /* no room */ }
         try { require('../streaming/webrtc-sfu').closeRoom(`stream-${stream.id}`); } catch { /* no room */ }
         try { await require('../streaming/calls-authority').removeStreamChannel(stream.id); } catch { /* no channel */ }
+        // OBS through OpenRestream's door is closed there too (not waited for).
+        require('../streaming/rtmp-door').soon((door) => door.endStream(stream, 'force end'));
 
         // Accountability: force-ending someone's live stream is a moderation action
         // and MUST be logged (previously it left no trace at all).
@@ -564,6 +568,47 @@ router.get('/ai/status', async (req, res) => {
     } catch (err) {
         res.status(500).json({ error: err.message || 'AI status check failed' });
     }
+});
+
+// Live speech pieces (LIVE_ASR_CUT=silence, server/ai/live-pieces.js), for the admin AI tab: for each stream it holds
+// now, the delay from speech to words (p50, p95 of its last 500 words, ms) and its pieces sent, answered from the cache,
+// silent and failed — what the [AI-Timeline] log line says. It only reads; nothing is turned on here. A stream dropped
+// while this runs (before the list or while the names are read) is left out, never shown as zeros or with old numbers. Names that could not be read say so (names_read: false); the
+// numbers are shown anyway.
+router.get('/ai/live-pieces', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const pieces = require('../ai/live-pieces');
+    const held = pieces.live();
+    const streams = [];
+    for (const id of held.ids()) {
+        const stats = held.stats(id);
+        if (stats) streams.push({ stream_id: id, username: null, is_live: null, stats });
+    }
+    let namesRead = true;
+    const ids = streams.map((s) => Number(s.stream_id)).filter(Number.isSafeInteger);
+    if (ids.length) {
+        try {
+            const rows = await db.all(`SELECT s.id, s.is_live, u.username FROM streams s JOIN users u ON u.id = s.user_id
+                WHERE s.id IN (${ids.map(() => '?').join(', ')})`, ids);
+            const byId = new Map(rows.map((r) => [Number(r.id), r]));
+            for (const s of streams) {
+                const r = byId.get(Number(s.stream_id));
+                if (r) { s.username = r.username; s.is_live = Number(r.is_live) === 1; }
+            }
+        } catch (err) {
+            console.warn('[Admin] live pieces: stream names not read:', err.message);
+            namesRead = false;
+        }
+    }
+    // The names are read across an await, and a stream can be written and dropped meanwhile: each one's stats are read
+    // again now, after the lookup (whether it worked or not), and a stream no longer held is left out.
+    const shown = [];
+    for (const s of streams) {
+        const stats = held.stats(s.stream_id);
+        if (stats) shown.push({ ...s, stats });
+    }
+    shown.sort((a, b) => Number(a.stream_id) - Number(b.stream_id));
+    res.json({ cut: pieces.enabled() ? 'silence' : 'off', names_read: namesRead, streams: shown });
 });
 
 // Browse a streamer's AI-relevant data: memories, AI-analyzed pastes, VODs, overview.

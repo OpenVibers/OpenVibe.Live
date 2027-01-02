@@ -147,6 +147,24 @@ const observability = require('../server/web/observability');
     assert.ok(bp.degraded.includes('media_plane'), 'the plane away is degraded');
     assert.deepStrictEqual([bp.checks.media_plane.error, bp.checks.media_plane.detail], ['away: lost', plane]);
 
+    // restart_cuts (docs/media-plane.md): for an operator and a deploy, how many live streams a restart now would cut.
+    // One number; one that cannot be read is null, never 0, so a deploy that waits for 0 keeps waiting.
+    assert.ok(!('restart_cuts' in bp), 'no counter given: no field');
+    let cuts = () => 2;
+    const rc = observability.createLiveReadiness({ release, bootComplete: () => true, dbQuery, sfuReady: () => true, mediaUrl: null, networkKey: () => key, restartCuts: () => cuts() });
+    assert.strictEqual((await rc.run()).restart_cuts, 2);
+    cuts = async () => { throw new Error('database away'); };
+    assert.strictEqual((await rc.run()).restart_cuts, null, 'unread: null, not 0');
+    const sfuMod = require('../server/streaming/webrtc-sfu');
+    const carried = sfuMod.carriedThroughRestart;
+    const { restartCuts } = require('../server/streaming/restart-cuts');
+    const liveNow = Number((await db.getDb().prepare('SELECT COUNT(*) AS n FROM streams WHERE is_live = 1').get()).n);
+    assert.strictEqual(await restartCuts(), liveNow, 'switch off: every live stream is cut');
+    try {
+        sfuMod.carriedThroughRestart = () => true;
+        assert.strictEqual(await restartCuts(), 0, 'every source in the plane: nothing is cut');
+    } finally { sfuMod.carriedThroughRestart = carried; }
+
     // ── metrics ──
     await get('/api/vods/12345?token=secret');
     await get('/api/vods/67890');
@@ -206,6 +224,7 @@ const observability = require('../server/web/observability');
     const mountAt = src.indexOf('observability.mountMetrics(app');
     assert.ok(mountAt > 0 && mountAt < src.indexOf('app.use(helmet('), 'metrics middleware is mounted before the rest of the middleware');
     assert.ok(/app\.get\('\/api\/ready', readiness\.handler\)/.test(src));
+    assert.ok(src.includes("restartCuts: require('./streaming/restart-cuts').restartCuts"), '/api/ready says restart_cuts');
     assert.ok(/release\.mount\(app, \{ registry: metricsRegistry \}\)/.test(src), '/release.json and /release-metrics are mounted with the metrics registry');
     assert.ok(src.indexOf('release.mount(app') > src.indexOf('app.use(express.json('), 'after the JSON parser, as tested above');
 

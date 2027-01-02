@@ -2,10 +2,16 @@
  * home-featured.js — the featured live stream at the top of the home page.
  *
  * Whenever someone is live, the home page opens on a stream: picked by the server from everyone
- * live (busiest first, rotating every few minutes so a quiet stream gets its turn), playing muted
- * and inline, with the newest AI "right now" description beside it and one button into the
+ * live (busiest first, rotating every few minutes so a quiet stream gets its turn), as its newest
+ * thumbnail, with the newest AI "right now" description beside it and one button into the
  * stream and its chat. Loaded only when a stream is live (features.json: featured), so an empty
  * site pays nothing for it.
+ *
+ * Nothing plays by itself (the owner, 2027-01-01: "allows live streams to autoplay, we should get rid of that … Use the
+ * thumbnail … if the user hovers their mouse … shows like a preview of the live feed"): no player, no video and none of
+ * their scripts until somebody asks for the live picture. A mouse resting on the picture shows it while it is there; on a
+ * touch screen, holding the picture or the Preview button (also for the keyboard) turns it on, until it is pressed again
+ * or the card turns to another stream; off the screen it pauses.
  *
  * Playback by protocol, without the channel page's player (which is bound to that page's DOM):
  *   rtmp    → HTTP-FLV through flv.js, the same relay the channel uses as its backup
@@ -26,11 +32,12 @@
     const OFF_KEY = 'ov_home_featured_off';
     const ROTATE_PAUSE_KEY = 'ov_home_featured_pause';
     const POLL_MS = 30000;
-    const FRAME_MS = 10000;
+    const FRAME_MS = 30000;   // a new thumbnail while only the picture is shown
+    const PEEK_WAIT_MS = 300;  // how long a mouse rests on the picture, or a finger holds it, before the live picture starts
     const CHAT_POLL_MS = 5000;
     const CHAT_LIMIT = 6;
 
-    const st = { el: null, current: null, poll: 0, frame: 0, player: null, unmuted: false, visible: true, io: null, playback: null, request: null, retryTimer: 0, retries: 0, broken: false,
+    const st = { el: null, current: null, poll: 0, frame: 0, player: null, unmuted: false, visible: true, peek: '', peekTimer: 0, io: null, playback: null, request: null, retryTimer: 0, retries: 0, broken: false,
         chat: { id: null, timer: 0, ctrl: null, gen: 0, messages: [], emotes: null, emotesFor: null, loading: false, ready: false } };
     const $ = (sel) => st.el && st.el.querySelector(sel);
     const escText = (v) => (typeof esc === 'function' ? esc(String(v == null ? '' : v)) : String(v == null ? '' : v));
@@ -254,7 +261,7 @@
         let was = gated();
         st.gateObs = new MutationObserver(() => {
             const now = gated();
-            if (was !== now && st.current) startPlayer(st.current);
+            if (was !== now && st.current) { if (now) st.peek = ''; syncPeek(); startPlayer(st.current); }
             was = now;
         });
         st.gateObs.observe(card, { attributes: true, attributeFilter: ['data-ov-labels', 'data-ov-labels-state', 'data-ov-gate', 'data-ov-gate-state'] });
@@ -477,8 +484,6 @@
         kick: { icon: 'zap', label: 'Kick' },
         youtube: { icon: 'play', label: 'YouTube' },
         yt: { icon: 'play', label: 'YouTube' },
-        rs: { icon: 'robot', label: 'RobotStreamer' },
-        robotstreamer: { icon: 'robot', label: 'RobotStreamer' },
         vip: { icon: 'crown', label: 'VIP' },
     };
     const safeChatColor = (c) => (typeof c === 'string' && SAFE_CHAT_COLOR.test(c.trim()) ? c.trim() : '');
@@ -989,6 +994,7 @@
                         ${!constrained() ? '' : '<span class="hf-preview-note" title="Saving data: a new frame every few seconds">Frames · saving data</span>'}
                         <span class="hf-top-end">
                             <button type="button" class="hf-auto" hidden></button>
+                            <button type="button" class="hf-peek" aria-pressed="false" hidden></button>
                             <button type="button" class="hf-sound" hidden></button>
                             <button type="button" class="hf-hide" title="Hide the featured stream (bring it back from the Live Now header)" aria-label="Hide the featured stream"><i data-ov-icon="close" aria-hidden="true"></i></button>
                         </span>
@@ -1051,6 +1057,8 @@
             try { localStorage.setItem(ROTATE_PAUSE_KEY, st.userPaused ? '1' : '0'); } catch { /* session only */ }
             syncRotateControls(st.lastData);
         });
+        st.peek = '';
+        watchPeek();
         armRotate(d);
         updateNowLine(d);
         watchGate();
@@ -1068,6 +1076,50 @@
         sound.setAttribute('aria-label', label);
         sound.title = label;
         sound.innerHTML = `<i data-ov-icon="${st.unmuted ? 'volume' : 'mute'}" aria-hidden="true"></i>`;
+    }
+
+    /** Whether this card has a live picture to show at all (labels, saving data and the kind of stream can say no). */
+    const canPeek = (s) => !!s && !constrained() && !gated() && !!(relayEndpoint(s) || playableHls(s));
+    /** The live picture on ('hover' while the mouse is there, 'held' until turned off) or off (''). */
+    function peek(how) {
+        clearTimeout(st.peekTimer); st.peekTimer = 0;
+        if (how && !canPeek(st.current)) return;
+        if (st.peek === how || (st.peek === 'held' && how === 'hover')) return;
+        const was = !!st.peek;
+        st.peek = how;
+        syncPeek();
+        if (was !== !!how && st.current) { st.retries = 0; st.broken = false; startPlayer(st.current); }
+    }
+    function syncPeek() {
+        const b = $('.hf-peek'), on = !!st.peek;
+        $('.hf-media')?.classList.toggle('is-peeking', on);
+        if (!b) return;
+        b.hidden = !canPeek(st.current);
+        const label = on ? 'Stop the live preview' : 'Show the live picture here';
+        b.setAttribute('aria-pressed', String(on)); b.setAttribute('aria-label', label); b.title = label;
+        b.innerHTML = `<i data-ov-icon="${on ? 'pause' : 'play'}" aria-hidden="true"></i><span>${on ? 'Stop' : 'Preview'}</span>`;
+    }
+    /** The ways to ask for the live picture, on a card that was just drawn. */
+    function watchPeek() {
+        const media = $('.hf-media'), link = $('.hf-media-link'), button = $('.hf-peek');
+        if (!media || !button) return;
+        syncPeek();
+        button.addEventListener('click', () => peek(st.peek ? '' : 'held'));
+        media.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') st.peekTimer = setTimeout(() => peek('hover'), PEEK_WAIT_MS); });
+        media.addEventListener('pointerleave', (e) => { if (e.pointerType !== 'mouse') return; clearTimeout(st.peekTimer); if (st.peek === 'hover') peek(''); });
+        // A finger that stays on the picture: the live picture comes, and letting go opens nothing. Moving is scrolling.
+        let at = null, held = false;
+        const letGo = () => { clearTimeout(st.peekTimer); at = null; };
+        link.addEventListener('pointerdown', (e) => {
+            held = false;
+            if (e.pointerType === 'mouse') return;
+            at = [e.clientX, e.clientY];
+            st.peekTimer = setTimeout(() => { if (at && canPeek(st.current)) { held = true; peek('held'); } }, PEEK_WAIT_MS);
+        });
+        link.addEventListener('pointermove', (e) => { if (at && Math.hypot(e.clientX - at[0], e.clientY - at[1]) > 10) letGo(); }, { passive: true });
+        for (const ev of ['pointerup', 'pointercancel']) link.addEventListener(ev, letGo);
+        link.addEventListener('contextmenu', (e) => { if (held || at) e.preventDefault(); });
+        link.addEventListener('click', (e) => { if (held) { held = false; e.preventDefault(); e.stopImmediatePropagation(); } }, true);
     }
 
     function canStart() {
@@ -1090,13 +1142,14 @@
     async function startPlayer(s) {
         destroyPlayer(true);
         const media = $('.hf-media');
+        syncPeek();
         if (!media || !canStart()) { dropStill(); return; }
         st.playback = new AbortController();
         const { signal } = st.playback;
         let p;
         try {
             const relay = relayEndpoint(s);
-            if (constrained() || gated()) p = playFrames(s, media);
+            if (!st.peek || constrained() || gated()) p = playFrames(s, media);
             else if (relay && s.protocol === 'rtmp') p = await playFlv(relay, media, signal);
             else if (relay) p = await playJsmpeg(relay, media, signal);
             else if (playableHls(s)) p = await playHls(s.preview_url, media, signal);
@@ -1153,17 +1206,14 @@
         // or made again on other ports); the card and its retries open that one, not the address it first got.
         const relayMoved = relayKey(s) !== relayKey(st.current);
         if (relayMoved) st.current.endpoint = s.endpoint;
+        let moved = relayMoved;
         if (s.preview_url !== st.current.preview_url) {
             st.current.preview_url = s.preview_url;
-            if (!relayEndpoint(s) && !relayMoved) {
-                st.retries = 0;
-                startPlayer(st.current);
-            }
+            if (!relayEndpoint(s) && !relayMoved) moved = true;
         }
-        if (relayMoved) {
-            st.retries = 0;
-            startPlayer(st.current);
-        }
+        // Only a live picture that is on moves to the new address; the thumbnail stays as it is, and the button learns of it.
+        if (moved && st.peek) { st.retries = 0; startPlayer(st.current); }
+        else if (moved) syncPeek();
         syncRotateControls(d);
         updateCounts(s);
         for (const t of st.el.querySelectorAll('.hf-title')) if (t.textContent !== (s.title || 'Untitled Stream')) t.textContent = s.title || 'Untitled Stream';
@@ -1230,7 +1280,8 @@
             st.onVis = () => {
                 st.rotLast = Date.now();
                 if (document.hidden || !st.visible) {
-                    if (st.player) st.player.pause();
+                    if (st.peek === 'hover') { st.peek = ''; syncPeek(); destroyPlayer(); }
+                    else if (st.player) st.player.pause();
                     else destroyPlayer(true);
                 } else if (st.current && canStart()) {
                     if ((!st.player && !st.playback) || (st.broken && !st.retryTimer && st.retries < 4)) startPlayer(st.current);
@@ -1306,6 +1357,7 @@
         st.visible = true;
         st.hover = false;
         st.touchUntil = 0;
+        clearTimeout(st.peekTimer); st.peekTimer = 0; st.peek = '';
         st.keyboardPaused = false;
         st.gateObs?.disconnect(); st.gateObs = null;
         stopChat();

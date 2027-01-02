@@ -372,6 +372,13 @@ function forgetPerson(r, { userId, username = null, handles = [], madeAt = null 
 }
 
 // ── The write-up ─────────────────────────────────────────────
+/** The template's "moment" line: the first clip shown, else chat's busiest five minutes, else nothing. */
+function templateMoment(clips, chat) {
+    const c = Array.isArray(clips) ? clips[0] : null;
+    const busiest = Number(chat && chat.busiest_n) || 0;
+    return c ? `Clip: ${c.title}` : (busiest >= 10 ? `Chat hit ${busiest} lines in five minutes.` : '');
+}
+
 function templateWriteup(g) {
     const s = g.stream, name = g.streamer.display_name;
     const bits = [];
@@ -382,7 +389,7 @@ function templateWriteup(g) {
     return {
         headline: `${name} went ${fmtDur(s.duration_seconds)} on "${String(s.title).slice(0, 40)}"`,
         summary: bits.join(' ').slice(0, 420),
-        moment: g.clips[0] ? `Clip: ${g.clips[0].title}` : (g.chat.busiest_n >= 10 ? `Chat hit ${g.chat.busiest_n} lines in five minutes.` : ''),
+        moment: templateMoment(g.clips, g.chat),
         tags: [s.category || 'stream', g.chat.messages >= 100 ? 'chatty' : 'chill', g.takes.length ? 'on the Rundown' : 'good vibes'],
         grade,
     };
@@ -391,10 +398,13 @@ function templateWriteup(g) {
 async function aiWriteup(g) {
     let llm = null; try { llm = require('../ai/llm'); } catch { return null; }
     if (!llm || !await llm.isEnabled() || !await llm.withinBudget()) return null;
+    // The clip titles are asked of Media again right before they go to the model: a clip deleted or made private,
+    // link-only or people-only since the report was gathered is not named to it. Media silent: no titles at all.
+    const clipsNow = await publicClipsNow(g);
     const facts = {
         streamer: g.streamer.display_name, title: g.stream.title, category: g.stream.category, duration: fmtDur(g.stream.duration_seconds),
         viewers: { peak: g.stream.peak_viewers, avg: g.viewers.avg }, chat: { messages: g.chat.messages, chatters: g.chat.chatters, top: g.chat.top.map(t => `${t.display_name} (${t.n})`), sound_commands: g.chat.sounds },
-        best_lines: g.takes.map(t => t.text || t.title), clips: g.clips.map(c => c.title), tips: g.love.tips_total ? `${g.love.tips} tips, ${g.love.tips_total} total` : 'none', new_follows: g.love.follows,
+        best_lines: g.takes.map(t => t.text || t.title), clips: clipsNow.map(c => c.title), tips: g.love.tips_total ? `${g.love.tips} tips, ${g.love.tips_total} total` : 'none', new_follows: g.love.follows,
         what_was_said: g.speech.sample || '(no transcript)',
     };
     // The prompt lives in OpenVibe.AI (workflow live.stream.recap).
@@ -484,38 +494,159 @@ async function buildRecap(streamId, { ai = true } = {}) {
     return recap;
 }
 
-async function getRecap(streamId) {
+async function getRecap(streamId) { const s = await storedRecap(streamId); return s ? s.report : null; }
+/**
+ * getRecap, with what it was read from: `{ id, json, report }` (the stored row's id and text, and the report as getRecap
+ * gives it), or null. A reader that waits after the read (Media's clip lists, the picture, an audience) asks
+ * unchangedSince() before it sends anything made from `report`: the AI's words removed meanwhile (dropAiWriteup), a
+ * rebuild or an erase wrote a new version, and the old one must not be served (2026-12-31 review of 16c8ca15).
+ */
+async function storedRecap(streamId) {
     const id = await terminalId(streamId);
     const row = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [id]);
     if (!row) return null;
     let r;
     try { r = JSON.parse(row.json); } catch { return null; }
-    return await withoutErased(r);
+    return { id: Number(id), json: String(row.json), report: await withoutErased(r) };
 }
+/** Is the report storedRecap read still the one stored now? Gone or rewritten: no. A failed read throws. */
+async function unchangedSince(stored) {
+    if (!stored) return false;
+    const row = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [stored.id]);
+    return Boolean(row) && String(row.json) === stored.json;
+}
+/** How many times a single report's reader makes it again from a newer stored version before it gives up this time. */
+const SETTLE_TRIES = 3;
 
 /**
  * The stored report's clips Media lists as public now, for the report as it is served: a clip deleted, made private,
  * link-only or people-only after the report was written is left out. One public clip list per part of the broadcast,
  * matched by id; a part Media does not answer for leaves no clip it cannot vouch for.
  */
-async function publicClipsNow(r) {
+async function publicClipsNow(r) { return (await clipsNowAnswer(r)) || []; }
+/** publicClipsNow's answer, with one that could not be known (Media silent or answering an error, a failed read of the
+ *  parts) as null rather than "none", so a caller that keeps a list knows it is not the whole answer. */
+async function clipsNowAnswer(r) {
     const stored = Array.isArray(r && r.clips) ? r.clips : [];
     if (!stored.length || !r.stream || r.stream.id == null) return [];
     try {
         const { chain, complete } = await broadcastChain(r.stream.id);
-        if (!complete || !chain.length) return [];
+        if (!complete || !chain.length) return null;
         const media = require('../media-client');
         const outs = await Promise.all(chain.map((s) => media.listClips({ stream_id: Number(s.id), limit: 500 }, { timeoutMs: CLIP_CHECK_MS })));
-        const listed = new Set();
+        const listed = new Map();
         for (const out of outs) {
             const rows = Array.isArray(out) ? out : (out && Array.isArray(out.clips) ? out.clips : null);
-            if (!rows) return [];
-            for (const c of rows) if (c && c.id != null && isPublic(c)) listed.add(String(c.id));
+            if (!rows) return null;
+            for (const c of rows) if (c && c.id != null && isPublic(c)) listed.set(String(c.id), c);
         }
-        return stored.filter((c) => c && c.id != null && listed.has(String(c.id)));
-    } catch { return []; }
+        // Its picture as Media names it now, not the stored name: one made private and public again has new names.
+        return stored.filter((c) => c && c.id != null && listed.has(String(c.id)))
+            .map((c) => ({ ...c, thumbnail_url: media.publicUrl(listed.get(String(c.id)).thumbnail_url) || null }));
+    } catch { return null; }
 }
 const CLIP_CHECK_MS = 5000;
+
+/**
+ * A pattern finding any of `titles` as words of their own (with the quotes around one), or null when there is none to
+ * look for. Any title with a letter or a digit is looked for, one letter long too (2026-12-31 review: an AI "moment"
+ * "Clip: W" kept a gone clip's title); one with neither says nothing of the clip, and the bare default "Clip" is left.
+ */
+function clipTitlesRe(titles) {
+    const list = [...new Set((titles || []).map((t) => (typeof t === 'string' ? t.trim() : ''))
+        .filter((t) => /[\p{L}\p{N}]/u.test(t) && t.toLowerCase() !== 'clip'))]
+        .sort((a, b) => b.length - a.length);
+    return list.length
+        ? new RegExp(`(^|[^\\p{L}\\p{N}_])["'\u201c\u2018\u00ab]?(?:${list.map(reEscape).join('|')})["'\u201d\u2019\u00bb]?(?![\\p{L}\\p{N}_])`, 'giu')
+        : null;
+}
+
+/**
+ * The report as it may be served when only `shown` of its stored clips are still public: its clips are `shown`, and
+ * the write-up no longer names a clip that is gone. The template's "moment" line is made again from the clips shown;
+ * an AI write-up loses each gone clip's title ("a clip" instead) from its headline and summary, a tag that named one
+ * is left out, and its "moment" line, if it named one, is the template's. A title a shown clip also has, and the bare
+ * default "Clip", are left. Returns a copy; `r` is not changed.
+ */
+function withoutGoneClips(r, shown) {
+    const list = Array.isArray(shown) ? shown : [];
+    const out = { ...r, clips: list };
+    const kept = new Set(list.filter((c) => c && c.id != null).map((c) => String(c.id)));
+    const gone = (Array.isArray(r && r.clips) ? r.clips : []).filter((c) => c && !(c.id != null && kept.has(String(c.id))));
+    if (!gone.length || !r.write || typeof r.write !== 'object') return out;
+    const shownTitles = new Set(list.map((c) => (c && typeof c.title === 'string' ? c.title.trim().toLowerCase() : '')));
+    const re = clipTitlesRe(gone.map((c) => (c && typeof c.title === 'string' ? c.title : ''))
+        .filter((t) => !shownTitles.has(t.trim().toLowerCase())));
+    const scrub = (text) => (re && typeof text === 'string' ? text.replace(re, (m, pre) => `${pre}a clip`) : text);
+    const write = { ...r.write };
+    const ai = r.ai === true;
+    if (!ai || (typeof write.moment === 'string' && scrub(write.moment) !== write.moment)) write.moment = templateMoment(list, r.chat);
+    if (ai) {
+        write.headline = scrub(write.headline);
+        write.summary = scrub(write.summary);
+        // A tag is printed as it is ("#moonrise"): one that names a gone clip is left out, not reworded.
+        if (Array.isArray(write.tags)) write.tags = write.tags.filter((t) => typeof t !== 'string' || scrub(t) === t);
+    }
+    out.write = write;
+    return out;
+}
+
+/** The report with only the clips Media lists as public now (publicClipsNow), and a write-up that names no other. */
+async function withClipsNow(r) {
+    if (!r || typeof r !== 'object') return r;
+    return withoutGoneClips(r, await publicClipsNow(r));
+}
+
+/**
+ * The headline each listed report (`items`, each `{ j: stored report }`, replaced in place) may be shown with now: an AI
+ * headline that names one of its stored clips is asked of Media (withClipsNow's check) and loses a clip gone since; any
+ * other is left as it is and costs no read. `until` (a time in ms): one Media has not answered by then, or could not
+ * answer, is shown as if all its clips were gone, and `onLate` is told, so the shorter answer is not kept.
+ */
+async function headlinesNow(items, { until = 0, onLate = null } = {}) {
+    let timer = null;
+    const late = until > 0 ? new Promise((resolve) => { timer = setTimeout(resolve, Math.max(0, until - Date.now()), LATE); }) : null;
+    try {
+        await Promise.all(items.map(async (x) => {
+            const j = x && x.j;
+            if (!j || j.ai !== true || !j.write || typeof j.write.headline !== 'string') return;
+            const re = clipTitlesRe((Array.isArray(j.clips) ? j.clips : []).map((c) => c && c.title));
+            if (!re || j.write.headline.search(re) === -1) return;
+            const ask = clipsNowAnswer(j);
+            const shown = late ? await Promise.race([ask, late]) : await ask;
+            if (shown === LATE || shown == null) { if (onLate) onLate(); x.j = withoutGoneClips(j, []); return; }
+            x.j = withoutGoneClips(j, shown);
+        }));
+    } finally { clearTimeout(timer); }
+}
+const LATE = Symbol('late');
+
+/**
+ * The report with its recording's picture as OpenVibe.Media names it now. Media gives a recording made private new
+ * picture names and takes the old ones away, and signs a private one's names for some hours only (OpenVibe.Media
+ * private-pictures.js), so the name stored when the report was written may be a blank picture by now.
+ * `audience`: what the reader was let in by. A picture of a recording Media now says is stricter than that is left out;
+ * the streamer passes null. When Media does not answer, or the recording is gone, the report has no picture, never the
+ * stored name.
+ */
+async function vodPictureNow(r, opts = {}) { return (await vodPictureAt(r, opts)).report; }
+/** vodPictureNow, and `audience`: the one Media gave the recording in that same answer (null when there is no recording,
+ *  Media did not answer or it is gone). A reply that may be kept in a shared cache is decided by it, not by an audience
+ *  read before: a recording made private while the report was read has a signed private picture now. */
+async function vodPictureAt(r, { audience = 'public', timeoutMs = PICTURE_CHECK_MS } = {}) {
+    if (!r || !r.vod) return { report: r, audience: null };
+    let url = null, at = null;
+    try {
+        const id = Number(r.vod.id);
+        const media = require('../media-client');
+        const v = Number.isSafeInteger(id) && id > 0 ? await media.getVod(id, { timeoutMs }) : null;
+        at = v && Number(v.id) === id ? require('../media-proxy/hidden-streams').rowAudience(v) : null;
+        const shown = at && (audience == null || require('../rundown/visibility').stricter(audience, at) === audience);
+        url = shown ? media.publicUrl(v.thumbnail_url) || null : null;
+    } catch { url = null; at = null; }
+    return { report: { ...r, vod: { ...r.vod, thumbnail_url: url } }, audience: at };
+}
+const PICTURE_CHECK_MS = 3000;
 
 async function ensureRecap(streamId) { return await getRecap(streamId) || await buildRecap(streamId); }
 
@@ -601,25 +732,128 @@ async function everyoneOnlyWithin(rows, limit, { budgetMs = 0 } = {}) {
 /** How many rows to read to find `limit` a stranger may see. */
 const lookAt = (limit) => Math.min(60, limit * 4 + 12);
 
-/** Latest recaps for a channel (for the channel page / "more nights like this"), for the streamer: see everyoneOnly. */
-async function listRecaps(userId, limit = 6) {
+/** Latest recaps for a channel (for the channel page / "more nights like this"), for the streamer: see everyoneOnly.
+ *  `budgetMs`, `onLate`: how long a headline waits on Media's clip lists (headlinesNow); one not answered by then is
+ *  shown without the clip titles and `onLate` is told, so the list is not kept in a shared cache. The rows are checked
+ *  against the stored reports once more by storedNow, after the caller's last wait. */
+async function listRecaps(userId, limit = 6, { budgetMs = 0, onLate = null } = {}) {
+    const until = budgetMs > 0 ? Date.now() + budgetMs : 0;
     const rows = (await db.all('SELECT stream_id, json, ai, created_at FROM stream_recaps WHERE user_id = ? ORDER BY created_at DESC LIMIT ?', [userId, limit]) || [])
         .map((r) => { try { return { r, j: JSON.parse(r.json) }; } catch { return null; } }).filter(Boolean);
     // The headline may name a top chatter or tipper: only people who still have an account (withoutErasedAll).
     await withoutErasedAll(rows.map((x) => x.j));
+    // Nor a clip that is no longer public (headlinesNow): the channel list and "more nights like this" print it.
+    await headlinesNow(rows, { until, onLate });
     return rows.map(({ r, j }) => {
-        try { return { stream_id: r.stream_id, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; }
+        try { return listed({ stream_id: r.stream_id, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, ended_at: j.stream.ended_at, thumbnail_url: null }, userId, j, r.json); } catch { return null; }
     }).filter(Boolean);
+}
+
+// A list row → the streamer and the recording its stored report names, for listPicturesNow, and the stored text it was
+// made from, for storedNow; never sent to a reader.
+const listedVod = new WeakMap();
+function listed(row, userId, j, json) { listedVod.set(row, { userId: Number(userId), vodId: j.vod ? Number(j.vod.id) : null, json: typeof json === 'string' ? json : null }); return row; }
+
+/**
+ * The list rows (from listRecaps or listRecentRecaps, as listPicturesNow gives them back) whose report is still stored as
+ * it was when the row was made: called after the last wait before the list is sent. A report whose AI words were removed
+ * meanwhile (dropAiWriteup), rebuilt, erased from or gone is left out this time, and `onChanged()` is told once so the
+ * shorter list is not kept in a shared cache; the next reader gets it from its new version. One read for the whole list;
+ * a failed read throws (never "unchanged").
+ */
+async function storedNow(rows, { onChanged = null } = {}) {
+    const list = Array.isArray(rows) ? rows : [];
+    const now = await storedJsonOf(list.map((r) => r && r.stream_id));
+    return keptAsStored(list, now, onChanged);
+}
+/**
+ * The report storedRecap read and the list rows sent beside it ("more nights like this"), checked in ONE read of the
+ * stored reports right before the reply, with no wait after it: `{ unchanged, rows }`. `unchanged` is false when the
+ * report was rewritten or is gone (the caller makes it again from the new version); a row whose report changed is left
+ * out and `onChanged()` is told, so the shorter list is not kept in a shared cache. Two reads (the rows, then the report)
+ * left a wait between them in which a row's AI words could be removed and still be served (review of ed7db062). A failed
+ * read throws (never "unchanged").
+ */
+async function settledNow(stored, rows, { onChanged = null } = {}) {
+    const list = Array.isArray(rows) ? rows : [];
+    const own = stored && Number(stored.id);
+    const now = await storedJsonOf([own, ...list.map((r) => r && r.stream_id)]);
+    const unchanged = Boolean(stored) && typeof stored.json === 'string' && now.get(own) === stored.json;
+    return { unchanged, rows: keptAsStored(list, now, onChanged) };
+}
+// The stored text of each report, by stream id, in one read; a failed read throws.
+async function storedJsonOf(streamIds) {
+    const ids = [...new Set(streamIds.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))];
+    const found = ids.length ? await db.all('SELECT stream_id, json FROM stream_recaps WHERE stream_id = ANY(?::bigint[])', [ids]) : [];
+    if (!Array.isArray(found)) throw new Error('stream_recaps could not be read');
+    return new Map(found.map((x) => [Number(x.stream_id), String(x.json)]));
+}
+// The list rows still stored as they were made (listed()), against one read of the stored reports.
+function keptAsStored(list, now, onChanged) {
+    let changed = false;
+    const out = list.filter((r) => {
+        const ref = r && listedVod.get(r);
+        const same = Boolean(ref && ref.json != null) && now.get(Number(r.stream_id)) === ref.json;
+        if (!same) changed = true;
+        return same;
+    });
+    if (changed && onChanged) onChanged();
+    return out;
+}
+
+/**
+ * List rows (from listRecaps or listRecentRecaps) with their recording's picture as OpenVibe.Media names it now, never the
+ * stored name: Media gives a recording made private new picture names and takes the old ones away, so a stored name is
+ * blank after that, also once it is public again. Read from the same answer of Media that tells which reports strangers
+ * may see (hidden-streams.forUser, kept 60 s and dropped when a recording changes), so a list costs no extra Media read.
+ * `own`: the streamer's own list, which also shows a picture of a recording that is not public; anybody else gets only a
+ * public recording's. A streamer Media has not answered for within `budgetMs`, or did not answer for: no pictures this
+ * time, and `onLate()` is called once so the list is not kept in a shared cache.
+ */
+async function listPicturesNow(rows, { own = false, budgetMs = 0, onLate = null } = {}) {
+    const list = Array.isArray(rows) ? rows : [];
+    const refs = list.map((r) => (r && listedVod.get(r)) || null);
+    const people = [...new Set(refs.filter((x) => x && x.vodId).map((x) => x.userId))];
+    const LATE = Symbol('late');
+    let timer = null;
+    const late = budgetMs > 0 && people.length ? new Promise((resolve) => { timer = setTimeout(resolve, budgetMs, LATE); }) : null;
+    let found;
+    try {
+        const hidden = require('../media-proxy/hidden-streams');
+        found = new Map(await Promise.all(people.map(async (uid) => {
+            const ask = hidden.forUser(uid).catch(() => null);
+            const got = late ? await Promise.race([ask, late]) : await ask;
+            return [uid, got && got !== LATE && got.complete ? (got.pictures || new Map()) : null];
+        })));
+    } finally { clearTimeout(timer); }
+    if (onLate && [...found.values()].some((p) => p === null)) onLate();
+    const media = require('../media-client');
+    return list.map((r, i) => {
+        const ref = refs[i];
+        const pics = ref && ref.vodId ? found.get(ref.userId) : null;
+        const p = pics ? pics.get(ref.vodId) : null;
+        const url = p && (own || p.audience === 'public') ? media.publicUrl(p.url) || null : null;
+        const row = { ...r, thumbnail_url: url };
+        if (ref) listedVod.set(row, ref);   // storedNow still knows what it was made from
+        return row;
+    });
 }
 
 /** Latest recaps site-wide (for discovery surfaces): only those strangers may see. `budgetMs`, `onLate`: see everyoneOnly. */
 async function listRecentRecaps(limit = 6, excludeUserId = null, { budgetMs = 0, onLate = null } = {}) {
-    const rows = await db.all(`SELECT r.stream_id, r.json, r.created_at, u.username, u.display_name, u.avatar_url, u.profile_color
+    const rows = await db.all(`SELECT r.stream_id, r.user_id, r.json, r.created_at, u.username, u.display_name, u.avatar_url, u.profile_color
         FROM stream_recaps r JOIN users u ON u.id = r.user_id WHERE (?::bigint IS NULL OR r.user_id != ?) AND COALESCE(u.is_banned, 0) = 0
         ORDER BY r.created_at DESC LIMIT ?`, [excludeUserId, excludeUserId, lookAt(limit)]) || [];
+    const until = budgetMs > 0 ? Date.now() + budgetMs : 0;
     const shown = (await everyoneOnly(rows, limit, { budgetMs, onLate })).map((r) => { try { return { r, j: JSON.parse(r.json) }; } catch { return null; } }).filter(Boolean);
     await withoutErasedAll(shown.map((x) => x.j));
-    return shown.map(({ r, j }) => { try { return { stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: j.vod ? j.vod.thumbnail_url : null }; } catch { return null; } }).filter(Boolean);
+    // Nor a clip that is no longer public (headlinesNow), asked within what is left of the same budget.
+    await headlinesNow(shown, { until, onLate });
+    const out = shown.map(({ r, j }) => { try { return listed({ stream_id: r.stream_id, username: r.username, display_name: r.display_name || r.username, avatar_url: r.avatar_url, profile_color: r.profile_color, title: j.stream.title, headline: j.write.headline, grade: j.write.grade, duration_seconds: j.stream.duration_seconds, peak_viewers: j.stream.peak_viewers, chat_messages: j.chat.messages, ended_at: j.stream.ended_at, thumbnail_url: null }, r.user_id, j, r.json); } catch { return null; } }).filter(Boolean);
+    // Their pictures as Media names them now (listPicturesNow), in the same budget: Media's answer is already kept by now.
+    // Then, after the last wait, only the reports still stored as they were read (storedNow): one whose AI words were
+    // removed while Media was asked is not listed with them (2026-12-31 review of 16c8ca15).
+    return await storedNow(await listPicturesNow(out, { budgetMs, onLate }), { onChanged: onLate });
 }
 
 /** Streams that ended recently, ran long enough, and have no recap yet. */
@@ -676,16 +910,38 @@ async function announce(recap, tickState = null) {
         // the start of the tick): its streamer may have taken the AI's words out meanwhile ("Remove what's already
         // there", dropAiWriteup), and the AI headline must not reach chat after that. A report that is gone or cannot be
         // read now is not announced (an unread one is asked again next tick).
-        const row = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [recap.stream.id]);
-        if (!row) return false;
-        const now = JSON.parse(row.json);
-        if (!now || !now.write || !now.stream) return false;
-        // Anybody reads that chat: the headline names only people who still have an account, checked now (one
-        // erased while the audience was asked is not sent).
-        await withoutErased(now);
+        // The checks below wait (the erased people, then Media's clip lists, up to CLIP_CHECK_MS a part): the stored
+        // report is read again after them, and one that changed meanwhile (the AI's words removed, a rebuild, an erase)
+        // is checked again from its new version before anything is sent (2026-12-31 review: a removal made while the
+        // clips were asked let the AI headline through). Who may read it is asked again after the clips, last before
+        // that read. Still changing after a few tries: not sent this tick.
+        let now = null, write = null;
+        for (let attempt = 0; ; attempt++) {
+            if (attempt >= ANNOUNCE_READS) return false;
+            const row = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [recap.stream.id]);
+            if (!row) return false;
+            now = JSON.parse(row.json);
+            if (!now || !now.write || !now.stream) return false;
+            // Anybody reads that chat: the headline names only people who still have an account, checked now (one
+            // erased while the audience was asked is not sent).
+            await withoutErased(now);
+            // Nor a clip that is no longer public: the headline is the one the report page serves now (withClipsNow).
+            // Media could not say which clips are public (an error, silence, a part not read): a headline that names one
+            // of its clips is not sent reworded as if all were gone, since chat is told once; the next tick asks again.
+            const shown = await clipsNowAnswer(now);
+            if (shown == null && withoutGoneClips(now, []).write.headline !== now.write.headline) return false;
+            ({ write } = withoutGoneClips(now, shown || []));
+            // Who may read it, asked again after those waits: the recording made Only me (or anything but Everyone)
+            // while the clips were asked is not announced, nor one whose audience cannot be known now; the next tick
+            // asks again (2026-12-31 review: a change of audience alone, the report unchanged, was still sent).
+            if (!(await shownToEveryone(recap.stream.id, { exact: true }))) return false;
+            const again = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [recap.stream.id]);
+            if (!again) return false;
+            if (again.json === row.json) break;
+        }
         const delivery = require('../chat/chat-delivery');
-        const g = now.write.grade;
-        const frame = { type: 'system', message: `📋 After-show report for "${now.stream.title}" is in — grade ${g}: ${now.write.headline}. Read it: /recap/${recap.stream.id}` };
+        const g = write.grade;
+        const frame = { type: 'system', message: `📋 After-show report for "${now.stream.title}" is in — grade ${g}: ${write.headline}. Read it: /recap/${recap.stream.id}` };
         const out = await delivery.event({ kind: 'channel', id: recap.streamer.id }, frame, { key: `recap:${recap.stream.id}`, outcome: true, once: true });
         const taken = Boolean(out && out.ok === true);
         if (!taken && !(out && out.terminal === true)) { if (tickState) tickState.chatDown = true; return false; }
@@ -694,6 +950,8 @@ async function announce(recap, tickState = null) {
         return taken;
     } catch (e) { console.warn('[Recap] announce:', e.message); return false; }
 }
+
+const ANNOUNCE_READS = 3;
 
 let _timer = null, _busy = false;
 async function tick() {
@@ -723,5 +981,5 @@ function start() {
     console.log('[Recap] after-show reports started (every 2 min, streams ≥ 8 min)');
 }
 
-module.exports = { buildRecap, getRecap, aiRecapIds, dropAiWriteup, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, listRecaps, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, everyoneOnlyWithin, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
+module.exports = { buildRecap, getRecap, storedRecap, unchangedSince, storedNow, settledNow, SETTLE_TRIES, aiRecapIds, dropAiWriteup, withoutErased, withoutErasedAll, forgetPerson, ensureRecap, publicClipsNow, withClipsNow, withoutGoneClips, vodPictureNow, vodPictureAt, listRecaps, listPicturesNow, listRecentRecaps, shownToEveryone, notStricterAtMedia, everyoneOnly, everyoneOnlyWithin, lookAt, pending, unannounced, announce, start, tick, gather, templateWriteup,
     terminalStreamId: terminalId, broadcastDuration, MIN_DURATION_SEC };

@@ -92,6 +92,18 @@ wallet.credit = walletOp('credit');
     await raw.prepare("DELETE FROM coin_transactions WHERE type = 'follow_bonus'").run();   // even without the old ILIKE check…
     assert.strictEqual(await coins.awardFollow(2, 3), null, '…a second follow bonus is refused by its key');
     assert.strictEqual((await logRows('live:cp:follow:2:3')).length, 1);
+    // A bonus for streamer 12 is not one for streamer 1: each first follow pays once, a repeat pays nothing.
+    await addUser(12, 'streamer12');
+    assert.ok(await coins.awardFollow(2, 12), 'first follow of streamer 12 pays');
+    const followOne = await coins.awardFollow(2, 1);
+    assert.ok(followOne && followOne.coins > 0, 'a first follow of streamer 1 pays after following streamer 12');
+    assert.strictEqual(await coins.awardFollow(2, 1), null, 'a repeat follow of streamer 1 pays nothing');
+    assert.strictEqual(await coins.awardFollow(2, 12), null, 'a repeat follow of streamer 12 pays nothing');
+    assert.strictEqual((await raw.prepare("SELECT COUNT(*)::int AS c FROM coin_transactions WHERE user_id = 2 AND type = 'follow_bonus' AND message IN ('Followed streamer:1', 'Followed streamer:12')").get()).c, 2);
+    // A bonus paid before the follow key existed (a transaction row, no key in the log) still counts.
+    await addUser(5, 'streamer5');
+    await raw.prepare("INSERT INTO coin_transactions (user_id, amount, type, message) VALUES (2, 25, 'follow_bonus', 'Followed streamer:5')").run();
+    assert.strictEqual(await coins.awardFollow(2, 5), null, 'an older follow bonus row still stops a second one');
     const afterFollow = await cp();
     const firstChatMinute = Math.floor(Date.now() / 60_000);
     assert.ok(await coins.awardChat(2, streamId));

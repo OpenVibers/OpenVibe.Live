@@ -319,13 +319,13 @@
     const _num = (n) => { n = Number(n) || 0; return n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(n); };
 
     // Relay usernames are stored like "[Kick] name" / "kick:name" — split platform + handle.
-    const _RELAY_PLATFORMS = { twitch: 'Twitch', kick: 'Kick', youtube: 'YouTube', yt: 'YouTube', rs: 'RobotStreamer', robotstreamer: 'RobotStreamer' };
+    const _RELAY_PLATFORMS = { twitch: 'Twitch', kick: 'Kick', youtube: 'YouTube', yt: 'YouTube', discord: 'Discord', telegram: 'Telegram' };
     function parseRelayUsername(raw) {
         const s = String(raw || '').trim();
         let m = s.match(/^\[([a-z]+)\]\s*(.+)$/i) || s.match(/^([a-z]+):(.+)$/i);
         if (m) {
             const p = m[1].toLowerCase();
-            if (_RELAY_PLATFORMS[p]) return { platform: p === 'yt' ? 'youtube' : (p === 'robotstreamer' ? 'rs' : p), externalUsername: m[2].trim() };
+            if (_RELAY_PLATFORMS[p]) return { platform: p === 'yt' ? 'youtube' : p, externalUsername: m[2].trim() };
         }
         return { platform: '', externalUsername: s };
     }
@@ -348,7 +348,8 @@
             twitch: '<i class="fa-brands fa-twitch"></i>',
             youtube: '<i class="fa-brands fa-youtube"></i>',
             kick: '<span class="relay-ico-txt">K</span>',
-            rs: '<i class="fa-solid fa-robot"></i>',
+            discord: '<i class="fa-brands fa-discord"></i>',
+            telegram: '<i class="fa-brands fa-telegram"></i>',
         };
         const label = _RELAY_PLATFORMS[p] || (p ? p[0].toUpperCase() + p.slice(1) : 'Relay');
         const ico = map[p] || '<i class="fa-solid fa-link"></i>';
@@ -386,7 +387,7 @@
                 : parseRelayUsername(d.username);
             const displayPlatform = d.displayPlatform || (platform ? (_RELAY_PLATFORMS[platform] || (platform[0].toUpperCase() + platform.slice(1))) : 'Relay');
             const initial = externalUsername[0] ? externalUsername[0].toUpperCase() : '?';
-            const colors = { twitch: '#9146ff', kick: '#53fc18', youtube: '#ff0000', rs: '#e67e22' };
+            const colors = { twitch: '#9146ff', kick: '#53fc18', youtube: '#ff0000' };
             const color = colors[platform] || '#888';
             let modBtns = '';
             if (canMod || isGlobalMod) {

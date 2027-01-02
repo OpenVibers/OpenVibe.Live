@@ -149,6 +149,8 @@ router.get('/stream-key', requireAuth, (req, res) => {
 router.post('/stream-key/regenerate', requireAuth, async (req, res) => {
     const newKey = uuidv4().replace(/-/g, '');
     await db.run('UPDATE users SET stream_key = ? WHERE id = ?', [newKey, req.user.id]);
+    // An OBS on the old key through OpenRestream's door is closed there (server/streaming/rtmp-door.js).
+    require('../streaming/rtmp-door').soon((door) => door.renewed({ userId: req.user.id }));
     res.json({ stream_key: newKey });
 });
 
@@ -600,7 +602,8 @@ router.post('/logout', (req, res) => {
 // browser back. The page-side localStorage copy is cleared by the tiny page below. The page also forgets the small
 // player's video in this tab (sessionStorage 'ov-mini', Shared's mini.js; plan 216): a video carried here from another
 // OpenVibe site, or kept here for Back, never outlasts the sign-out, even when no page of this site loads before the
-// next sign-in. Its own try: a refused localStorage does not keep it. The session mark is new every time, so this site's other
+// next sign-in. Its own try: a refused localStorage does not keep it. Chat's copies of the rooms (chat.js
+// 'ovchat:v1:*', a moderator's held lines among them) go as they do on Live's own sign-out (app.js logout()). The session mark is new every time, so this site's other
 // open windows hear of every sign-out (app.js _signalLiveSessionChange).
 router.get('/logout', (req, res) => {
     clearSessionCookies(res);
@@ -609,6 +612,7 @@ router.get('/logout', (req, res) => {
     res.type('html').send(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Signing out…</title></head><body><script>
 try { ['token','ov_token','openvibe_accounts','openvibe_active_account','openvibe_anon_token'].forEach(function(k){ localStorage.removeItem(k); }); localStorage.setItem('ov_sso_hint','guest'); localStorage.setItem('ov_live_session_epoch', Date.now() + '-' + Math.random()); } catch (e) {}
 try { sessionStorage.removeItem('ov-mini'); } catch (e) {}
+try { for (var i = localStorage.length - 1; i >= 0; i--) { var k = localStorage.key(i); if (k && k.indexOf('ovchat:v1:') === 0) localStorage.removeItem(k); } } catch (e) {}
 location.replace(${inScript(String(next))});
 </script><noscript><a href="${inAttr(next)}">Continue</a></noscript></body></html>`);
 });

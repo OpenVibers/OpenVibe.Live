@@ -17,7 +17,7 @@ moderation, recordings and clips, the dashboard, and running your own copy.
 
 ## Streamer Tools
 - [Dashboard](dashboard.md) — Streamer dashboard features: emotes, rewards, chat logs, media management
-- [Restreaming](restreaming.md) — ffmpeg restreams (RTMP/RTMPS/SRT) and the RobotStreamer passthrough: latency, live acknowledgement, error relay, lifecycle
+- [Restreaming](restreaming.md) — ffmpeg restreams (RTMP/RTMPS/SRT): latency, live acknowledgement, error relay, lifecycle
 - [Restream Branding](restream-branding.md) — Channel branding for the restream targets
 
 ## Architecture

@@ -18,11 +18,16 @@ html:not([data-ov-motion="off"]) .floating-chat-widget.is-chat-app { animation: 
     .floating-chat-widget.is-chat-app .fcw-header-btns button { min-width: 44px; min-height: 44px; }
     .floating-chat-widget.is-chat-app .fcw-resize-handle { display: none; }
 }
+/* The native list beside the page on a low landscape screen (below) ends above a keyboard, and only while one is up
+   (is-keyboard, chat-window.js fit()): a height the keyboard left never holds the window afterwards. */
+@media (max-height: 500px) and (orientation: landscape) {
+    html .floating-chat-widget.is-keyboard:not(.is-chat-app) { height: var(--fcw-vh, 100dvh) !important; }
+}
 /* A phone held sideways, or any low screen (the owner, 12-28: "This interface is terrible on mobile."): the window was 200 px high
    and half under the navbar. It stands beside the page now, over everything, its whole height for the chat; what closes it
-   hangs on its edge and takes none of it. */
-@media (max-height: 500px) and (min-width: 601px) {
-    .floating-chat-widget.is-chat-app { inset: 0 0 auto auto !important; width: min(440px, 54vw) !important; max-width: none; min-height: 0; height: var(--fcw-vh, 100dvh) !important; max-height: none; z-index: 10030;
+   hangs on its edge and takes none of it, so the window leaves the 47 px of that tab free on a screen under ~300 px wide. */
+@media (max-height: 500px) and (min-width: 601px), (max-height: 500px) and (orientation: landscape) {
+    .floating-chat-widget.is-chat-app { inset: 0 0 auto auto !important; width: min(440px, max(260px, 54vw), calc(100vw - 47px)) !important; min-width: 0; max-width: none; min-height: 0; height: var(--fcw-vh, 100dvh) !important; max-height: none; z-index: 10030;
         padding-right: env(safe-area-inset-right, 0px); border-width: 0 0 0 1px; border-radius: 16px 0 0 16px; overflow: visible; transform-origin: 100% 50%; }
     .floating-chat-widget.is-chat-app .fcw-body { border-radius: 15px 0 0 15px; overflow: hidden; }
     .floating-chat-widget.is-chat-app .fcw-header { position: absolute; left: -47px; top: 8px; width: 47px; min-height: 48px; padding: 1px; justify-content: center; cursor: default;
@@ -30,4 +35,17 @@ html:not([data-ov-motion="off"]) .floating-chat-widget.is-chat-app { animation: 
     .floating-chat-widget.is-chat-app .fcw-header::before, .floating-chat-widget.is-chat-app .fcw-header > span, .floating-chat-widget.is-chat-app .fcw-header-btns button:not(:last-child), .floating-chat-widget.is-chat-app .fcw-resize-handle { display: none; }
     .floating-chat-widget.is-chat-app .fcw-header-btns { margin: 0; }
     .floating-chat-widget.is-chat-app .fcw-header-btns button { min-width: 44px; min-height: 44px; }
+}
+/* The Live list is the fallback when the embedded Chat cannot answer. It needs the same room beside the page,
+   but keeps its own heading and composer. A height left by the old frame must not pin this window after fallback. */
+@media (max-height: 500px) and (orientation: landscape) {
+    .floating-chat-widget:not(.is-chat-app) { inset: 0 0 auto auto !important; width: min(440px, 54vw) !important; max-width: none; min-width: 0; min-height: 0; height: 100dvh !important; max-height: none; z-index: 10030;
+        padding-right: env(safe-area-inset-right, 0px); border-width: 0 0 0 1px; border-radius: 16px 0 0 16px; }
+    .floating-chat-widget:not(.is-chat-app) .fcw-body { min-height: 0; }
+    .floating-chat-widget:not(.is-chat-app) .fcw-header { flex-shrink: 0; min-height: 44px; padding: 2px 6px; cursor: default; }
+    .floating-chat-widget:not(.is-chat-app) .fcw-header > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .floating-chat-widget:not(.is-chat-app) .fcw-header-btns button,
+    .floating-chat-widget:not(.is-chat-app) .fcw-input-area .chat-send-btn { min-width: 44px; min-height: 44px; }
+    .floating-chat-widget:not(.is-chat-app) .fcw-input-area { flex-shrink: 0; }
+    .floating-chat-widget:not(.is-chat-app) .fcw-resize-handle { display: none; }
 }

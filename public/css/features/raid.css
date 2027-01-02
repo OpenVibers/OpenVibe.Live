@@ -1,0 +1,36 @@
+/* Raid (public/js/raid.js): the streamer's sheet and the viewers' calm bar. Theme tokens only. */
+.raid-wrap { position: fixed; inset: 0; z-index: 1320; display: grid; place-items: end center; background: var(--backdrop-modal, rgba(0, 0, 0, 0.5)); }
+.raid-sheet { box-sizing: border-box; width: min(560px, 100%); max-height: min(86vh, 720px); display: flex; flex-direction: column; gap: 10px; padding: 16px 16px calc(16px + var(--safe-bottom, 0px));
+    background: var(--bg-card); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius-lg, 16px) var(--radius-lg, 16px) 0 0; box-shadow: var(--shadow-lg); }
+@media (min-width: 761px) { .raid-wrap { place-items: center; } .raid-sheet { border-radius: var(--radius-lg, 16px); } }
+.raid-head { display: flex; align-items: center; gap: 8px; }
+.raid-head h3 { flex: 1; margin: 0; font-size: 1.05rem; }
+.raid-x { min-width: 44px; min-height: 44px; border: 0; border-radius: var(--radius-pill, 999px); background: transparent; color: inherit; font-size: 1.5rem; cursor: pointer; }
+.raid-note, .raid-meta, .raid-who span { margin: 0; color: var(--text-secondary); font-size: 0.88rem; }
+.raid-search { box-sizing: border-box; width: 100%; min-height: 44px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius, 10px); background: var(--bg-input); color: inherit; font: inherit; }
+.raid-list { list-style: none; margin: 0; padding: 0; overflow-y: auto; min-height: 0; display: grid; gap: 6px; }
+.raid-pick { box-sizing: border-box; width: 100%; min-height: 56px; display: grid; grid-template-columns: 40px minmax(0, 1fr); column-gap: 10px; align-items: center; padding: 8px 10px; text-align: left;
+    border: 1px solid var(--border); border-radius: var(--radius, 10px); background: var(--bg-secondary); color: inherit; font: inherit; cursor: pointer; }
+.raid-pick[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+.raid-pick img, .raid-pic { grid-row: span 2; width: 40px; height: 40px; border-radius: 50%; object-fit: cover; display: grid; place-items: center; background: var(--bg-tertiary); font-weight: 700; }
+.raid-who { min-width: 0; display: flex; flex-direction: column; }
+.raid-who b, .raid-who span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.raid-none { padding: 12px 4px; color: var(--text-secondary); }
+.raid-say { margin: 0; min-height: 1.2em; }
+.raid-acts { display: flex; justify-content: flex-end; gap: 8px; }
+.raid-go, .raid-stop, .raid-stay { min-height: 44px; padding: 0 18px; border-radius: var(--radius-pill, 999px); font: inherit; font-weight: 600; cursor: pointer; }
+.raid-go { border: 0; background: var(--accent); color: var(--on-accent, #fff); }
+.raid-go:disabled { opacity: 0.5; cursor: default; }
+.raid-stop, .raid-stay { border: 1px solid var(--border); background: var(--bg-secondary); color: var(--text-primary); }
+.raid-bar { position: fixed; z-index: 1100; top: calc(var(--navbar-h, 56px) + 8px); left: 50%; transform: translateX(-50%); box-sizing: border-box; width: min(520px, calc(100% - 16px));
+    padding: 8px 8px 0 14px; background: var(--bg-card); color: var(--text-primary); border: 1px solid var(--border); border-radius: var(--radius, 10px); box-shadow: var(--shadow); overflow: hidden; }
+.raid-bar-row { display: flex; align-items: center; gap: 10px; padding-bottom: 8px; }
+.raid-bar-t { flex: 1; min-width: 0; }
+.raid-bar-line { height: 3px; margin: 0 -8px 0 -14px; background: var(--bg-tertiary); }
+.raid-bar-line i { display: block; height: 100%; background: var(--accent); transform-origin: left; transition: transform 1s linear; }
+@media (prefers-reduced-motion: reduce) { .raid-bar-line i { transition: none; } }
+[data-ov-motion="off"] .raid-bar-line i { transition: none; }
+.raid-in { margin: 8px 0 0; padding: 8px 12px; display: grid; gap: 4px; background: var(--bg-card); color: var(--text-primary); border: 1px solid var(--accent); border-radius: var(--radius, 10px); }
+.raid-in[hidden] { display: none; }
+.raid-in-row { margin: 0; overflow-wrap: anywhere; }
+.raid-in-row i { margin-right: 8px; color: var(--accent); }

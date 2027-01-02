@@ -1,6 +1,5 @@
 <div class="hero" data-fx-viewport>
     <div class="hero-bg" id="hero-bg" aria-hidden="true"><div class="hero-bg-layer"></div><div class="hero-bg-layer"></div></div>
-    <div class="hero-aurora" aria-hidden="true"></div>
     <div class="hero-collage" id="hero-collage" aria-hidden="true"></div>
     <div class="hero-scrim" aria-hidden="true"></div>
     <div class="hero-content">
@@ -21,13 +20,13 @@
         </div>
         <div class="hero-cta" data-fx-viewport>
             <div class="hero-primary">
-                <button type="button" class="hb-stream" onclick="currentUser ? navigate('/broadcast') : showModal('register')"><i data-ov-icon="live" aria-hidden="true"></i> Go live <small>in your browser</small></button>
+                <button type="button" class="hb-stream" aria-label="Go live" onclick="currentUser ? navigate('/broadcast') : showModal('register')"><i data-ov-icon="live" aria-hidden="true"></i> Go live <small class="hero-way" id="hero-way" data-room="from any encoder">in your browser</small></button>
                 <nav class="hero-methods" aria-label="Ways to go live">
-                    <a href="/docs/broadcasting#webrtc-browser"><i data-ov-icon="window" aria-hidden="true"></i><b>Browser</b><small>WebRTC</small></a>
-                    <a href="/docs/broadcasting#whip-obs-ffmpeg-gstreamer--or-any-web-page"><i data-ov-icon="computer" aria-hidden="true"></i><b>OBS</b><small>WHIP</small></a>
-                    <a href="/docs/broadcasting#rtmp-obsstreamlabs"><i data-ov-icon="upload" aria-hidden="true"></i><b>RTMP</b><small>Encoder</small></a>
-                    <a href="/docs/broadcasting#jsmpeg-ffmpeg"><i data-ov-icon="terminal" aria-hidden="true"></i><b>JSMPEG</b><small>FFmpeg</small></a>
-                    <a href="/docs/broadcasting#the-live-studio-on-a-phone"><i data-ov-icon="camera" aria-hidden="true"></i><b>Phone</b><small>Camera</small></a>
+                    <a href="/docs/broadcasting#webrtc-browser" data-way="in your browser"><i data-ov-icon="window" aria-hidden="true"></i><b>Browser</b><small>WebRTC</small></a>
+                    <a href="/docs/broadcasting#whip-obs-ffmpeg-gstreamer--or-any-web-page" data-way="with OBS Studio"><i data-ov-icon="computer" aria-hidden="true"></i><b>OBS</b><small>WHIP</small></a>
+                    <a href="/docs/broadcasting#rtmp-obsstreamlabs" data-way="from any encoder"><i data-ov-icon="upload" aria-hidden="true"></i><b>RTMP</b><small>Encoder</small></a>
+                    <a href="/docs/broadcasting#jsmpeg-ffmpeg" data-way="with FFmpeg"><i data-ov-icon="terminal" aria-hidden="true"></i><b>JSMPEG</b><small>FFmpeg</small></a>
+                    <a href="/docs/broadcasting#the-live-studio-on-a-phone" data-way="from your phone"><i data-ov-icon="camera" aria-hidden="true"></i><b>Phone</b><small>Camera</small></a>
                 </nav>
                 <p class="hero-golive-note">Real-time · No follower minimum · <a href="/docs/broadcasting">How it works →</a></p>
             </div>
@@ -290,7 +289,7 @@
                 <div class="home-cta-feature">
                     <i class="fa-solid fa-tower-broadcast"></i>
                     <strong>OpenRe.Stream everywhere at once</strong>
-                    <span>Push a single broadcast to Twitch, YouTube, Kick, RobotStreamer &amp; any RTMP server simultaneously — from one dashboard.</span>
+                    <span>Push a single broadcast to Twitch, YouTube, Kick &amp; any RTMP server simultaneously — from one dashboard.</span>
                 </div>
                 <div class="home-cta-feature">
                     <i class="fa-solid fa-gamepad"></i>

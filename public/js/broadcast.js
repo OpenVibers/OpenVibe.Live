@@ -1,381 +1,12 @@
 'use strict';
 /* ═══════════════════════════════════════════════════════════════
    broadcast.js — Core streaming: WebRTC signaling, RTMP, JSMPEG,
-   restream, RobotStreamer, live controls, TTS, clip creation.
+   restream, live controls, TTS, clip creation.
    State foundation  → broadcast-state.js
    Device enumeration→ broadcast-devices.js
    Workspace UI      → broadcast-workspace.js
    ═══════════════════════════════════════════════════════════════ */
 
-
-/* ── Per-slot RobotStreamer config ───────────────────────────── */
-// Each stream slot (managed stream) can carry its own RobotStreamer
-// token + robot, configured in the slot's Restream Destinations panel.
-// RobotStreamer is per slot only: a slot without its own config does not
-// restream to RobotStreamer (there is no account-level fallback).
-const _rsSlotIntegrationCache = new Map(); // managed_stream_id → { fetchedAt, integration|null }
-const _rsSlotIntents = new Map();
-
-function rsSlotIntent(slotId, writing = false) {
-    const key = Number(slotId || 0);
-    let intent = _rsSlotIntents.get(key);
-    if (writing) {
-        intent = { pending: true };
-        _rsSlotIntents.set(key, intent);
-        _rsSlotIntegrationCache.delete(key);
-    }
-    const startedDuringWrite = !writing && intent?.pending;
-    const current = () => !startedDuringWrite && _rsSlotIntents.get(key) === intent;
-    current.finish = () => { if (writing && current()) intent.pending = false; };
-    return current;
-}
-
-async function fetchSlotRsIntegration(managedStreamId, { force = false } = {}) {
-    if (!managedStreamId) return null;
-    const key = Number(managedStreamId);
-    const current = rsSlotIntent(key);
-    if (!current()) return null;
-    const cached = _rsSlotIntegrationCache.get(key);
-    if (!force && cached && Date.now() - cached.fetchedAt < 60000) return cached.integration;
-    try {
-        const data = await api(`/robotstreamer/integration?managed_stream_id=${key}&settings_only=1`);
-        if (!current()) return _rsSlotIntegrationCache.get(key)?.integration ?? null;
-        const integration = data.exists ? data.integration : null;
-        _rsSlotIntegrationCache.set(key, { fetchedAt: Date.now(), integration });
-        return integration;
-    } catch {
-        return _rsSlotIntegrationCache.get(key)?.integration ?? null;
-    }
-}
-
-function rsSlotIntegrationUsable(slotRs) {
-    return !!(slotRs?.enabled && slotRs?.has_token && slotRs?.robot_id);
-}
-
-/* ── RS Restream Slot ────────────────────────────────────────── */
-// Only one stream at a time can restream to RobotStreamer.
-// Slot is stored as 'm:<managed_stream_id>' only.
-// Legacy 's:<streamId>' and bare-integer formats are auto-migrated on read.
-function parseRsRestreamSlotValue() {
-    const raw = localStorage.getItem('bc-rs-restream-slot');
-    if (!raw) return null;
-    if (raw.startsWith('m:')) {
-        const id = parseInt(raw.slice(2), 10);
-        return Number.isFinite(id) && id > 0 ? { managedStreamId: id } : null;
-    }
-    // Legacy 's:<streamId>' or bare integer — migrate on read:
-    // try to resolve to a managed_stream_id; if not possible, clear the slot.
-    const legacyId = raw.startsWith('s:') ? parseInt(raw.slice(2), 10) : parseInt(raw, 10);
-    if (Number.isFinite(legacyId) && legacyId > 0) {
-        // Find corresponding managed stream among active broadcast streams
-        for (const [, ss] of (typeof broadcastState !== 'undefined' ? broadcastState.streams : new Map())) {
-            if (ss.streamData?.id === legacyId && ss.streamData?.managed_stream_id) {
-                // Migrate to managed format in-place
-                const migratedId = ss.streamData.managed_stream_id;
-                localStorage.setItem('bc-rs-restream-slot', `m:${migratedId}`);
-                console.log(`[RS Slot] Migrated legacy s:${legacyId} to m:${migratedId}`);
-                return { managedStreamId: migratedId };
-            }
-        }
-        // Could not migrate (stream not active) — clear stale legacy slot
-        localStorage.removeItem('bc-rs-restream-slot');
-        console.log(`[RS Slot] Cleared stale legacy slot value: ${raw}`);
-    }
-    return null;
-}
-function getRsRestreamSlotStreamId() {
-    const value = parseRsRestreamSlotValue();
-    if (!value) return null;
-
-    if (value.managedStreamId) {
-        for (const [id, ss] of broadcastState.streams) {
-            if (ss.localStream && ss.streamData?.managed_stream_id === value.managedStreamId) {
-                return id;
-            }
-        }
-        return null;
-    }
-
-    return null;
-}
-function setRsRestreamSlot(streamId) {
-    if (!streamId) {
-        localStorage.removeItem('bc-rs-restream-slot');
-        return;
-    }
-    const ss = getStreamState(streamId);
-    if (ss?.streamData?.managed_stream_id) {
-        localStorage.setItem('bc-rs-restream-slot', `m:${ss.streamData.managed_stream_id}`);
-    } else {
-        // Stream has no managed_stream_id — cannot store a slot-safe reference; clear slot.
-        console.warn(`[RS Slot] Cannot assign RS slot for stream ${streamId}: no managed_stream_id`);
-        localStorage.removeItem('bc-rs-restream-slot');
-    }
-}
-function isRsRestreamAssigned(streamId) {
-    const value = parseRsRestreamSlotValue();
-    if (!value) return true; // no slot assigned → any stream can be used
-    const ss = getStreamState(streamId);
-    if (!ss) return false;
-    // Only managed_stream_id-based slots are now valid
-    return ss.streamData?.managed_stream_id === value.managedStreamId;
-}
-/** Toggle RS restream for the currently active stream */
-function toggleRsRestreamSlot() {
-    const streamId = broadcastState.activeStreamId;
-    if (!streamId) return;
-    const ss = getStreamState(streamId);
-    if (!ss) return;
-    const currentSlot = getRsRestreamSlotStreamId();
-    if (currentSlot === streamId) {
-        // Unassign — stop restream
-        setRsRestreamSlot(null);
-        stopRobotStreamerRestream(streamId).catch(() => {});
-        toast('RS restream stopped', 'info');
-    } else {
-        // Assign this stream — stop restream on old slot first
-        if (currentSlot) {
-            const oldSs = getStreamState(currentSlot);
-            if (oldSs?.robotStreamer?.active) {
-                stopRobotStreamerRestream(currentSlot, { quiet: true }).catch(() => {});
-            }
-        }
-        setRsRestreamSlot(streamId);
-        if (ss.localStream && canUseRobotStreamerRestream()) {
-            startRobotStreamerRestream(streamId).catch(() => {});
-        }
-        toast('RS restream assigned to this stream', 'success');
-    }
-    updateRsRestreamSlotUI();
-}
-
-/** Assign RS restream to a specific stream (from dropdown) */
-function assignRsRestreamToStream(streamId) {
-    streamId = parseInt(streamId);
-    if (!streamId || !Number.isFinite(streamId)) return;
-    const currentSlot = getRsRestreamSlotStreamId();
-    if (currentSlot && currentSlot !== streamId) {
-        stopRobotStreamerRestream(currentSlot, { quiet: true }).catch(() => {});
-    }
-    setRsRestreamSlot(streamId);
-    const ss = getStreamState(streamId);
-    if (ss?.localStream && canUseRobotStreamerRestream()) {
-        startRobotStreamerRestream(streamId).catch(() => {});
-    }
-    updateRsRestreamSlotUI();
-}
-
-/**
- * Stop RS restream and clear the slot. `streamId`, from a Go Live row, is the stream that row showed: only it stops,
- * never the RS slot of another stream slot.
- */
-function stopRsRestream(streamId) {
-    const slot = getRsRestreamSlotStreamId();
-    const own = Number(streamId) || slot;
-    if (own && own === slot) stopRobotStreamerRestream(slot).catch(() => {});
-    // The video actually leaves from the server: tell it to close the robot session, or
-    // RobotStreamer keeps showing the robot live with a black picture. The session stopped is the
-    // one whose Live the panel showed (the RS slot's, else the panel slot's), never a sibling's.
-    const target = own || (rsServerPassthrough() ? rsServerStreamIdFor(null) : null);
-    if (target && rsServerPassthrough()) {
-        const version = ++_rsServerActionVersion;
-        api('/robotstreamer/restream/stop', { method: 'POST', body: { stream_id: target } })
-            .then(() => {
-                if (version !== _rsServerActionVersion) return;
-                ++_rsServerActionVersion; // Discard polls taken before Stop settled.
-                _lastRsServerStatuses[target] = null;
-                setRobotStreamerStatus('RobotStreamer restream stopped.', 'info', 'bc-rsLiveStatus');
-                updateRestreamControlPanel();
-            }).catch(err => {
-                if (version !== _rsServerActionVersion) return;
-                ++_rsServerActionVersion;
-                toast(err?.message || 'Could not stop the RobotStreamer restream', 'error');
-            });
-    }
-    // The RS slot is released only when it is the stream stopped (or there is none).
-    if (!slot || own === slot) setRsRestreamSlot(null);
-    updateRsRestreamSlotUI();
-}
-
-let _rsServerActionVersion = 0;
-
-function showRsServerState(streamId, state, waiting = false, error = '') {
-    const selected = getRsRestreamSlotStreamId() || broadcastState.activeStreamId;
-    if (selected && Number(selected) !== Number(streamId)) return;
-    const target = 'bc-rsLiveStatus';
-    if (error || state?.state === 'failed') {
-        setRobotStreamerStatus(error || 'RobotStreamer restream failed. Try again.', 'error', target);
-    } else if (state?.state === 'live') {
-        setRobotStreamerStatus('Restreaming to RobotStreamer via server (raw passthrough, no re-encode).', 'success', target);
-    } else if (state?.state === 'restarting') {
-        setRobotStreamerStatus('RobotStreamer restream is reconnecting…', 'info', target);
-    } else if (state?.state === 'starting' || waiting) {
-        setRobotStreamerStatus('RobotStreamer restream is starting…', 'info', target);
-    }
-}
-
-/** Ask the server to (re)start passthrough; accepted is not necessarily live. */
-async function startRsServerRestream(streamId) {
-    const version = ++_rsServerActionVersion;
-    const binding = rsSlotIntent(getStreamState(streamId)?.streamData?.managed_stream_id);
-    const current = () => binding() && version === _rsServerActionVersion;
-    if (!current()) return;
-    showRsServerState(streamId, null, true);
-    try {
-        const data = await api('/robotstreamer/restream/start', { method: 'POST', body: { stream_id: streamId } });
-        if (!current()) return;
-        ++_rsServerActionVersion; // A pending poll may have sampled before the Start reply.
-        if (data?.status) _lastRsServerStatuses[streamId] = data.status;
-        showRsServerState(streamId, data?.status, true);
-    } catch (err) {
-        if (!current()) return;
-        ++_rsServerActionVersion;
-        const message = err?.message || 'Could not start the RobotStreamer restream';
-        showRsServerState(streamId, null, false, message);
-        toast(message, 'error');
-    }
-    updateRestreamControlPanel();
-    updateRsRestreamSlotUI();
-}
-
-/** Start or retry RS restream for the current slot / active stream */
-function startOrRetryRsRestream() {
-    const slotStreamId = getRsRestreamSlotStreamId();
-    let targetId = slotStreamId || broadcastState.activeStreamId;
-    const slotValue = parseRsRestreamSlotValue();
-
-    // If a managed slot is reserved but not currently live, do not auto-assign a different stream.
-    if (!targetId && slotValue?.managedStreamId) {
-        toast('RobotStreamer slot is reserved for a different stream slot.', 'info');
-        return;
-    }
-
-    if (!targetId) return;
-    // Server passthrough: the server forwards whatever the stream's source is (browser, OBS/WHIP),
-    // so there is no local media requirement — just ask it to (re)start.
-    if (rsServerPassthrough()) {
-        setRsRestreamSlot(targetId);
-        startRsServerRestream(targetId);
-        return;
-    }
-    const ss = getStreamState(targetId);
-    if (!ss?.localStream) {
-        if (slotStreamId) {
-            // Slot stream is reserved but not live yet.
-            toast('RobotStreamer slot stream is not live yet.', 'info');
-            updateRsRestreamSlotUI();
-            return;
-        }
-        targetId = broadcastState.activeStreamId;
-        if (!targetId) return;
-    }
-    const targetSs = getStreamState(targetId);
-    if (targetSs) {
-        targetSs._rsConsecutiveShortLived = 0;
-        targetSs._rsReconnectDelay = RS_RECONNECT_BASE_DELAY;
-    }
-    setRsRestreamSlot(targetId);
-    stopRobotStreamerRestream(targetId, { quiet: true })
-        .catch(() => {})
-        .then(() => {
-            startRobotStreamerRestream(targetId).catch(() => {});
-        });
-    updateRsRestreamSlotUI();
-}
-
-/** Update RS restream control panel in live controls */
-function updateRsRestreamSlotUI() {
-    updateRestreamControlPanel();
-    const panel = document.getElementById('bc-rs-control');
-    if (!panel) return;
-
-    // If RS not configured (neither account-level nor any live slot config), hide the panel
-    const hasSlotRs = [...broadcastState.streams.values()].some(s => rsSlotIntegrationUsable(s._rsSlotIntegration));
-    if (!canUseRobotStreamerRestream() && !hasSlotRs) {
-        panel.style.display = 'none';
-        return;
-    }
-    panel.style.display = '';
-
-    const liveStreams = [];
-    for (const [id, ss] of broadcastState.streams) {
-        if (ss.localStream && ss.streamData) {
-            liveStreams.push({ id, title: ss.streamData.title || `Stream ${id}`, ss });
-        }
-    }
-
-    const slotId = getRsRestreamSlotStreamId();
-    const slotSs = slotId ? getStreamState(slotId) : null;
-    const rsSrv = rsServerPassthrough() ? rsServerStatusFor(slotId) : null;
-    const isLive = rsSrv ? rsSrv.state === 'live' : !!(slotSs?.robotStreamer?.active);
-    const isStarting = rsSrv ? (rsSrv.state === 'starting' || rsSrv.state === 'restarting') : !!(slotSs?._rsRestreamStarting);
-    const hasFailed = rsSrv ? rsSrv.state === 'failed'
-        : (!isLive && !isStarting && slotSs && !slotSs.robotStreamer && (slotSs._rsConsecutiveShortLived || 0) >= RS_MAX_SHORT_LIVED_RETRIES);
-
-    let html = '';
-
-    // Stream picker (only when multi-streaming)
-    if (liveStreams.length > 1) {
-        html += `<div class="bc-rs-stream-picker">
-            <label><i class="fa-solid fa-tower-broadcast"></i> Stream:</label>
-            <select onchange="assignRsRestreamToStream(this.value)">`;
-        if (!slotId) html += `<option value="">— Select stream —</option>`;
-        for (const s of liveStreams) {
-            const sel = slotId === s.id ? 'selected' : '';
-            html += `<option value="${s.id}" ${sel}>${s.title}</option>`;
-        }
-        html += `</select></div>`;
-    }
-
-    // Status + action buttons
-    html += '<div class="bc-rs-status-row">';
-    if (isLive) {
-        html += rsNoSound(rsSrv)
-            ? `<span class="bc-rs-status bc-rs-connecting"><i class="fa-solid fa-volume-xmark"></i> Live on RobotStreamer, no sound</span>`
-            : `<span class="bc-rs-status bc-rs-live"><i class="fa-solid fa-circle"></i> Live on RobotStreamer</span>`;
-        html += `<button class="bc-ctrl-btn bc-ctrl-btn-sm" onclick="stopRsRestream()"><i class="fa-solid fa-stop"></i> Stop</button>`;
-    } else if (isStarting) {
-        html += `<span class="bc-rs-status bc-rs-connecting"><span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Connecting…</span>`;
-        html += `<button class="bc-ctrl-btn bc-ctrl-btn-sm" onclick="stopRsRestream()"><i class="fa-solid fa-stop"></i> Cancel</button>`;
-    } else if (hasFailed) {
-        html += `<span class="bc-rs-status bc-rs-error"><i class="fa-solid fa-circle-exclamation"></i> RobotStreamer failed</span>`;
-        html += `<button class="bc-ctrl-btn bc-ctrl-btn-sm" onclick="startOrRetryRsRestream()"><i class="fa-solid fa-rotate-right"></i> Retry</button>`;
-    } else if (slotId && slotSs?.localStream) {
-        // Slot assigned but not started yet (could be reconnecting)
-        const isReconnecting = !!(slotSs._rsReconnectTimer);
-        if (isReconnecting) {
-            html += `<span class="bc-rs-status bc-rs-connecting"><span class="ov-mark" data-state="busy" data-size="16" data-tone="ink" aria-hidden="true"></span> Reconnecting…</span>`;
-            html += `<button class="bc-ctrl-btn bc-ctrl-btn-sm" onclick="stopRsRestream()"><i class="fa-solid fa-stop"></i> Cancel</button>`;
-        } else {
-            html += `<span class="bc-rs-status bc-rs-ready"><i class="fa-solid fa-robot"></i> RobotStreamer ready</span>`;
-            html += `<button class="bc-ctrl-btn bc-ctrl-btn-sm" onclick="startOrRetryRsRestream()"><i class="fa-solid fa-play"></i> Start</button>`;
-        }
-    } else {
-        // No slot assigned
-        html += `<span class="bc-rs-status bc-rs-off"><i class="fa-solid fa-robot"></i> RobotStreamer off</span>`;
-        html += `<button class="bc-ctrl-btn bc-ctrl-btn-sm" onclick="startOrRetryRsRestream()"><i class="fa-solid fa-play"></i> Start</button>`;
-    }
-    html += '</div>';
-    if (rsSrv) html += rsDetailLine(rsSrv);
-
-    panel.innerHTML = html;
-}
-/** Conditionally start RS restream — only from the stream's own slot config */
-async function maybeStartRsRestream(streamId) {
-    const ss = getStreamState(streamId);
-    const msId = ss?.streamData?.managed_stream_id || null;
-    const current = rsSlotIntent(msId);
-    const slotRs = await fetchSlotRsIntegration(msId);
-    if (!current() || ss?.streamData?.managed_stream_id !== msId) return;
-    // No slot, or a slot without its own RobotStreamer config: nothing to restream.
-    if (!slotRs) return;
-    // This slot has its own RS config — it restreams independently of other slots.
-    if (ss) ss._rsSlotIntegration = slotRs;
-    if (rsSlotIntegrationUsable(slotRs)) {
-        startRobotStreamerRestream(streamId).catch(() => {});
-        updateRsRestreamSlotUI();
-    }
-}
 
 // M30 step 3: caption transport over the signaling socket for the studio's server engine.
 // Segments ride as base64 PCM16 (320 ms ≈ 10 KB → ~13 KB on the wire); cues ride back and are
@@ -579,10 +210,6 @@ async function recoverStreamMedia(streamId, reason = 'media interrupted') {
     _bcSessionChanged();   // the phone studio stays up and says "Reconnecting" while the media restarts
     await uploadVodRecording(streamId, { finalizeStream: false });
 
-    // Stop the RS restream BEFORE nulling localStream — prevents the
-    // "localStream lost before join" race if an RS start is in-flight.
-    const hadRsRestream = !!ss.robotStreamer?.active;
-    await stopRobotStreamerRestream(streamId, { quiet: true }).catch(() => {});
     _cleanupSfuProduce(streamId);
 
     // Suppress recovery and null-out localStream BEFORE stopping tracks.
@@ -604,14 +231,6 @@ async function recoverStreamMedia(streamId, reason = 'media interrupted') {
         connectSignaling(streamId);
     } else {
         _ensureSfuBroadcastReady(streamId, 'media-recovery');
-    }
-
-    // Full RS restart after new media is acquired — old producers are dead
-    // after a track-ended event so replaceTrack won't work.
-    if (hadRsRestream || canUseRobotStreamerRestream()) {
-        startRobotStreamerRestream(streamId).catch((err) => {
-            console.warn('[RS Restream] Restart after media recovery failed:', err.message);
-        });
     }
 
     ss.mediaRecoveryAttempts = 0;
@@ -768,260 +387,6 @@ async function loadManagedStreamSettings(managedStreamId) {
     } catch { /* ignore — use localStorage fallback */ }
 }
 
-function setRobotStreamerStatus(message, tone = 'info', targetId = 'bc-rsStatus') {
-    const el = document.getElementById(targetId);
-    if (!el) return;
-    const colors = {
-        success: 'var(--success, #22c55e)',
-        error: 'var(--danger, #ef4444)',
-        warning: 'var(--warning, #f59e0b)',
-        info: 'var(--text-muted, #9ca3af)',
-    };
-    el.textContent = message;
-    el.style.color = colors[tone] || colors.info;
-}
-
-function populateRobotStreamerSelect(rs, { keepChoice = false } = {}) {
-    const select = document.getElementById('bc-rsRobotSelect');
-    if (!select) return;
-    const previous = keepChoice && select.value;
-    const selectedId = String(rs.robotId || '');
-    const items = Array.isArray(rs.availableRobots) ? rs.availableRobots : [];
-    const placeholder = document.createElement('option');
-    placeholder.value = '';
-    placeholder.textContent = rs.robotListAvailable === false ? 'RobotStreamer list unavailable'
-        : rs.robotListAvailable === true ? (items.length ? 'Select a RobotStreamer stream' : 'No robots returned by RobotStreamer')
-            : 'Validate to load your RobotStreamer streams';
-    select.replaceChildren(placeholder);
-    for (const robot of items) {
-        const option = document.createElement('option');
-        option.value = robot.robot_id;
-        const count = robot.viewers;
-        const viewers = Number.isInteger(count) && count >= 0 ? `${count} viewer${count === 1 ? '' : 's'}` : 'viewer count unknown';
-        option.textContent = `${robot.robot_name || `Robot ${robot.robot_id}`} (${robot.robot_id}) • ${robot.status || 'unknown'} • ${viewers}`;
-        select.appendChild(option);
-    }
-    if (selectedId && !items.some(robot => String(robot.robot_id) === selectedId)) {
-        const saved = document.createElement('option');
-        saved.value = selectedId;
-        saved.textContent = `${rs.streamName || `Robot ${selectedId}`} (saved)`;
-        select.appendChild(saved);
-    }
-    select.value = previous && Array.from(select.options).some(option => option.value === previous) ? previous : selectedId;
-}
-
-let _rsPanelRead = 0, _rsPanelWrite = 0;
-
-function _rsPanelSettings(integration, slot) {
-    return {
-        loaded: true, managedStreamId: slot || null,
-        enabled: !!integration.enabled, mirrorChat: integration.mirror_chat !== false,
-        hasToken: !!integration.has_token, robotId: String(integration.robot_id || ''),
-        ownerId: String(integration.owner_id || ''), ownerName: integration.owner_name || '',
-        streamName: integration.stream_name || '', passthrough: !!integration.passthrough,
-    };
-}
-
-function _rsSamePanelTarget(a, b) {
-    return a.managedStreamId === b.managedStreamId && a.hasToken === b.hasToken
-        && a.ownerId === b.ownerId && a.ownerName === b.ownerName && a.robotId === b.robotId;
-}
-
-function _rsPanelRoster(integration, previous) {
-    return typeof integration.robot_list_available === 'boolean' ? {
-        availableRobots: integration.available_robots || [], robotListAvailable: integration.robot_list_available,
-    } : {
-        availableRobots: previous?.availableRobots || [], robotListAvailable: previous?.robotListAvailable ?? null,
-    };
-}
-
-function syncRobotStreamerUI() {
-    const rs = broadcastState.robotStreamer;
-    const setCheck = (id, value) => { const el = document.getElementById(id); if (el) el.checked = !!value; };
-    const setVal = (id, value) => { const el = document.getElementById(id); if (el) el.value = value || ''; };
-
-    setCheck('bc-rsEnabled', rs.enabled);
-    setCheck('bc-rsMirrorChat', rs.mirrorChat);
-    setVal('bc-rsRobotInput', rs.robotId);
-    populateRobotStreamerSelect(rs);
-
-    const tokenEl = document.getElementById('bc-rsToken');
-    if (tokenEl) tokenEl.placeholder = rs.hasToken
-        ? 'Saved token on file — paste a new one only if you want to replace it'
-        : 'Paste your robotstreamer-token cookie or JWT';
-
-    const summary = !rs.managedStreamId
-        ? 'Pick a stream slot: RobotStreamer is set up per stream slot.'
-        : rs.ownerName || rs.streamName
-            ? `Configured for ${rs.streamName || `Robot ${rs.robotId}`} as ${rs.ownerName || rs.ownerId || 'unknown owner'}.`
-            : 'RobotStreamer restreaming works with browser WebRTC broadcasting. Paste your RobotStreamer token, validate a robot, then go live.';
-    setRobotStreamerStatus(summary, rs.hasToken ? 'success' : 'info', 'bc-rsStatus');
-
-    // Update live status based on current state
-    const liveStatusEl = document.getElementById('bc-rsLiveStatus');
-    if (liveStatusEl) {
-        // Don't overwrite active status messages from ongoing restream
-        const currentText = liveStatusEl.textContent;
-        const isActiveStatus = currentText.includes('live') || currentText.includes('connecting') || currentText.includes('reconnect') || currentText.includes('Loading') || currentText.includes('Joining') || currentText.includes('Sending') || currentText.includes('Negotiating') || currentText.includes('Creating');
-        if (!isActiveStatus) {
-            if (rs.enabled && rs.hasToken && rs.robotId) {
-                setRobotStreamerStatus('RobotStreamer restream ready — will start when you go live.', 'info', 'bc-rsLiveStatus');
-                // If we're already live but RS isn't running, trigger start now
-                // (fixes race condition where integration loads after go-live)
-                for (const [streamId, ss] of broadcastState.streams) {
-                    if (ss.localStream && !ss.robotStreamer?.active && !ss._rsRestreamStarting && isRsRestreamAssigned(streamId)) {
-                        console.log('[RS Sync] Integration loaded while live — triggering RS start for stream', streamId);
-                        maybeStartRsRestream(streamId);
-                        break;
-                    }
-                }
-            } else if (!rs.enabled) {
-                setRobotStreamerStatus('RobotStreamer restream is disabled.', 'info', 'bc-rsLiveStatus');
-            } else {
-                setRobotStreamerStatus('RobotStreamer needs configuration — validate settings above.', 'info', 'bc-rsLiveStatus');
-            }
-        }
-    }
-    updateRsRestreamSlotUI();
-}
-
-async function loadRobotStreamerIntegration() {
-    const request = ++_rsPanelRead;
-    const write = _rsPanelWrite;
-    const managedStreamId = _restreamPanelSlotId();
-    const intent = rsSlotIntent(managedStreamId);
-    const current = () => intent() && _rsPanelRead === request && _rsPanelWrite === write && _restreamPanelSlotId() === managedStreamId;
-    const doLoad = async () => {
-        if (!current()) return;
-        try {
-            // Settings are available without waiting for the optional provider roster.
-            const url = managedStreamId ? `/robotstreamer/integration?managed_stream_id=${managedStreamId}` : '/robotstreamer/integration';
-            const data = await api(managedStreamId ? `${url}&settings_only=1` : url);
-            if (!current()) return;
-            const integration = data.integration || {};
-            const next = _rsPanelSettings(integration, managedStreamId);
-            const previous = broadcastState.robotStreamer;
-            const state = broadcastState.robotStreamer = {
-                ...next, ..._rsPanelRoster(integration, _rsSamePanelTarget(previous, next) ? previous : null),
-            };
-            syncRobotStreamerUI();
-            if (managedStreamId && state.hasToken) {
-                // A preference-only save updates this same object. A replacement
-                // credential, target, account or slot cannot inherit its roster request.
-                const applyRoster = (roster) => {
-                    if (broadcastState.robotStreamer !== state || _restreamPanelSlotId() !== managedStreamId) return;
-                    if (roster && (!_rsSamePanelTarget(state, _rsPanelSettings(roster, managedStreamId))
-                        || roster.robot_list_available == null)) return;
-                    Object.assign(state, _rsPanelRoster(roster || { robot_list_available: false }));
-                    populateRobotStreamerSelect(state, { keepChoice: true });
-                };
-                api(url).then(({ integration: roster }) => { if (roster) applyRoster(roster); }, () => applyRoster(null));
-            }
-        } catch (err) {
-            if (!current()) return;
-            broadcastState.robotStreamer.loaded = true;
-            setRobotStreamerStatus(err.message || 'Failed to load RobotStreamer settings', 'error');
-        }
-    };
-    _robotStreamerIntegrationPromise = doLoad();
-    return _robotStreamerIntegrationPromise;
-}
-
-function getRobotStreamerFormData() {
-    const selectRobot = document.getElementById('bc-rsRobotSelect')?.value || '';
-    const inputRobot = document.getElementById('bc-rsRobotInput')?.value.trim() || '';
-    return {
-        enabled: !!document.getElementById('bc-rsEnabled')?.checked,
-        mirror_chat: !!document.getElementById('bc-rsMirrorChat')?.checked,
-        token: document.getElementById('bc-rsToken')?.value.trim() || '',
-        robot_input: inputRobot && inputRobot !== String(broadcastState.robotStreamer.robotId || '')
-            ? inputRobot : selectRobot || inputRobot,
-        managed_stream_id: _restreamPanelSlotId() || null,
-    };
-}
-
-/** RobotStreamer settings belong to a stream slot; say so instead of calling the server without one. */
-function _rsNeedsSlot(payload) {
-    if (payload.managed_stream_id) return false;
-    setRobotStreamerStatus('Pick a stream slot first: RobotStreamer is set up per stream slot.', 'error');
-    return true;
-}
-
-async function validateRobotStreamerIntegration() {
-    const payload = getRobotStreamerFormData();
-    if (_rsNeedsSlot(payload)) return;
-    const write = ++_rsPanelWrite;
-    const intent = rsSlotIntent(payload.managed_stream_id);
-    const current = () => intent() && write === _rsPanelWrite && _restreamPanelSlotId() === payload.managed_stream_id;
-    if (!current()) return;
-    setRobotStreamerStatus('Validating RobotStreamer settings…', 'info');
-    try {
-        const data = await api('/robotstreamer/integration/validate', { method: 'POST', body: payload });
-        if (!current()) return;
-        const integration = data.integration || {};
-        const next = _rsPanelSettings(integration, payload.managed_stream_id);
-        const previous = broadcastState.robotStreamer;
-        broadcastState.robotStreamer = {
-            ...next, enabled: previous.enabled, mirrorChat: previous.mirrorChat, ..._rsPanelRoster(integration),
-        };
-        syncRobotStreamerUI();
-        setRobotStreamerStatus(`Validated ${integration.stream_name || `robot ${integration.robot_id}`}.`, 'success');
-        toast('RobotStreamer settings validated', 'success');
-    } catch (err) {
-        if (!current()) return;
-        setRobotStreamerStatus(err.message || 'RobotStreamer validation failed', 'error');
-        toast(err.message || 'RobotStreamer validation failed', 'error');
-    }
-}
-
-async function saveRobotStreamerIntegration() {
-    const payload = getRobotStreamerFormData();
-    if (_rsNeedsSlot(payload)) return;
-    const write = ++_rsPanelWrite;
-    const intent = rsSlotIntent(payload.managed_stream_id, true);
-    const panelCurrent = () => write === _rsPanelWrite && _restreamPanelSlotId() === payload.managed_stream_id;
-    setRobotStreamerStatus('Saving RobotStreamer settings…', 'info');
-    try {
-        const data = await api('/robotstreamer/integration', { method: 'PUT', body: payload });
-        if (!intent() || !panelCurrent()) return;
-        const integration = data.integration || {};
-        _rsSlotIntegrationCache.set(Number(payload.managed_stream_id), { fetchedAt: Date.now(), integration });
-        const next = _rsPanelSettings(integration, payload.managed_stream_id);
-        const previous = broadcastState.robotStreamer;
-        const preferencesOnly = !payload.token && integration.robot_list_available == null
-            && _rsSamePanelTarget(previous, next);
-        if (preferencesOnly) Object.assign(previous, next);
-        else broadcastState.robotStreamer = { ...next, ..._rsPanelRoster(integration) };
-        const tokenEl = document.getElementById('bc-rsToken');
-        if (tokenEl) tokenEl.value = '';
-        syncRobotStreamerUI();
-        setRobotStreamerStatus('RobotStreamer settings saved.', 'success');
-        // Never restart a different slot or resurrect an earlier browser publish.
-        intent.finish();
-        const restreamTargets = [...broadcastState.streams.entries()]
-            .filter(([, state]) => state?.localStream && state.streamData?.managed_stream_id === payload.managed_stream_id)
-            .map(([streamId]) => streamId);
-        for (const streamId of restreamTargets) {
-            const ss = getStreamState(streamId);
-            if (ss) ss._rsSlotIntegration = integration;
-        }
-        for (const streamId of data.changed === false ? [] : restreamTargets) {
-            if (integration.enabled && isRsRestreamAssigned(streamId)) {
-                stopRobotStreamerRestream(streamId, { quiet: true })
-                    .catch(() => {})
-                    .finally(() => { if (intent() && getStreamState(streamId)?.streamData?.managed_stream_id === payload.managed_stream_id) startRobotStreamerRestream(streamId).catch(() => {}); });
-            } else {
-                stopRobotStreamerRestream(streamId).catch(() => {});
-            }
-        }
-        if (panelCurrent()) toast('RobotStreamer settings saved', 'success');
-    } catch (err) {
-        if (!intent() || !panelCurrent()) return;
-        setRobotStreamerStatus(err.message || 'Failed to save RobotStreamer settings', 'error');
-        toast(err.message || 'Failed to save RobotStreamer settings', 'error');
-    } finally { intent.finish(); }
-}
-
 /* ── Broadcast Chat Helper ───────────────────────────────────── */
 /**
  * Single entry point for broadcast-page chat. Shows the sidebar and
@@ -1039,7 +404,7 @@ function ensureBroadcastChat(streamId) {
 /* ── Sign-in gate ────────────────────────────────────────────── */
 /**
  * Going live needs an OpenVibe account. For a guest, /broadcast shows the sign-in gate in place of
- * the slot workspace and nothing else runs: no slot, restream or RobotStreamer request, and no way
+ * the slot workspace and nothing else runs: no slot or restream request, and no way
  * to create anything (the empty workspace used to offer "Create stream slot" and swallow the 401).
  * Returns whether the page may load.
  */
@@ -1058,7 +423,6 @@ async function loadBroadcastPage() {
         return;
     }
     loadBroadcastSettings();
-    loadRobotStreamerIntegration().catch(() => {});
     loadRestreamDestinations().catch(() => {});
 
     // Init workspace (replaces loadBroadcastManagedStreams)
@@ -1076,7 +440,7 @@ async function loadBroadcastPage() {
             if (ph) ph.style.display = 'none';
             ensureBroadcastChat(ss.streamData.id);
             startGlobalDisplayTimers();
-            updateRsRestreamSlotUI();
+            updateRestreamControlPanel();
             startRestreamStatusPolling();
             return;
         }
@@ -1214,8 +578,7 @@ async function switchToStreamTab(streamId) {
         startGlobalDisplayTimers();
         updateBroadcastStatusFromConnections(streamId);
         ensureBroadcastChat(streamId);
-        if (!ss.robotStreamer?.active) maybeStartRsRestream(streamId);
-        updateRsRestreamSlotUI();
+        updateRestreamControlPanel();
         return;
     }
 
@@ -1325,7 +688,6 @@ async function switchOrResumeStream(stream) {
         startGlobalDisplayTimers();
         updateBroadcastStatusFromConnections(stream.id);
         ensureBroadcastChat(stream.id);
-        if (!ss.robotStreamer?.active) maybeStartRsRestream(stream.id);
     } else {
         await resumeStreamView(stream);
     }
@@ -1359,9 +721,8 @@ async function resumeStreamView(stream) {
             if (ph) ph.style.display = 'none';
             ensureBroadcastChat(stream.id);
             startGlobalDisplayTimers();
-            if (!existing.robotStreamer?.active) maybeStartRsRestream(stream.id);
             showBroadcastCallControls(); updateBroadcastCallUI();
-            updateRsRestreamSlotUI();
+            updateRestreamControlPanel();
             return;
         }
         // Not yet broadcasting — create per-stream state and start capture
@@ -1377,11 +738,11 @@ async function resumeStreamView(stream) {
         if (typeof refreshChatTTSContext === 'function') refreshChatTTSContext();
         startHeartbeat(stream.id);
         _bcPressedFor.add(stream.id);   // only a person's tap gets here (Resume, a stream's tab, Continue here)
-        await startMediaCapture(stream.id); connectSignaling(stream.id); maybeStartRsRestream(stream.id); startVodRecording(stream.id);
+        await startMediaCapture(stream.id); connectSignaling(stream.id); startVodRecording(stream.id);
         startGlobalDisplayTimers();
         acquireWakeLock();
         showBroadcastCallControls(); updateBroadcastCallUI();
-        updateRsRestreamSlotUI();
+        updateRestreamControlPanel();
         startRestreamStatusPolling();
     } else if (stream.protocol === 'rtmp') {
         const ss = createStreamState(stream);
@@ -1892,12 +1253,11 @@ async function createNewStream(accept = null) {
 
             _bcPressedFor.add(streamData.id);
             connectSignaling(streamData.id);
-            maybeStartRsRestream(streamData.id);
             startHeartbeat(streamData.id); startVodRecording(streamData.id);
             startGlobalDisplayTimers();
             acquireWakeLock();
             showBroadcastCallControls(); updateBroadcastCallUI();
-            updateRsRestreamSlotUI();
+            updateRestreamControlPanel();
             startRestreamStatusPolling();
             // Show/hide screen share live controls
             _syncScreenShareLiveControls(ss);
@@ -2418,7 +1778,6 @@ function syncSettingsUI() {
     setCheck('bc-screenPreferCurrentTab', s.screenPreferCurrentTab || false);
     _syncCameraSelectionUI(s.forceCamera || _getPreferredCameraId(), { persist: false });
     _syncScreenShareUI();
-    syncRobotStreamerUI();
 }
 
 function updateBroadcastSetting(key, value) {
@@ -2571,11 +1930,7 @@ function cleanupStream(streamId) {
     _stopBroadcastLight(ss);
     _teardownAudioMixer(ss);
     clearTimeout(ss._vodWatch); _bcRecOffer(streamId, null);   // the recording offer goes with the stream
-    stopRobotStreamerRestream(streamId, { quiet: true }).catch(() => {});
     _cleanupSfuProduce(streamId);
-
-    // Clear RS restream slot if this stream had it
-    if (getRsRestreamSlotStreamId() === streamId) setRsRestreamSlot(null);
 
     // Close signaling WS
     ss.signalingIntentionalClose = true;
@@ -2625,7 +1980,7 @@ function cleanupStream(streamId) {
     if (typeof refreshChatTTSContext === 'function') refreshChatTTSContext();
 
     updateBroadcastMobileChatFab();
-    updateRsRestreamSlotUI();
+    updateRestreamControlPanel();
     updateWorkspaceLiveStatus();
 }
 
@@ -4102,8 +3457,8 @@ async function captureMediaInto(ss, opts = {}) {
 
         // Always publish the mixer's output, even when only one source exists right now:
         // the mic can be toggled at any point during the stream, and a stable output track
-        // is what makes that invisible to the VOD recorder, the SFU producer, the
-        // RobotStreamer producer and every viewer connection.
+        // is what makes that invisible to the VOD recorder, the SFU producer
+        // and every viewer connection.
         const screenAudioTracks = screenStream.getAudioTracks();
         _ensureAudioMixer(ss);
         if (screenAudioTracks.length > 0) _mixSetSource(ss, 'desktop', new MediaStream(screenAudioTracks));
@@ -4663,9 +4018,6 @@ const RESTREAM_PLATFORM_META = {
     twitch:        { name: 'Twitch',        icon: 'fa-brands fa-twitch',  color: '#9146ff' },
     kick:          { name: 'Kick',          icon: 'fa-brands fa-kick',     color: '#53fc18' },
     custom:        { name: 'Custom',        icon: 'fa-solid fa-globe',    color: '#888' },
-    // RobotStreamer uses WebSocket (not RTMP) so it is NOT a standard RTMP destination.
-    // It is listed here so the UI can show its status card and link to its own settings panel.
-    robotstreamer: { name: 'RobotStreamer', icon: 'fa-solid fa-robot',    color: '#00bcd4', isRobotStreamer: true },
 };
 
 /** Client-side cache of loaded destinations */
@@ -4744,8 +4096,6 @@ async function stopRestreamDest(destId) {
  * Called periodically while streaming.
  */
 let _lastRestreamStatuses = {};
-/** streamId → server-side RobotStreamer passthrough status (null when no relay session). */
-let _lastRsServerStatuses = {};
 /** streamId → its slot (null for none), from the same answer; null when the server sent none. */
 let _lastRestreamSlots = null;
 /** Server clock minus this browser's, so retry countdowns follow the server's clock. */
@@ -4858,7 +4208,7 @@ function _restreamAnswerIsCurrent(data, sent) {
 }
 
 async function pollRestreamStatus() {
-    const sent = ++_restreamPollSent, action = _rsServerActionVersion;
+    const sent = ++_restreamPollSent;
     try {
         const data = await api('/restream/status');
         // An answer read before the one on screen, or before the Start or Stop the streamer pressed, would put an
@@ -4874,97 +4224,10 @@ async function pollRestreamStatus() {
         if (_restreamAttemptsFor(_restreamShown.boot)) {
             _restreamNoteAttempts(_restreamShown.boot, restreamStatusMap(_restreamDestinations, _lastRestreamStatuses, _lastRestreamSlots, _restreamAttemptFloor));
         }
-        // A RobotStreamer Start or Stop that settled after this poll was sent is newer than its relay state.
-        if (action === _rsServerActionVersion) {
-            _lastRsServerStatuses = data.robotstreamer || {};
-            const streamId = rsServerStreamIdFor(null);
-            if (rsServerPassthrough() && streamId) showRsServerState(streamId, _lastRsServerStatuses[streamId]);
-        }
         updateRestreamControlPanel();
-        updateRsRestreamSlotUI();
     } catch {
         // Silent — polling failure is non-critical
     }
-}
-
-/** Is the RobotStreamer video path the server-side passthrough (true) or the browser publisher? */
-function rsServerPassthrough() {
-    return !!broadcastState.robotStreamer?.passthrough;
-}
-
-/**
- * The stream whose server passthrough the panel shows: the RS slot's stream (or the one asked for) when it has a
- * relay session; with none picked, the stream live on the panel's own slot (the server auto-starts the passthrough
- * on go-live, and OBS/WHIP sources never assign a browser-side slot). Never a sibling slot's stream: its Live and
- * Stop belong to that slot.
- */
-function rsServerStreamIdFor(streamId, { panel = false } = {}) {
-    const id = streamId || getRsRestreamSlotStreamId();
-    // The Go Live panel shows its own slot only: an RS slot on another stream slot lends it nothing, and the panel
-    // looks for its own slot's relay instead.
-    if (id && (!panel || _restreamOnPanelSlot(id))) return _lastRsServerStatuses[id] ? id : null;
-    if (!_lastRestreamSlots) return null;
-    const slot = Number(_restreamPanelSlotId()) || null;
-    for (const [sid, v] of Object.entries(_lastRsServerStatuses)) {
-        if (v && Object.prototype.hasOwnProperty.call(_lastRestreamSlots, sid) && (Number(_lastRestreamSlots[sid]) || null) === slot) return Number(sid);
-    }
-    return null;
-}
-
-/** Server passthrough status for the RS slot's stream (or the panel slot's live stream). */
-function rsServerStatusFor(streamId, opts) {
-    const id = rsServerStreamIdFor(streamId, opts);
-    return id ? _lastRsServerStatuses[id] : null;
-}
-
-/** The stream slot a live stream is on (the status answer's, else this page's own stream); undefined when unknown. */
-function _restreamStreamSlot(streamId) {
-    if (_lastRestreamSlots && Object.prototype.hasOwnProperty.call(_lastRestreamSlots, streamId)) return Number(_lastRestreamSlots[streamId]) || null;
-    const ss = getStreamState(Number(streamId));
-    return ss?.streamData ? (Number(ss.streamData.managed_stream_id) || null) : undefined;
-}
-
-/** Whether a stream is on the slot the Go Live panel shows. */
-function _restreamOnPanelSlot(streamId) {
-    const slot = _restreamStreamSlot(streamId);
-    return slot !== undefined && slot === (Number(_restreamPanelSlotId()) || null);
-}
-
-/**
- * The RobotStreamer row of the Go Live panel, for the slot the panel shows. RobotStreamer takes one stream at a time:
- * when the RS slot is another stream slot's, this row shows no Live, Stop or Start of that slot's (the RobotStreamer
- * panel's stream picker moves it); it still shows, and can stop, a server relay of this slot's own stream.
- */
-function restreamRsRowHtml() {
-    const rsSlotId = getRsRestreamSlotStreamId();
-    const slotId = rsSlotId && _restreamOnPanelSlot(rsSlotId) ? rsSlotId : null;
-    const elsewhere = !!rsSlotId && !slotId;
-    const slotSs = slotId ? getStreamState(slotId) : null;
-    const srvId = rsServerPassthrough() ? rsServerStreamIdFor(slotId, { panel: true }) : null;
-    const rsSrv = srvId ? _lastRsServerStatuses[srvId] : null;
-    const isRsLive = !!(slotSs?.robotStreamer?.active);
-    const isRsStarting = !!(slotSs?._rsRestreamStarting);
-
-    let fallback = { cls: 'bc-restream-status-idle', icon: 'fa-solid fa-circle', text: elsewhere ? 'Other slot' : 'Idle', active: false };
-    if (isRsLive) fallback = { cls: 'bc-restream-status-live', icon: 'fa-solid fa-circle', text: 'Live', active: true };
-    else if (isRsStarting || slotSs?._rsReconnectTimer) fallback = { cls: 'bc-restream-status-starting', icon: 'busy', text: isRsStarting ? 'Starting…' : 'Reconnecting…', active: true };
-    const b = rsBadgeFor(rsSrv, fallback);
-    const robot = broadcastState.robotStreamer?.robotId || rsSrv?.robot_id;
-    // Stop names the stream this row showed; Start and Retry act on the RS slot, so not while it is another slot's.
-    const target = srvId || slotId;
-    let actions = '';
-    if (b.active) actions = `<button class="bc-ctrl-btn-sm" onclick="stopRsRestream(${target ? Number(target) : ''})" title="Take the robot offline"><i class="fa-solid fa-stop"></i> Stop</button>`;
-    else if (!elsewhere) actions = `<button class="bc-ctrl-btn-sm" onclick="startOrRetryRsRestream()" title="${rsSrv?.state === 'failed' ? 'Try again' : 'Send this stream to the robot'}"><i class="fa-solid ${rsSrv?.state === 'failed' ? 'fa-rotate-right' : 'fa-play'}"></i> ${rsSrv?.state === 'failed' ? 'Retry' : 'Start'}</button>`;
-
-    return `<div class="bc-restream-row" data-dest="rs"${elsewhere && !rsSrv ? ' title="RobotStreamer is sending another stream slot"' : ''}>
-            <span class="bc-restream-platform-icon" style="color:#4a9eff"><i class="fa-solid fa-robot"></i></span>
-            <span class="bc-restream-name">RobotStreamer${robot ? ` <span class="bc-restream-transport" title="Robot id">#${esc(String(robot))}</span>` : ''}</span>
-            <span class="bc-restream-status-badge ${b.cls}">${statusIcon(b.icon)} ${b.text}</span>
-            <div class="bc-restream-actions">
-                ${actions}
-            </div>
-            ${rsDetailLine(rsSrv)}
-        </div>`;
 }
 
 function fmtUptime(ms) {
@@ -5010,48 +4273,6 @@ function restreamDetailLine(st) {
     return bits.length ? `<div class="bc-restream-detail">${bits.join(' · ')}</div>` : '';
 }
 
-/** Same, for the server-side RobotStreamer passthrough status. */
-function rsDetailLine(rs) {
-    if (!rs) return '';
-    const bits = [];
-    const now = Date.now();
-    if (rs.state === 'live') {
-        bits.push(`live for ${fmtUptime(rs.uptime_ms || 0)}`);
-        // 11-30: silence or a dead audio leg is not healthy because the video is (rs-audio-watch.js writes the note).
-        if (rsNoSound(rs) && rs.audio.note) bits.push(`<span class="bc-restream-warn">${esc(rs.audio.note)}</span>`);
-        else if (!rs.has_audio) bits.push('<span class="bc-restream-warn">no sound reaching RobotStreamer</span>');
-        if (rs.rs) {
-            if (rs.rs.rtt_ms != null) bits.push(`${rs.rs.rtt_ms} ms delay`);
-            if (rs.rs.loss_pct != null && rs.rs.loss_pct >= 1) bits.push(`<span class="bc-restream-warn">${rs.rs.loss_pct}% loss</span>`);
-            if (rs.rs.stalled_ms > 1500) bits.push(`<span class="bc-restream-warn">source stalled ${Math.round(rs.rs.stalled_ms / 1000)}s</span>`);
-        }
-        if (rs.restarts) bits.push(rs.restarts === 1 ? 'reconnected once' : `reconnected ${rs.restarts} times`);
-    } else if (rs.state === 'starting') {
-        bits.push('connecting to RobotStreamer…');
-    } else if (rs.state === 'restarting') {
-        if (rs.last_restart_reason) bits.push(`<span class="bc-restream-err">${esc(rs.last_restart_reason)}</span>`);
-        if (rs.next_restart_at && rs.next_restart_at > now) bits.push(`retry in ${Math.max(1, Math.round((rs.next_restart_at - now) / 1000))}s (#${rs.restarts})`);
-    } else if (rs.state === 'failed') {
-        bits.push(`<span class="bc-restream-err">${esc(rs.last_error || 'gave up after repeated failures')}</span>`);
-    }
-    return bits.length ? `<div class="bc-restream-detail">${bits.join(' · ')}</div>` : '';
-}
-
-/** Live on RobotStreamer, but the server's audio watch says no sound gets there (silent, stalled or failing). */
-function rsNoSound(rs) { return !!(rs && rs.state === 'live' && rs.audio && rs.audio.ok === false); }
-
-/** Badge class/icon/text for a server-side RS passthrough state. */
-function rsBadgeFor(rs, clientFallback) {
-    if (rs) {
-        if (rsNoSound(rs)) return { cls: 'bc-restream-status-starting', icon: 'fa-solid fa-volume-xmark', text: 'Live, no sound', active: true };
-        if (rs.state === 'live') return { cls: 'bc-restream-status-live', icon: 'fa-solid fa-circle', text: 'Live', active: true };
-        if (rs.state === 'starting') return { cls: 'bc-restream-status-starting', icon: 'busy', text: 'Starting…', active: true };
-        if (rs.state === 'restarting') return { cls: 'bc-restream-status-starting', icon: 'busy', text: 'Reconnecting…', active: true };
-        if (rs.state === 'failed') return { cls: 'bc-restream-status-failed', icon: 'fa-solid fa-circle-xmark', text: 'Failed', active: false };
-    }
-    return clientFallback;
-}
-
 /**
  * destId → the status of its current attempt. A destination bound to a slot takes it only from that slot's stream,
  * an unbound one only from a stream with no slot, so a second slot or older unbound settings never lend a row their
@@ -5094,16 +4315,15 @@ function stopRestreamStatusPolling() {
 
 /**
  * Update the restream control panel in the live controls section.
- * Shows all RTMP destinations + RS status as a unified bar.
+ * Shows every restream destination as one bar.
  */
 function updateRestreamControlPanel() {
     const panel = document.getElementById('bc-restream-control');
     if (!panel) return;
 
     const enabledDests = _restreamPanelDestinations().filter(d => d.enabled);
-    const hasRs = canUseRobotStreamerRestream();
 
-    if (enabledDests.length === 0 && !hasRs) {
+    if (enabledDests.length === 0) {
         panel.style.display = 'none';
         return;
     }
@@ -5167,10 +4387,6 @@ function updateRestreamControlPanel() {
         </div>`;
     }
 
-    // RS status row (if configured). With the server passthrough the truth lives on the server
-    // (polled every 5s); the browser publisher's own state is the fallback.
-    if (hasRs) html += restreamRsRowHtml();
-
     // A poll can change a countdown while the streamer is poised on an action.
     if (panel._restreamPanelHtml !== html) {
         const active = document.activeElement;
@@ -5190,497 +4406,21 @@ function updateRestreamControlPanel() {
     panel.style.display = html ? '' : 'none';
 }
 
-/* ── RobotStreamer Restream ─────────────────────────────────── */
+/* ── The media library (mediasoup-client) ──────────────────── */
 
-let _robotStreamerMediasoupModulePromise = null;
-let _robotStreamerIntegrationPromise = null;
-const RS_RECONNECT_BASE_DELAY = 3000;
-const RS_RECONNECT_MAX_DELAY = 60000;
-const RS_STABLE_CONNECTION_MS = 30000; // connection must survive 30s to reset backoff
-const RS_MAX_SHORT_LIVED_RETRIES = 15;  // give up after this many consecutive short-lived sessions
+let _studioMediasoupModulePromise = null;
 
-function canUseRobotStreamerRestream() {
-    const rs = broadcastState.robotStreamer;
-    return !!(rs?.enabled && rs?.hasToken && rs?.robotId);
-}
-
-/** Wait for the RS integration to finish loading (resolves immediately if already loaded). */
-async function ensureRobotStreamerLoaded() {
-    if (broadcastState.robotStreamer.loaded) return;
-    if (_robotStreamerIntegrationPromise) {
-        await _robotStreamerIntegrationPromise;
-    }
-}
-
-function getRobotStreamerPublishUrl(streamId) {
-    const host = window.location.hostname;
-    const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const portSuffix = window.location.port ? `:${window.location.port}` : '';
-    const token = localStorage.getItem('token');
-    return `${protocol}://${host}${portSuffix}/ws/robotstreamer-publish?token=${encodeURIComponent(token || '')}&streamId=${encodeURIComponent(streamId)}`;
-}
-
-function buildRobotStreamerDeviceDescriptor(device /*, stream — no longer needed */) {
-    // Construct a descriptor matching what the RS SFU expects from the
-    // official robotstreamer.com web client (HAR protocol analysis).
-    // The RS client serializes the mediasoup Device class which exposes
-    // underscore-prefixed internal properties. We replicate this structure
-    // using the Device's public API for compatibility.
-    return {
-        _handlerName: device.handlerName,
-        _loaded: device.loaded,
-        _canProduceByKind: {
-            audio: device.canProduce('audio'),
-            video: device.canProduce('video'),
-        },
-        _sctpCapabilities: device.sctpCapabilities || { numStreams: { OS: 1024, MIS: 1024 } },
-    };
-}
-
-function createRobotStreamerRpc(ws) {
-    let nextId = 1;
-    const pending = new Map();
-    const RPC_TIMEOUT_MS = 15000;
-
-    ws.addEventListener('message', (event) => {
-        let msg;
-        try { msg = JSON.parse(event.data); } catch { return; }
-        if (!msg?.response || !pending.has(msg.id)) return;
-        const deferred = pending.get(msg.id);
-        pending.delete(msg.id);
-        clearTimeout(deferred.timer);
-        if (msg.ok === false) {
-            console.warn('[RS RPC] Error response for', deferred.method, ':', msg.error || msg.reason);
-            deferred.reject(new Error(msg.error || msg.reason || 'RobotStreamer request failed'));
-        } else {
-            console.log('[RS RPC] Response OK for', deferred.method);
-            deferred.resolve(msg.data);
-        }
-    });
-
-    const rejectAll = (error) => {
-        for (const deferred of pending.values()) { clearTimeout(deferred.timer); deferred.reject(error); }
-        pending.clear();
-    };
-
-    ws.addEventListener('close', (ev) => {
-        const detail = ev.reason ? ` (${ev.code}: ${ev.reason})` : ev.code ? ` (code ${ev.code})` : '';
-        rejectAll(new Error(`RobotStreamer publish connection closed${detail}`));
-    });
-    ws.addEventListener('error', () => rejectAll(new Error('RobotStreamer publish connection failed')));
-
-    return {
-        async request(method, data = {}) {
-            if (ws.readyState !== WebSocket.OPEN) throw new Error('RobotStreamer publish connection is not open');
-            const id = nextId++;
-            const payload = { request: true, id, method, data };
-            console.log('[RS RPC] Sending:', method, '(id:', id + ')');
-            return new Promise((resolve, reject) => {
-                const timer = setTimeout(() => {
-                    if (pending.has(id)) {
-                        pending.delete(id);
-                        console.error('[RS RPC] Timeout after', RPC_TIMEOUT_MS, 'ms for', method, '(id:', id + ')');
-                        reject(new Error(`RobotStreamer RPC timeout: ${method} (no response in ${RPC_TIMEOUT_MS / 1000}s)`));
-                    }
-                }, RPC_TIMEOUT_MS);
-                pending.set(id, { resolve, reject, timer, method });
-                ws.send(JSON.stringify(payload));
-            });
-        },
-    };
-}
-
-async function loadRobotStreamerMediasoup() {
-    if (!_robotStreamerMediasoupModulePromise) {
-        _robotStreamerMediasoupModulePromise = import('/js/vendor/mediasoup-client-3.18.7.min.js');
+/** One load of mediasoup-client for the studio's own SFU producer and the phone camera overlay. */
+async function loadStudioMediasoup() {
+    if (!_studioMediasoupModulePromise) {
+        _studioMediasoupModulePromise = import('/js/vendor/mediasoup-client-3.18.7.min.js');
         // Clear cache on rejection so the next call retries instead of being
         // permanently broken by a transient network error or CSP violation.
-        _robotStreamerMediasoupModulePromise.catch(() => {
-            _robotStreamerMediasoupModulePromise = null;
+        _studioMediasoupModulePromise.catch(() => {
+            _studioMediasoupModulePromise = null;
         });
     }
-    return _robotStreamerMediasoupModulePromise;
-}
-
-async function startRobotStreamerRestream(streamId) {
-    const ss = getStreamState(streamId);
-    if (!ss?.localStream) { console.log('[RS Restream] No localStream, skipping'); return null; }
-
-    // Wait for integration settings to load first (fixes race condition on page load)
-    await ensureRobotStreamerLoaded();
-
-    // Only the stream's own slot config counts: no slot config, no RobotStreamer.
-    const slotId = ss.streamData?.managed_stream_id || null;
-    const current = rsSlotIntent(slotId);
-    if (!current()) return null;
-    const slotRs = ss._rsSlotIntegration || await fetchSlotRsIntegration(slotId);
-    if (!current() || ss.streamData?.managed_stream_id !== slotId) return null;
-    if (slotRs) ss._rsSlotIntegration = slotRs;
-
-    if (!slotRs) {
-        console.log('[RS Restream] No RobotStreamer config on this stream slot — skipping');
-        return null;
-    }
-    if (!rsSlotIntegrationUsable(slotRs)) {
-        console.log('[RS Restream] Slot config not usable — enabled:', slotRs.enabled, 'hasToken:', slotRs.has_token, 'robotId:', slotRs.robot_id);
-        if (!slotRs.enabled) setRobotStreamerStatus('RobotStreamer restream is disabled for this stream slot.', 'info', 'bc-rsLiveStatus');
-        return null;
-    }
-    if (ss.robotStreamer?.active) return ss.robotStreamer;
-
-    // Server-side RAW passthrough owns this robot — the server forwards our already-encoded
-    // stream to RobotStreamer with zero re-encode, so the browser must NOT publish a second
-    // (double) encode. Skip the client publish entirely.
-    if (slotRs.passthrough || broadcastState.robotStreamer?.passthrough) {
-        console.log('[RS Restream] Server passthrough active — skipping browser publish for stream', streamId);
-        showRsServerState(streamId, _lastRsServerStatuses[streamId], true);
-        return null;
-    }
-
-    // Guard against concurrent startRobotStreamerRestream calls
-    if (ss._rsRestreamStarting) {
-        console.log('[RS Restream] Already starting for stream', streamId, '— skipping duplicate');
-        return null;
-    }
-    ss._rsRestreamStarting = true;
-
-    /** Check localStream availability — if media recovery is in progress, abort gracefully
-     *  (recovery flow will restart RS restream when done). */
-    const requireLocalStream = (step) => {
-        if (!getStreamState(streamId)) throw new _RSAbortError('stream state gone');
-        if (ss.localStream) return true;
-        if (ss.mediaRecoveryInProgress || ss.mediaRecoveryTimer) {
-            console.log(`[RS Restream] localStream null at ${step} — media recovery active, aborting gracefully`);
-            throw new _RSAbortError('media recovery in progress');
-        }
-        console.log(`[RS Restream] localStream null at ${step} — no recovery active, will retry`);
-        return false;
-    };
-
-    setRobotStreamerStatus('Connecting RobotStreamer restream…', 'info', 'bc-rsLiveStatus');
-    console.log('[RS Restream] Starting for stream', streamId);
-
-    let ws = null;
-    try {
-        console.log('[RS Restream] Step 1/7: Loading mediasoup-client…');
-        setRobotStreamerStatus('Loading mediasoup library…', 'info', 'bc-rsLiveStatus');
-        const mod = await loadRobotStreamerMediasoup();
-        const Device = mod.Device || mod.default?.Device;
-        if (!Device) throw new Error('mediasoup-client failed to load');
-        console.log('[RS Restream] Step 1/7 done: mediasoup-client loaded');
-
-        console.log('[RS Restream] Step 2/7: Opening WebSocket to proxy…');
-        setRobotStreamerStatus('Connecting to RobotStreamer proxy…', 'info', 'bc-rsLiveStatus');
-        const wsUrl = getRobotStreamerPublishUrl(streamId);
-        console.log('[RS Restream] WS URL:', wsUrl.replace(/token=[^&]+/, 'token=***'));
-        ws = new WebSocket(wsUrl);
-        await new Promise((resolve, reject) => {
-            ws.addEventListener('open', resolve, { once: true });
-            ws.addEventListener('error', () => reject(new Error('RobotStreamer publish websocket failed')), { once: true });
-            ws.addEventListener('close', (ev) => reject(new Error(`RobotStreamer publish websocket closed (${ev.code})`)), { once: true });
-        });
-        console.log('[RS Restream] Step 2/7 done: WebSocket open');
-
-        const rpc = createRobotStreamerRpc(ws);
-
-        console.log('[RS Restream] Step 3/7: Getting router RTP capabilities…');
-        setRobotStreamerStatus('Negotiating RobotStreamer capabilities…', 'info', 'bc-rsLiveStatus');
-        const routerRtpCapabilities = await rpc.request('getRouterRtpCapabilities', {});
-        console.log('[RS Restream] Step 3/7 done: Got', routerRtpCapabilities?.codecs?.length || 0, 'codecs');
-
-        const device = new Device();
-        await device.load({ routerRtpCapabilities });
-        console.log('[RS Restream] Device loaded, handler:', device.handlerName);
-
-        console.log('[RS Restream] Step 4/7: Creating WebRTC transport…');
-        setRobotStreamerStatus('Creating RobotStreamer transport…', 'info', 'bc-rsLiveStatus');
-        const transportInfo = await rpc.request('createWebRtcTransport', { producing: true, consuming: false });
-        console.log('[RS Restream] Step 4/7 done: Transport ID:', transportInfo?.id);
-
-        console.log('[RS Restream] Step 5/7: Joining room…');
-        setRobotStreamerStatus('Joining RobotStreamer room…', 'info', 'bc-rsLiveStatus');
-        if (!requireLocalStream('join')) throw new Error('localStream unavailable for join');
-        await rpc.request('join', {
-            device: buildRobotStreamerDeviceDescriptor(device),
-            rtpCapabilities: device.rtpCapabilities,
-        });
-        console.log('[RS Restream] Step 5/7 done: Joined');
-
-        console.log('[RS Restream] Step 6/7: Creating send transport…');
-        const transport = device.createSendTransport(transportInfo);
-        transport.on('connect', ({ dtlsParameters }, callback, errback) => {
-            rpc.request('connectWebRtcTransport', { transportId: transport.id, dtlsParameters })
-                .then(() => callback())
-                .catch(errback);
-        });
-        transport.on('produce', ({ kind, rtpParameters, appData }, callback, errback) => {
-            rpc.request('produce', { transportId: transport.id, kind, rtpParameters, appData })
-                .then((data) => callback({ id: data?.id }))
-                .catch(errback);
-        });
-        let _rsDisconnectTimer = null;
-        transport.on('connectionstatechange', (state) => {
-            console.log('[RS Restream] Transport state:', state);
-            // Clear any pending disconnect timer on any state change
-            if (_rsDisconnectTimer) { clearTimeout(_rsDisconnectTimer); _rsDisconnectTimer = null; }
-            if (state === 'connected') {
-                setRobotStreamerStatus('RobotStreamer restream is live.', 'success', 'bc-rsLiveStatus');
-            } else if (state === 'connecting') {
-                setRobotStreamerStatus('RobotStreamer restream is connecting…', 'info', 'bc-rsLiveStatus');
-            } else if (state === 'disconnected') {
-                // ICE disconnected — may recover on its own, but if it stays
-                // disconnected for 15s, treat it as a failure and reconnect.
-                setRobotStreamerStatus('RobotStreamer restream disconnected — waiting for recovery…', 'warning', 'bc-rsLiveStatus');
-                _rsDisconnectTimer = setTimeout(() => {
-                    _rsDisconnectTimer = null;
-                    if (ss.robotStreamer === session && session.active) {
-                        console.warn('[RS Restream] Transport stuck in disconnected state for 15s — reconnecting');
-                        setRobotStreamerStatus('RobotStreamer restream timed out — will retry.', 'error', 'bc-rsLiveStatus');
-                        scheduleRobotStreamerReconnect(streamId);
-                    }
-                }, 15000);
-            } else if (state === 'failed' || state === 'closed') {
-                setRobotStreamerStatus('RobotStreamer restream connection failed — will retry.', 'error', 'bc-rsLiveStatus');
-                scheduleRobotStreamerReconnect(streamId);
-            }
-        });
-
-        const session = {
-            active: true,
-            ws,
-            rpc,
-            device,
-            transport,
-            videoProducer: null,
-            audioProducer: null,
-            reconnectTimer: null,
-            intentionalClose: false,
-            connectedAt: Date.now(),
-        };
-        ss.robotStreamer = session;
-
-        // Start a stability timer — if connection survives RS_STABLE_CONNECTION_MS,
-        // reset the backoff delay and consecutive failure counter.
-        ss._rsStabilityTimer = setTimeout(() => {
-            ss._rsStabilityTimer = null;
-            if (ss.robotStreamer === session && session.active) {
-                console.log('[RS Restream] Connection stable for', RS_STABLE_CONNECTION_MS / 1000, 's — resetting backoff');
-                ss._rsReconnectDelay = RS_RECONNECT_BASE_DELAY;
-                ss._rsConsecutiveShortLived = 0;
-            }
-        }, RS_STABLE_CONNECTION_MS);
-
-        console.log('[RS Restream] Step 7/7: Producing tracks…');
-        setRobotStreamerStatus('Sending media to RobotStreamer…', 'info', 'bc-rsLiveStatus');
-        if (!requireLocalStream('produce')) {
-            // Clean up partially-built session
-            try { transport.close(); } catch {}
-            try { ws.close(1000); } catch {}
-            ss.robotStreamer = null;
-            throw new Error('localStream unavailable for produce');
-        }
-        _bcHoldSwitches(ss);   // sent as the stream's Mic and Camera switches say (plan 71)
-        const videoTrack = ss.localStream.getVideoTracks()[0] || null;
-        const audioTrack = ss.localStream.getAudioTracks()[0] || null;
-        console.log('[RS Restream] Tracks — video:', !!videoTrack, 'audio:', !!audioTrack);
-        if (videoTrack) {
-            // stopTracks: false — the broadcast owns these tracks, not the RS producer.
-            // Without this, Producer.close() calls track.stop() on the ORIGINAL broadcast
-            // tracks, killing the stream when RS reconnects.
-            session.videoProducer = await transport.produce({ track: videoTrack, stopTracks: false });
-            console.log('[RS Restream] Video producer ID:', session.videoProducer.id);
-        }
-        if (audioTrack) {
-            session.audioProducer = await transport.produce({ track: audioTrack, stopTracks: false });
-            console.log('[RS Restream] Audio producer ID:', session.audioProducer.id);
-        }
-
-        // Monitor producer track-ended events — on Steam Deck / PipeWire, these
-        // fire spuriously during normal Gamescope compositing. Do NOT trigger an
-        // independent RS reconnect — the frame watchdog in startTrackKeepalive()
-        // will detect if the stream is truly dead and trigger media recovery,
-        // which will restart the RS restream as part of its flow.
-        const onProducerTrackEnded = (kind) => {
-            if (ss.robotStreamer !== session || !session.active) return;
-            // If media recovery is already in progress, it will restart RS when done
-            if (ss.mediaRecoveryInProgress || ss.mediaRecoveryTimer) {
-                console.log(`[RS Restream] ${kind} producer trackended — media recovery active, will restart after`);
-                return;
-            }
-            // Log but do NOT reconnect — let the watchdog decide
-            console.log(`[RS Restream] ${kind} producer trackended — deferring to frame watchdog`);
-        };
-        if (session.videoProducer) {
-            session.videoProducer.on('trackended', () => onProducerTrackEnded('video'));
-        }
-        if (session.audioProducer) {
-            session.audioProducer.on('trackended', () => onProducerTrackEnded('audio'));
-        }
-
-        ws.addEventListener('close', (ev) => {
-            if (ss.robotStreamer === session) {
-                const sessionAge = Date.now() - (session.connectedAt || 0);
-                session.active = false;
-                if (!session.intentionalClose) {
-                    console.warn(`[RS Restream] WebSocket closed unexpectedly — code: ${ev.code}, reason: ${ev.reason || '(none)'}, session age: ${sessionAge}ms`);
-                    const detail = ev.reason ? ` — ${ev.reason}` : '';
-                    setRobotStreamerStatus(`RobotStreamer restream disconnected${detail} — reconnecting…`, 'warning', 'bc-rsLiveStatus');
-                    scheduleRobotStreamerReconnect(streamId);
-                } else {
-                    console.log(`[RS Restream] WebSocket closed intentionally — code: ${ev.code}, session age: ${sessionAge}ms`);
-                }
-            }
-        });
-
-        console.log('[RS Restream] Live! stream:', streamId);
-        setRobotStreamerStatus('RobotStreamer restream is live.', 'success', 'bc-rsLiveStatus');
-        ss._rsRestreamStarting = false;
-        return session;
-    } catch (err) {
-        ss._rsRestreamStarting = false;
-        // If this was a graceful abort (media recovery active), don't schedule reconnect —
-        // the recovery flow will restart RS restream when it's done.
-        if (err instanceof _RSAbortError) {
-            console.log('[RS Restream] Gracefully aborted:', err.message);
-            // Clean up WS if it was opened
-            if (ws && ws.readyState === WebSocket.OPEN) { try { ws.close(1000); } catch {} }
-            ss.robotStreamer = null;
-            return null;
-        }
-        ss.robotStreamer = null;
-        setRobotStreamerStatus(err.message || 'RobotStreamer restream failed — will retry.', 'error', 'bc-rsLiveStatus');
-        console.warn('[RS Restream] Failed:', err.message);
-        scheduleRobotStreamerReconnect(streamId);
-        return null;
-    }
-}
-
-/** Sentinel error class for graceful RS restream aborts (no reconnect needed) */
-class _RSAbortError extends Error { constructor(msg) { super(msg); this.name = '_RSAbortError'; } }
-
-function scheduleRobotStreamerReconnect(streamId) {
-    const ss = getStreamState(streamId);
-    if (!ss?.localStream || !canUseRobotStreamerRestream()) return;
-
-    // Track short-lived sessions (connection lasted < RS_STABLE_CONNECTION_MS)
-    const session = ss.robotStreamer;
-    if (session?.connectedAt) {
-        const sessionAge = Date.now() - session.connectedAt;
-        if (sessionAge < RS_STABLE_CONNECTION_MS) {
-            ss._rsConsecutiveShortLived = (ss._rsConsecutiveShortLived || 0) + 1;
-        }
-    }
-
-    // Cancel stability timer since connection is being torn down
-    if (ss._rsStabilityTimer) { clearTimeout(ss._rsStabilityTimer); ss._rsStabilityTimer = null; }
-
-    // Give up after too many consecutive short-lived sessions
-    if ((ss._rsConsecutiveShortLived || 0) >= RS_MAX_SHORT_LIVED_RETRIES) {
-        console.warn(`[RS Restream] Giving up after ${ss._rsConsecutiveShortLived} consecutive short-lived sessions`);
-        setRobotStreamerStatus(
-            `RobotStreamer restream failed after ${ss._rsConsecutiveShortLived} attempts — click Retry to try again.`,
-            'error', 'bc-rsLiveStatus'
-        );
-        ss._rsReconnectDelay = RS_RECONNECT_BASE_DELAY; // reset for manual retry
-        return;
-    }
-
-    // Use stream-state-level delay so it persists across sessions
-    const delay = ss._rsReconnectDelay || RS_RECONNECT_BASE_DELAY;
-    const nextDelay = Math.min(delay * 1.5, RS_RECONNECT_MAX_DELAY);
-    ss._rsReconnectDelay = nextDelay;
-
-    console.log(`[RS Restream] Scheduling reconnect in ${delay}ms (attempt ${ss._rsConsecutiveShortLived || 0}/${RS_MAX_SHORT_LIVED_RETRIES}, next delay: ${nextDelay}ms)`);
-
-    // Dedup: clear any previously scheduled reconnect for this stream
-    if (ss._rsReconnectTimer) { clearTimeout(ss._rsReconnectTimer); ss._rsReconnectTimer = null; }
-    if (session?.reconnectTimer) { clearTimeout(session.reconnectTimer); session.reconnectTimer = null; }
-
-    const timer = setTimeout(async () => {
-        ss._rsReconnectTimer = null;
-        // Only reconnect if local stream is still live and RS is still enabled
-        const currSs = getStreamState(streamId);
-        if (!currSs?.localStream || !canUseRobotStreamerRestream()) return;
-        console.log('[RS Restream] Attempting reconnect for stream', streamId);
-
-        // Clean up old session
-        await stopRobotStreamerRestream(streamId, { quiet: true }).catch(() => {});
-
-        // Start fresh
-        await startRobotStreamerRestream(streamId);
-    }, delay);
-
-    // Store timer on BOTH stream state and session for reliable dedup
-    ss._rsReconnectTimer = timer;
-    if (session) {
-        session.reconnectTimer = timer;
-    }
-}
-
-async function syncRobotStreamerTracks(streamId) {
-    const ss = getStreamState(streamId);
-    const session = ss?.robotStreamer;
-    if (!session?.active || !ss?.localStream) return;
-    _bcHoldSwitches(ss);
-    const videoTrack = ss.localStream.getVideoTracks()[0] || null;
-    const audioTrack = ss.localStream.getAudioTracks()[0] || null;
-
-    // Check if producers are still usable — when a track ends, mediasoup closes
-    // the producer and replaceTrack() will fail. Detect this and do a full restart.
-    const isProducerDead = (p) => {
-        if (!p) return false;
-        try { return p.closed || p.track?.readyState === 'ended'; } catch { return true; }
-    };
-
-    if (isProducerDead(session.videoProducer) || isProducerDead(session.audioProducer)) {
-        console.warn('[RS Restream] Producer(s) dead after track change — full restart needed');
-        setRobotStreamerStatus('RobotStreamer restream restarting after track change…', 'warning', 'bc-rsLiveStatus');
-        stopRobotStreamerRestream(streamId, { quiet: true })
-            .catch(() => {})
-            .then(() => startRobotStreamerRestream(streamId).catch(() => {}));
-        return;
-    }
-
-    try {
-        if (session.videoProducer && videoTrack) await session.videoProducer.replaceTrack({ track: videoTrack });
-        // stopTracks: false, as where the restream starts (12-15): the broadcast owns these tracks; a restream producer that
-        // closed (a reconnect) stopped the broadcast's own camera with mediasoup-client's default.
-        else if (!session.videoProducer && videoTrack) session.videoProducer = await session.transport.produce({ track: videoTrack, stopTracks: false });
-
-        if (session.audioProducer && audioTrack) await session.audioProducer.replaceTrack({ track: audioTrack });
-        else if (!session.audioProducer && audioTrack) session.audioProducer = await session.transport.produce({ track: audioTrack, stopTracks: false });
-    } catch (err) {
-        console.warn('[RS Restream] Track sync failed:', err.message, '— restarting');
-        setRobotStreamerStatus('RobotStreamer restream restarting…', 'warning', 'bc-rsLiveStatus');
-        stopRobotStreamerRestream(streamId, { quiet: true })
-            .catch(() => {})
-            .then(() => startRobotStreamerRestream(streamId).catch(() => {}));
-    }
-}
-
-async function stopRobotStreamerRestream(streamId, { quiet = false } = {}) {
-    const ss = getStreamState(streamId);
-    const session = ss?.robotStreamer;
-
-    // Cancel any pending reconnect timer
-    if (session?.reconnectTimer) { clearTimeout(session.reconnectTimer); session.reconnectTimer = null; }
-    if (ss?._rsReconnectTimer) { clearTimeout(ss._rsReconnectTimer); ss._rsReconnectTimer = null; }
-
-    // Clear the "starting" guard so a fresh start can proceed
-    if (ss) ss._rsRestreamStarting = false;
-
-    if (!session) return;
-
-    session.intentionalClose = true;
-    // Cancel stability timer
-    if (ss._rsStabilityTimer) { clearTimeout(ss._rsStabilityTimer); ss._rsStabilityTimer = null; }
-    try { session.videoProducer?.close?.(); } catch {}
-    try { session.audioProducer?.close?.(); } catch {}
-    try { session.transport?.close?.(); } catch {}
-    try { session.ws?.close?.(1000); } catch {}
-    ss.robotStreamer = null;
-
-    if (!quiet) setRobotStreamerStatus('RobotStreamer restream stopped.', 'info', 'bc-rsLiveStatus');
+    return _studioMediasoupModulePromise;
 }
 
 /**
@@ -5917,7 +4657,7 @@ function updateBroadcastStatusFromConnections(streamId) {
 /* ── SFU Produce for Server-Side Restreaming ─────────────────── */
 // When the server needs WebRTC → RTMP restreaming, it asks the broadcaster
 // to produce tracks into the Mediasoup SFU via the signaling WebSocket.
-// This is similar to the RS restream flow but targets our own SFU.
+// It targets our own SFU.
 
 /** Per-stream SFU produce state */
 const _sfuProduceStates = new Map();
@@ -6092,8 +4832,8 @@ async function _handleSfuProduceRequest(streamId) {
         }
         sendBroadcastSignal(ss, { type: 'sfu-create-transport' });
 
-        // Load mediasoup-client (reuse the same loader as RS restream; the Go Live page has usually loaded it already)
-        const mod = await loadRobotStreamerMediasoup();
+        // Load mediasoup-client (the Go Live page has usually loaded it already)
+        const mod = await loadStudioMediasoup();
         const Device = mod.Device || mod.default?.Device;
         if (!Device) throw new Error('mediasoup-client failed to load');
 
@@ -6649,9 +5389,9 @@ function _updateTabViewerCount(streamId, count) {
     if (badge) badge.innerHTML = `<i class="fa-solid fa-user-group"></i> ${count}`;
 }
 
-/* ── Where people are watching: OpenVibe, RobotStreamer and each restream platform ──
+/* ── Where people are watching: OpenVibe and each restream platform ──
    The broadcaster's count is the one viewers see: the server's places for the stream (server/streaming/viewer-places.js,
-   in GET /streams/channel/<you>), from its own polls of Twitch, Kick, YouTube and RobotStreamer. This page used to ask
+   in GET /streams/channel/<you>), from its own polls of Twitch, Kick and YouTube. This page used to ask
    with its restream panel's destination list, which was empty when the page loaded before a slot was picked, so a
    phone's count left every platform out (owner, 2026-10-26). OpenVibe's own count is the larger of signaling's count
    (instant) and the server's. A tap on the phone studio's count lists the places (broadcast-studio.js). */
@@ -6720,21 +5460,15 @@ function _updateTotalViewerCount() {
         const el = document.getElementById(id);
         if (el) el.textContent = total;
     }
-    const rs = places.find((p) => p.key === 'robotstreamer');
-    const rsEl = document.getElementById('bc-rs-viewer-count');
-    if (rsEl) {
-        if (rs && rs.count > 0) { rsEl.style.display = ''; rsEl.querySelector('strong').textContent = rs.count; }
-        else rsEl.style.display = 'none';
-    }
     _updatePlatformViewerBadges(places);
     if (window.OVViewerPlaces) OVViewerPlaces.update();
 }
 
-/** The info bar's line per place (OpenVibe too, once there is anywhere else): "5 on Twitch". RobotStreamer has its own. */
+/** The info bar's line per place (OpenVibe too, once there is anywhere else): "5 on Twitch". */
 function _updatePlatformViewerBadges(places) {
     const container = document.getElementById('bc-platform-viewer-badges');
     if (!container) return;
-    const shown = places.length > 1 ? places.filter((p) => p.key !== 'robotstreamer') : [];
+    const shown = places.length > 1 ? places : [];
     const colors = { openvibe: 'var(--accent)', twitch: '#9146ff', kick: '#53fc18', youtube: '#ff0000', custom: '#888' };
     const icons = { openvibe: 'fa-solid fa-house-signal', twitch: 'fa-brands fa-twitch', kick: 'fa-brands fa-kickstarter-k', youtube: 'fa-brands fa-youtube', custom: 'fa-solid fa-globe' };
     container.replaceChildren(...shown.map((p) => {
@@ -7029,7 +5763,7 @@ async function _switchActiveAudio(audioId) {
     // turns that one off) is what viewers hear, never the raw microphone behind it (plan 71).
     applyManualGain(streamId);
 
-    // Replace on all viewer connections, RobotStreamer, and SFU producers
+    // Replace on all viewer connections and SFU producers
     _replaceAllViewerTracks(streamId);
 
     toast('Microphone switched', 'success');
@@ -7176,7 +5910,6 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
             && (ns.width !== oldSettings.width || ns.height !== oldSettings.height));
         ss.localStream.addTrack(newTrack);
         _bcHoldSwitches(ss);   // the new camera opens on: Camera off holds on it before it is sent or shown
-        syncRobotStreamerTracks(streamId).catch(() => {});
         _syncSfuProducerTracks(streamId).catch(() => {});
         const preview = document.getElementById('bc-video-preview'); if (preview) preview.srcObject = ss.localStream;
         _detectBroadcastVerticalPreview(ss.localStream);
@@ -7206,7 +5939,6 @@ async function _switchActiveCameraNow(cameraId, opts = {}) {
                 && (rs.width !== oldSettings.width || rs.height !== oldSettings.height));
             ss.localStream.addTrack(recoveryTrack);
             _bcHoldSwitches(ss);
-            syncRobotStreamerTracks(streamId).catch(() => {});
             _syncSfuProducerTracks(streamId).catch(() => {});
             const preview = document.getElementById('bc-video-preview'); if (preview) preview.srcObject = ss.localStream;
             _detectBroadcastVerticalPreview(ss.localStream);
@@ -7610,14 +6342,13 @@ function _bcHoldSwitches(ss) {
     if (ss._camOff) for (const t of s.getVideoTracks()) t.enabled = false;
 }
 
-/** Replace live tracks across all active outputs (RobotStreamer and SFU producers). */
+/** Replace live tracks across all active outputs (the SFU producers). */
 function _replaceAllViewerTracks(streamId) {
     const ss = getStreamState(streamId);
     if (!ss || !ss.localStream) return;
     _bcHoldSwitches(ss);
-    return Promise.all([syncRobotStreamerTracks(streamId).catch(() => {}),
-        // Also update the local SFU mediasoup producers so server-side consumers get the new tracks.
-        _syncSfuProducerTracks(streamId).catch(() => {})]);
+    // The local SFU mediasoup producers, so server-side consumers get the new tracks.
+    return _syncSfuProducerTracks(streamId).catch(() => {});
 }
 
 /**
@@ -7857,11 +6588,6 @@ function _republishAudioTrack(streamId, track) {
     try {
         const st = _sfuProduceStates.get(streamId);
         st?.audioProducer?.replaceTrack({ track }).catch((e) => console.warn('[Broadcast] SFU audio replaceTrack failed:', e.message));
-    } catch { /* */ }
-
-    // RobotStreamer producer
-    try {
-        ss.robotStreamer?.audioProducer?.replaceTrack({ track }).catch((e) => console.warn('[RS Restream] audio replaceTrack failed:', e.message));
     } catch { /* */ }
 
     // VOD: MediaRecorder is bound to the tracks it was constructed with, so roll the
@@ -8564,14 +7290,6 @@ const _bcBoot = () => {
         if (e.key === 'Escape') closeCameraSwitcher();
     });
 
-    const robotSelect = document.getElementById('bc-rsRobotSelect');
-    if (robotSelect) {
-        robotSelect.addEventListener('change', () => {
-            const input = document.getElementById('bc-rsRobotInput');
-            if (input && robotSelect.value) input.value = robotSelect.value;
-        });
-    }
-
     // Programmatic click handler for permission button — more reliable than inline onclick on mobile
     const permBtn = document.getElementById('bc-perm-btn');
     if (permBtn) {
@@ -8940,9 +7658,8 @@ function loadBroadcastSettingsForm() {
         console.error('Error loading broadcast settings form:', err);
     }
 
-    // Refresh restream destinations and RS config into the settings tab
+    // Refresh restream destinations into the settings tab
     loadRestreamDestinations().catch(() => {});
-    loadRobotStreamerIntegration().catch(() => {});
 }
 
 /**

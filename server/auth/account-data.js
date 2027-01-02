@@ -88,7 +88,6 @@ const RETAIN_WHY = Object.freeze({
 // takes these in `exempt`). The rest of the table stays guarded.
 const EXEMPT_COLUMNS = Object.freeze({
     'linked_accounts.subject_id': 'the Network subject of the row\'s own user_id: deletion finds the user by it (liveUserOf) and deletes the row by user_id',
-    'robotstreamer_integrations.owner_id': 'RobotStreamer\'s own id for the robot owner (from its token), not an OpenVibe person; the row goes by user_id',
 });
 
 const q = (name) => `"${String(name).replace(/"/g, '""')}"`;
@@ -474,6 +473,8 @@ async function apply(ev, { send = networkCall } = {}) {
             // Read before the erase, which takes the linked accounts with it.
             const linked = await subjectsOf(d, ids, subjects);
             const counts = await eraseUsers(d, ids, { subjects: linked });
+            // Their OBS through OpenRestream's door is closed there (server/streaming/rtmp-door.js; not waited for).
+            for (const id of ids) require('../streaming/rtmp-door').soon((door) => door.endForUser(id, 'account deleted'));
             const sharing = await eraseSharing(d, subjects);
             if (sharing) counts.erased.shares = (counts.erased.shares || 0) + sharing;
             // Erases the sandbox rows (by every subject the person goes by) and the subject projection together,

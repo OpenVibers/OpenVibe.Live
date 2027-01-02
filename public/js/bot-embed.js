@@ -19,6 +19,8 @@
                                        it named and this page's gamepad go to it (ov-bot-key, ov-bot-pad) when the
                                        person is on the page and not in the frame: WASD and a controller drive from
                                        the stream page. Never a key typed into chat or a field, never with Ctrl/Alt/⌘.
+                                     ov-bot-keys           → onKeys(px): its stage game takes keys ({ keys, height });
+                                       a phone held upright gives them a strip under the picture (0: none)
 
    The stage's Viewer Deck (12-04: a `deck` stage element): ov-bot-deck-want → this page's deck (viewer-deck.js
    OVViewerDeck.snapshot(): the words each button says for this viewer) as ov-bot-deck { deck }, again on every
@@ -260,7 +262,10 @@
     function applyClip(frame, message) {
         try {
             if (!frame || !frame.style) return;
-            const path = message && message.mode === 'overlay' ? clipPathFor(message.hit) : null;
+            const overlay = message && message.mode === 'overlay';
+            // An explicit empty list is a zero-area overlay, not a request to remove clipping.
+            const path = overlay && Array.isArray(message.hit) && !message.hit.length
+                ? 'path("M0 0 Z")' : overlay ? clipPathFor(message.hit) : null;
             frame.style.clipPath = path || '';
         } catch { /* a fake frame in the tests */ }
     }
@@ -435,7 +440,78 @@
         } catch { return null; }
     }
 
-    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, onIdle = () => {}, safeBottom = null, video = null, canvas = null, win = typeof window !== 'undefined' ? window : null }) {
+    // Ordinary player controls in the overlay's own CSS pixels. The old bottom strip remains unchanged.
+    // Clip to the frame, and round outwards so a fractional edge doesn't leave a visible strip unaccounted for.
+    function safeAreaSender({ frame, player, win, bottom, send }) {
+        let last = null;
+        function boxes() {
+            if (!player || !frame || !frame.getBoundingClientRect) return [];
+            const f = frame.getBoundingClientRect();
+            const out = [];
+            for (const [kind, selector] of [['sound', '.unmute-overlay .unmute-pill, .muted-hint'], ['pip', '.ov-pip:not(.is-tucked), .ov-pip.is-tucked .ov-pip-tab, .ov-player-pip']]) {
+                for (const el of player.querySelectorAll(selector)) {
+                    let hidden = false;
+                    for (let node = el; node && node !== player.parentElement; node = node.parentElement) {
+                        const css = win && win.getComputedStyle ? win.getComputedStyle(node) : null;
+                        if (node.hidden || (css && (css.display === 'none' || css.visibility === 'hidden' || css.visibility === 'collapse' || css.opacity === '0'))) { hidden = true; break; }
+                    }
+                    if (hidden) continue;
+                    const r = el.getBoundingClientRect();
+                    const l = Math.max(r.left, f.left), t = Math.max(r.top, f.top);
+                    const right = Math.min(r.right, f.right), down = Math.min(r.bottom, f.bottom);
+                    if (!(right > l && down > t)) continue;
+                    const x = Math.floor(l - f.left), y = Math.floor(t - f.top);
+                    out.push({ kind, x, y, w: Math.ceil(right - f.left) - x, h: Math.ceil(down - f.top) - y });
+                }
+            }
+            return out;
+        }
+        return {
+            reset() { last = null; },
+            send() {
+                if (typeof bottom !== 'function' && !player) return;
+                const px = typeof bottom === 'function' ? Math.max(0, Math.round(Number(bottom()) || 0)) : 0;
+                const data = { type: 'ov-bot-safe', bottom: px, boxes: boxes() };
+                const key = JSON.stringify(data);
+                if (key === last) return;
+                last = key;
+                send(data);
+            },
+        };
+    }
+
+    // ── A stage game's keys under the picture (the owner, 12-31: "controllable keys … like arrow keys") ───────────────
+    // A game that takes keys (OpenVibe.Bot meta.input.keys) draws them at the frame's foot. On a phone held upright the
+    // picture is about 219 px high and the keys would cover it, so the page gives them a strip of their own under it:
+    // ov-bot-keys { keys, height } from the frame (height: what its keys need; KEYS_ROOM when it says none). The answer
+    // is kept per robot, so the next visit holds the strip before the frame has loaded; a game without keys forgets it.
+    const KEYS_KEY = 'ov:live:bot-keys';
+    const KEYS_ROOM = 190, KEYS_MIN = 120, KEYS_MAX = 320;
+    const KEYS_KEEP_MS = 14 * 24 * 60 * 60 * 1000;
+    /** ov-bot-keys → the strip's height in px, 0 for none. */
+    function keysRoom(d) {
+        if (!d || d.keys !== true) return 0;
+        const h = Number(d.height);
+        return Number.isFinite(h) && h > 0 ? Math.max(KEYS_MIN, Math.min(KEYS_MAX, Math.round(h))) : KEYS_ROOM;
+    }
+    function readKeys(win, robotId, now = Date.now()) {
+        try {
+            const s = win && win.localStorage;
+            if (!s || typeof robotId !== 'string' || !robotId) return 0;
+            const v = JSON.parse(s.getItem(`${KEYS_KEY}:${robotId}`) || 'null');
+            return v && now - Number(v.at) < KEYS_KEEP_MS ? keysRoom({ keys: true, height: v.h }) : 0;
+        } catch { return 0; }
+    }
+    function writeKeys(win, robotId, room, now = Date.now()) {
+        try {
+            const s = win && win.localStorage;
+            if (!s || typeof robotId !== 'string' || !robotId) return;
+            if (room > 0) s.setItem(`${KEYS_KEY}:${robotId}`, JSON.stringify({ h: room, at: now }));
+            else s.removeItem(`${KEYS_KEY}:${robotId}`);
+        } catch { /* storage off: this visit only */ }
+    }
+
+    function listen({ frame, botEmbed, requestTicket, onRefused = () => {}, onOpenPanel = () => {}, onFocusPlayer = () => {}, onSize = null, onStage = () => {}, onIdle = () => {}, onKeys = null, safeBottom = null, video = null, canvas = null, win = typeof window !== 'undefined' ? window : null }) {
         const src = embedSrc(botEmbed);
         if (!frame || !src || !win || typeof requestTicket !== 'function') return () => {};
         const origin = new URL(src).origin;
@@ -595,6 +671,8 @@
             }
             // The robot's stage has a game (OpenVibe.Bot public/stage-view.js, 12-03): it is played over the video.
             if (d.type === 'ov-bot-stage') { onStage({ game: d.game === true }); return; }
+            // Its game takes keys, and how high they stand: a phone gives them a strip under the picture.
+            if (d.type === 'ov-bot-keys') { if (typeof onKeys === 'function') onKeys(keysRoom(d)); return; }
             // The stage's chips faded while its player sits still (12-12, plan 10j): the page's own bar fades with them.
             if (d.type === 'ov-bot-idle') { onIdle(d.idle === true); return; }
             if (d.type === 'ov-bot-blur-controls') { onFocusPlayer(); return; }
@@ -658,17 +736,11 @@
         };
         // How much of the frame's foot the page's own controls cover (12-12, Maticus: a stage's join card sat under the
         // player's scrub bar): the stage keeps its sheets and chips above it. Sent with the shape, when it changes.
-        let safeSent = -1;
-        const sendSafe = () => {
-            if (typeof safeBottom !== 'function') return;
-            const px = Math.max(0, Math.round(Number(safeBottom()) || 0));
-            if (px === safeSent) return;
-            safeSent = px;
-            reply({ type: 'ov-bot-safe', bottom: px });
-        };
-        const shapeLoad = () => { shapeSent = ''; safeSent = -1; sendShape(); sendSafe(); };
+        const safeArea = safeAreaSender({ frame, player: frame.closest ? frame.closest('#video-container') : null, win, bottom: safeBottom, send: reply });
+        const sendSafe = () => safeArea.send();
+        const shapeLoad = () => { shapeSent = ''; safeArea.reset(); sendShape(); sendSafe(); };
         if ((video || safeBottom) && typeof frame.addEventListener === 'function') frame.addEventListener('load', shapeLoad);
-        const shapeTimer = (video || safeBottom) && typeof win.setInterval === 'function' ? win.setInterval(() => { sendShape(); sendSafe(); }, 2000) : 0;   // a new <video> after a reconnect; the bar's height
+        const shapeTimer = (video || safeBottom) && typeof win.setInterval === 'function' ? win.setInterval(() => { sendShape(); sendSafe(); }, 2000) : 0;   // a new element or a moved control
         if (video) sendShape();
         sendSafe();
         // A new size of the window moves the drawn picture: say it again at once (the interval is the fallback).
@@ -692,5 +764,5 @@
         };
     }
 
-    return { createAvailability, watchStatus, OFFLINE_GRACE_MS, drawnRect, shownPicture, iframeAttrs, mount, listen, embedSrc, choiceKey, validView, defaultMode, effectiveMode, readChoice, writeChoice, clipPathFor, applyClip, setMode, notifyActivity, VIEW_MODES, PANEL_MODES, THEME_TOKENS, MIN_HEIGHT, MAX_HEIGHT };
+    return { keysRoom, readKeys, writeKeys, KEYS_ROOM, createAvailability, watchStatus, OFFLINE_GRACE_MS, drawnRect, shownPicture, safeAreaSender, iframeAttrs, mount, listen, embedSrc, choiceKey, validView, defaultMode, effectiveMode, readChoice, writeChoice, clipPathFor, applyClip, setMode, notifyActivity, VIEW_MODES, PANEL_MODES, THEME_TOKENS, MIN_HEIGHT, MAX_HEIGHT };
 });

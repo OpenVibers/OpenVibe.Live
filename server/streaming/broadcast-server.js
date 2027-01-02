@@ -46,6 +46,7 @@ const SFU_SEND_DOWN_TELL_MS = 2000;
 const SFU_SEND_DOWN_CLOSE_MS = 30000;
 const { turnEntries } = require('../net/turn');
 const whipHandler = require('./whip-handler');
+const agentViewers = require('../agent-streams/viewers');
 const viewerHealth = require('./viewer-health');
 // M30 step 3: the server caption engine's sessions (created lazily, nothing at load beyond this).
 const { createCaptionSessions, sanitizeCue, makeCueRateLimiter } = require('../ai/caption-sessions');
@@ -265,6 +266,11 @@ class BroadcastServer extends EventEmitter {
             }
         });
 
+        // A player held over a restart that never came back (or whose transport died meanwhile) leaves the count; one whose
+        // ICE or DTLS drops (or comes back), or whose consumer closes, while it is held is counted again at once.
+        webrtcSFU.on('held-released', (e) => this._onHeldCountChanged(e));
+        webrtcSFU.on('held-changed', (e) => this._onHeldCountChanged(e));
+
         // When a WHIP producer is removed (ICE timeout / DELETE), notify active SFU viewers
         // so they learn the source is gone and can wait cleanly instead of showing frozen video.
         webrtcSFU.on('producer-removed', ({ roomId, kind }) => {
@@ -430,6 +436,8 @@ class BroadcastServer extends EventEmitter {
         // RTC port range and locked out real viewers and ingest.
         const ip = String(req.headers['cf-connecting-ip'] || (req.socket && req.socket.remoteAddress) || '');
         let agentStream = null;
+        let agentSeen = 0;
+        let agentAdmission = null;
         if (role === 'viewer') {
             let stream = null;
             try { stream = await db.getStreamById(streamId); } catch { stream = null; }
@@ -441,21 +449,30 @@ class BroadcastServer extends EventEmitter {
             // in, or the holder of an unlisted link's secret (all of whom the page exchanged for a view ticket). The
             // route already refuses to hand out the live session id to anybody else; this is the second check, on the
             // socket itself, so a page that forgets its ticket still shows nothing.
+            // Read before the row: a change of who may watch from here on is seen below (agent-streams/viewers.js).
+            agentSeen = stream.managed_stream_id ? agentViewers.generation(stream.managed_stream_id) : 0;
             agentStream = await agentRowForStream(stream);
-            if (agentStream && agentStream.visibility !== 'public') {
+            if (agentStream) {
                 const isOwner = !!(user && Number(user.id) === Number(agentStream.user_id));
-                let ticketed = false;
-                if (!isOwner) {
-                    const vt = url.searchParams.get('vt');
-                    if (vt) {
-                        try { ticketed = !!await require('../agent-streams/tickets').findViewById(vt, agentStream.managed_stream_id); } catch { ticketed = false; }
-                    }
+                // A public stream needs no ticket, but one presented is read: it says the viewer came in as the owner (their
+                // embed) and so stays when the stream is made private.
+                let ticket = null;
+                const vt = isOwner ? '' : url.searchParams.get('vt');
+                if (vt) {
+                    try {
+                        const tickets = require('../agent-streams/tickets');
+                        ticket = await tickets.findViewById(vt, agentStream.managed_stream_id);
+                        // A share's ticket only while the share still lets its person in (tickets.shareLetsIn).
+                        if (ticket && !await tickets.shareLetsIn(agentStream, ticket)) ticket = null;
+                    } catch { ticket = null; }
                 }
-                if (!isOwner && !ticketed) {
+                if (!isOwner && agentStream.visibility !== 'public' && !ticket) {
                     console.warn(`[Broadcast] Viewer refused for agent stream ${agentStream.public_id}: no view ticket`);
                     ws.close(4003, 'View ticket required');
                     return;
                 }
+                // How it came in: a rotated link, a switch to private or a share taken back closes it (closeAgentViewers).
+                agentAdmission = agentViewers.admission(agentStream, { user, ticket });
             }
             // Any other stream's picture asks what every read of a stream by its number asks (stream-gate.js): a named
             // unlisted slot's joins with its name (&slot=, which the player and the PIP add), and a session kept unlisted
@@ -489,9 +506,17 @@ class BroadcastServer extends EventEmitter {
             return;
         }
 
+        // Who may watch this agent stream changed while it was checked: its ticket may be one that change ended. Refused,
+        // and the player asks again with what it has now.
+        if (agentStream && agentViewers.moved(agentStream.managed_stream_id, agentSeen, agentAdmission)) {
+            ws.close(4003, 'View ticket required');
+            return;
+        }
+
         const peerId = `peer-${this.nextPeerId++}`;
 
         const clientInfo = { user, streamId, role, peerId, ip, ws, page, browser: viewerHealth.socketBrowser(req.headers['user-agent']) };
+        if (agentStream) clientInfo.agent = { managedStreamId: Number(agentStream.managed_stream_id), admission: agentAdmission };
         this.clients.set(ws, clientInfo);
 
         // Set up room
@@ -568,7 +593,7 @@ class BroadcastServer extends EventEmitter {
         }
 
         // The welcome and the separate count (used by older players) must agree.
-        const viewerCount = this._watchingViewers(room);
+        const viewerCount = this._watchingViewers(room, streamId);
         this.safeSend(ws, {
             type: 'welcome',
             peerId,
@@ -629,6 +654,22 @@ class BroadcastServer extends EventEmitter {
             return 'duel';
         }
         return !!page && !take ? 'elsewhere' : false;
+    }
+
+    /**
+     * The viewer sockets of this agent stream that `keep(admission)` does not keep are closed (4003) and their picture
+     * stops now, not after the close handshake (agent-streams/viewers.js). Returns how many.
+     */
+    closeAgentViewers(managedStreamId, keep) {
+        let closed = 0;
+        for (const [ws, info] of [...this.clients]) {
+            if (!info || info.role !== 'viewer' || !info.agent || info.agent.managedStreamId !== Number(managedStreamId)) continue;
+            if (keep(info.agent.admission)) continue;
+            closed++;
+            try { ws.close(4003, 'View ticket required'); } catch { /* gone */ }
+            this.handleDisconnect(ws);
+        }
+        return closed;
     }
 
     /** M30 step 4: one caption cue to every viewer socket of a stream. */
@@ -1005,10 +1046,9 @@ class BroadcastServer extends EventEmitter {
                                 console.warn(`[Broadcast] Failed to finalize VOD for stale stream ${client.streamId}:`, err.message);
                             });
                             // Everything that forwards this stream elsewhere must stop with it. This
-                            // path (tab closed, laptop lid shut) used to end only the room, so the
-                            // RobotStreamer passthrough and any ffmpeg restreams kept their
-                            // outbound connections open and the robot / platform stayed "live"
-                            // showing nothing.
+                            // path (tab closed, laptop lid shut) used to end only the room, so
+                            // ffmpeg restreams kept their outbound connections open and the
+                            // platform stayed "live" showing nothing.
                             this._stopForwarders(client.streamId);
                             webrtcSFU.closeRoom(`stream-${client.streamId}`);
                         } catch (err) {
@@ -1092,7 +1132,7 @@ class BroadcastServer extends EventEmitter {
             clearImmediate(room._viewerCountPending);
             room._viewerCountPending = null;
         }
-        const count = knownCount ?? this._watchingViewers(room);
+        const count = knownCount ?? this._watchingViewers(room, streamId);
         const msg = { type: 'viewer-count', count };
         if (room._lastViewerCount === count) {
             for (const missed of room._missedViewerCounts || []) {
@@ -1128,7 +1168,18 @@ class BroadcastServer extends EventEmitter {
 
     getViewerCount(streamId) {
         const room = this.rooms.get(streamId);
-        return room ? this._watchingViewers(room) : 0;
+        return room ? this._watchingViewers(room, streamId) : this._heldViewers(streamId);
+    }
+
+    /** A held player's watching changed (webrtc-sfu 'held-changed', 'held-released'): the room's count is sent again. */
+    _onHeldCountChanged({ roomId, role } = {}) {
+        const m = role === 'viewer' && /^stream-(\d+)$/.exec(String(roomId || ''));
+        if (m) this._queueViewerCount(Number(m[1]));
+    }
+
+    /** Players still watching over a media plane while Live restarts, whose pages have not taken their transports back yet. */
+    _heldViewers(streamId) {
+        try { return Number(webrtcSFU.heldViewers(`stream-${streamId}`)) || 0; } catch { return 0; }
     }
 
     /**
@@ -1139,14 +1190,18 @@ class BroadcastServer extends EventEmitter {
      * connected a transport look like four viewers for the 7 to 12 s they stayed (77 of 482 viewer set-ups in the week
      * to 2026-12-17).
      */
-    _watchingViewers(room) {
-        let n = 0;
+    _watchingViewers(room, streamId) {
+        let n = 0, onSfu = 0;
         for (const [, viewerWs] of room.viewers) {
             const client = this.clients.get(viewerWs);
             if (!client || !client._sfuViewerReadyAt) { n++; continue; }
-            if (this._sfuViewerWatching(client)) n++;
+            if (this._sfuViewerWatching(client)) { n++; onSfu++; }
         }
-        return n;
+        // After a restart on a media plane (docs/media-plane.md) the players held for their pages still watch: the count
+        // has them from the first moment, not 0 until each page is back. A page that joined but has not taken its
+        // transport back yet is one of them, so it is not counted twice: the larger of the sockets and held + watching.
+        const held = streamId == null ? 0 : this._heldViewers(streamId);
+        return held ? Math.max(n, held + onSfu) : n;
     }
 
     /**
@@ -2142,9 +2197,8 @@ class BroadcastServer extends EventEmitter {
         console.log(`[Broadcast] Notified pending viewers of SFU producers for stream ${streamId}`);
     }
 
-    /** Stop every outbound forwarder (RS passthrough, ffmpeg restreams, chat relays, AI bots) for a stream. */
+    /** Stop every outbound forwarder (ffmpeg restreams, chat relays, AI bots) for a stream. */
     _stopForwarders(streamId) {
-        try { require('../integrations/robotstreamer-service').stopForStream(streamId); } catch (err) { console.warn('[Broadcast] RS stop failed:', err.message); }
         try { require('./restream-manager').stopAllForStream(streamId); } catch (err) { console.warn('[Broadcast] restream stop failed:', err.message); }
         try { require('../integrations/chat-relay-service').stopForStream(streamId); } catch { /* non-critical */ }
         try { require('../integrations/ai-chatbot-service').stopForStream(streamId); } catch { /* non-critical */ }

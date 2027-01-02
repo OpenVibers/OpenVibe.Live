@@ -67,7 +67,7 @@ document.addEventListener('toggle', (e) => {
 }, true);
 
 /* The player's viewer count: the watched stream's viewers everywhere it goes out, added up, and a tap lists them
-   (viewer-places.js; owner, 2026-10-26: on a phone it left out Twitch, Kick, YouTube and RobotStreamer). The server's
+   (viewer-places.js; owner, 2026-10-26: on a phone it left out Twitch, Kick and YouTube). The server's
    places (GET /streams/channel, on load and every poll) give the platforms. OpenVibe's own count also comes live from
    the player's socket ('viewer-count', stream-player.js) and from chat ('user-count', chat.js): the larger one shows. */
 const _viewerCount = { streamId: null, places: [], socket: 0, chat: 0, aiCounted: true };
@@ -476,9 +476,8 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
                     // Ask 355: a recording in progress shows the stream's own picture (the recording has none until it
                     // ends), refreshed while it is on screen; its clock runs from the stream's start (_chRecWatch).
                     const pic = ls.thumbnail_url || v.thumbnail_url;
-                    const bg = typeof _liveBg === 'function' ? _liveBg(pic) : '';
                     liveVodHtml += `
-                        <a class="stream-card ch-rec-card is-live" data-stream-id="${esc(String(ls.id))}"${ovViewAttr('vod', v.id)}${typeof previewAttrs === 'function' ? previewAttrs(ls) : ''}${bg ? ` style="--live-bg:${esc(bg)}"` : ''} href="${videoHref('vod', v.id)}" onclick="return handleLinkClick(event, '${videoHref('vod', v.id)}')">
+                        <a class="stream-card ch-rec-card is-live" data-stream-id="${esc(String(ls.id))}"${ovViewAttr('vod', v.id)}${typeof previewAttrs === 'function' ? previewAttrs(ls) : ''} href="${videoHref('vod', v.id)}" onclick="return handleLinkClick(event, '${videoHref('vod', v.id)}')">
                             <div class="stream-card-thumb" data-ov-preview-box>
                                 ${thumbImg(pic, 'fa-video', v.title, ls.thumbnail_url ? null : `/api/thumbnails/generate/vod/${v.id}`)}
                                 ${audioChip(v)}
@@ -671,7 +670,8 @@ function _renderClipsTakenGrid(username, data) {
     const clips = data.clips || [];
     const oldCards = data.offset > 0 ? [...grid.children].filter((el) => !el.classList.contains('ch-rail-skeleton')) : [];
     const canManage = _channelCanManage(username);
-    _selSetContext(canManage, () => loadClipsTaken(username));
+    // A reload replaces the accumulated rail from page one, without dropping the chosen sort or filter.
+    _selSetContext(canManage, () => { _clipsTaken.page = 1; return loadClipsTaken(username); });
     if (!clips.length) {
         grid.innerHTML = '<p class="muted">No clips found for this filter.</p>';
         document.getElementById('ch-clips-pagination').style.display = 'none';
@@ -944,11 +944,18 @@ function _channelPasteCardHTML(p, canManage) {
     const thumb = (isShot && p.screenshot_url)
         ? `<div class="ch-paste-thumb"><img src="${esc(p.screenshot_url)}" alt="" loading="lazy"></div>`
         : `<div class="ch-paste-thumb ch-paste-thumb-icon"><i class="fa-solid ${isShot ? 'fa-image' : 'fa-code'}"></i></div>`;
-    return `<a class="ch-paste-card" href="${esc(pasteHref(p.slug))}" data-paste="${esc(p.slug)}"${pasteViewAttr(p)}>
+    const ref = pasteViewAttr(p);
+    const count = typeof p.views === 'number' ? p.views : typeof p.views === 'string' && /^\d+$/.test(p.views) ? Number(p.views) : null;
+    const known = Number.isSafeInteger(count) && count >= 0;
+    // The count place belongs to the card's existing Community ref. Keep a known number as the fallback before Shared
+    // draws it; an unknown number is empty, not zero. An unlinked card gets no count place for Shared to fill.
+    const countAttr = ref ? ` data-ov-view-count${known ? ` data-ov-views="${count}"` : ''}` : '';
+    const viewCount = (ref || known) ? `<span${countAttr}>${known ? `<i class="fa-solid fa-eye" aria-hidden="true"></i> ${count}` : ''}</span>` : '';
+    return `<a class="ch-paste-card" href="${esc(pasteHref(p.slug))}" data-paste="${esc(p.slug)}"${ref}>
         ${thumb}
         <div class="ch-paste-info">
             <div class="ch-paste-title">${esc(p.title || 'Untitled')} ${vis}</div>
-            <div class="ch-paste-meta muted"><span>${timeAgo(p.created_at)}</span> · <span><i class="fa-solid fa-eye"></i> ${p.views || 0}</span></div>
+            <div class="ch-paste-meta muted"><span>${timeAgo(p.created_at)}</span>${viewCount}</div>
             ${(typeof _cardAiHTML === 'function') ? _cardAiHTML(p.ai_summary) : ((p.ai_summary && p.ai_summary.trim()) ? `<div class="card-ai-overview"><i class="fa-solid fa-sparkles"></i> ${esc(p.ai_summary)}</div>` : '')}
         </div>
     </a>`;
@@ -1285,7 +1292,6 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
         _renderAboutRecent();
         const managedStreams = data.managed_streams || [];
         const liveStreams = streams.filter(s => s && s.is_live);
-        const rsRestream = data.rs_restream || {};
         const restreamLinks = data.restream_links || null;
         const externalViewers = data.external_viewers || null;
         // The player's buttons: the shared player's when the channel answer says so (LIVE_SHARED_PLAYER, stream-player.js)
@@ -1430,13 +1436,13 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
                 history.replaceState(null, '', _channelSlotAddress(username, msRef));
             }
 
-            loadLiveStreamTabs(username, targetStream.id, liveStreams, rsRestream);
+            loadLiveStreamTabs(username, targetStream.id, liveStreams);
 
             // Activate the selected stream
             activateChannelStream(targetStream);
 
             // Show cumulative viewers across all streams
-            updateCumulativeViewers(liveStreams, rsRestream, restreamLinks, externalViewers);
+            updateCumulativeViewers(liveStreams, restreamLinks, externalViewers);
         } else {
             // ── OFFLINE STATE ──
             // The stream that just ended leaves nothing running, as navigating away already does: its player kept
@@ -1868,10 +1874,10 @@ document.addEventListener('ov-live:dvr-ready', () => updateShareButton(currentSt
 /**
  * Load tabs for the current channel's live streams.
  * Shows tabs when the channel has multiple concurrent streams.
- * Each tab shows: number badge, live dot, title, protocol badge, RS icon, viewers, uptime.
+ * Each tab shows: number badge, live dot, title, viewers, uptime.
  * Supports keyboard navigation (arrow keys) between tabs.
  */
-function loadLiveStreamTabs(currentUsername, activeStreamId, channelStreams = [], rsRestream = {}) {
+function loadLiveStreamTabs(currentUsername, activeStreamId, channelStreams = []) {
     const tabsContainer = document.getElementById('live-stream-tabs');
     const tabsScroll = document.getElementById('live-tabs-scroll');
     const pageEl = document.getElementById('page-channel');
@@ -1890,7 +1896,7 @@ function loadLiveStreamTabs(currentUsername, activeStreamId, channelStreams = []
     tabsContainer.style.display = '';
     if (pageEl) pageEl.classList.add('has-live-tabs');
 
-    // Per-slot count includes external (Twitch/Kick/RS) viewers when the server
+    // Per-slot count includes external (Twitch/Kick/YouTube) viewers when the server
     // provides it; the summary sums those so tabs + total agree.
     const tabViewers = (s) => (s.total_viewer_count != null ? s.total_viewer_count : (s.viewer_count || 0) + (Number(s.ai_viewer_count) || 0));
     const tabAi = (s) => Math.max(0, Number(s.ai_viewer_count) || 0);
@@ -1905,11 +1911,8 @@ function loadLiveStreamTabs(currentUsername, activeStreamId, channelStreams = []
         // counted AI viewers) rides on the tab so a chat update does not drop it.
         const rest = Math.max(0, Number(viewers) - (Number(s.viewer_counts?.native ?? s.viewer_count) || 0));
         const uptime = formatUptime(s.started_at);
-        const hasRs = !!rsRestream[s.id];
         const uptimeTag = uptime ? `<span class="live-tab-uptime"><i class="fa-solid fa-clock"></i> ${uptime}</span>` : '';
         const sep = idx > 0 ? '<span class="live-tab-separator" aria-hidden="true"></span>' : '';
-        // RS icon only (the WEBRTC/RTMP protocol tag lives in the player's stats overlay now)
-        const badgeSpan = hasRs ? `<span class="live-tab-badges"><i class="fa-solid fa-robot" style="color:#4fc3f7;font-size:0.62rem" title="RobotStreamer"></i></span>` : '';
         return `${sep}<button class="live-tab ${isActive ? 'active' : ''}"
                     onclick="switchToLiveStream('${esc(currentUsername)}', ${s.id}, this)"
                     data-stream-id="${s.id}" data-username="${esc(currentUsername)}" data-rest="${rest}"
@@ -1917,7 +1920,6 @@ function loadLiveStreamTabs(currentUsername, activeStreamId, channelStreams = []
                     title="${esc(title)} — ${viewers} viewer${viewers !== 1 ? 's' : ''}${ai > 0 ? ` · ${ai} AI` : ''}${uptime ? ' — Live for ' + uptime : ''}">
             <span class="live-tab-dot"></span>
             <span class="live-tab-title">${esc(title)}</span>
-            ${badgeSpan}
             <span class="live-tab-viewers"><i class="fa-solid fa-user-group"></i> <span class="live-tab-n">${viewers}</span>${ai > 0 ? ` <small class="live-tab-ai">· ${ai} AI</small>` : ''}</span>
             ${uptimeTag}
         </button>`;
@@ -1962,7 +1964,7 @@ function setupTabKeyboardNav(container, username) {
 
 /**
  * Update cumulative viewer display below the video player.
- * Shows total viewers across all streams + external platforms, RS restream indicator, and share button.
+ * Shows total viewers across all streams + external platforms, and share button.
  */
 // ── Weather Widget ───────────────────────────────────────────
 const WMO_WEATHER = {
@@ -2161,7 +2163,7 @@ function switchWeatherTab(btn, panel) {
     });
 }
 
-function updateCumulativeViewers(liveStreams, rsRestream = {}, restreamLinks = null, externalViewers = null) {
+function updateCumulativeViewers(liveStreams, restreamLinks = null, externalViewers = null) {
     // Cache stream-id → slot title so the floating chat widget can label each message
     // with which stream slot it came from.
     window._fcwStreamLabels = window._fcwStreamLabels || {};
@@ -2172,14 +2174,13 @@ function updateCumulativeViewers(liveStreams, rsRestream = {}, restreamLinks = n
     const el = document.getElementById('ch-cumulative-viewers');
     if (!el) return;
 
-    const hasRs = Object.keys(rsRestream).length > 0;
     const hasRestream = restreamLinks?.length > 0;
     const hasExternal = externalViewers && externalViewers.total > 0;
     const hasMultiStream = liveStreams.length > 1;
     // Whether live tabs are already showing multi-stream summary
     const tabsVisible = document.getElementById('live-stream-tabs')?.style.display !== 'none';
 
-    if (liveStreams.length < 1 && !hasRs && !hasRestream && !hasExternal) {
+    if (liveStreams.length < 1 && !hasRestream && !hasExternal) {
         el.style.display = 'none';
         return;
     }
@@ -2208,24 +2209,11 @@ function updateCumulativeViewers(liveStreams, rsRestream = {}, restreamLinks = n
     }
 
     // OpenVibe.Live-native viewer badge — styled like the platform restream badges, in brand
-    // green, so it reads as "this is the count HERE" alongside the RS/Twitch/etc badges.
+    // green, so it reads as "this is the count HERE" alongside the Twitch/etc badges.
     if (liveStreams.length > 0) {
         const ovTotal = hsNative + hsAiCounted;
         const aiNote = hsAi <= 0 ? '' : hsAiCounted === hsAi ? ` · includes ${hsAi} AI viewer${hsAi === 1 ? '' : 's'}` : ` · ${hsAi} AI viewer${hsAi === 1 ? '' : 's'} not counted`;
         html += `<span class="ch-restream-badge" style="color:var(--accent)" title="Watching live on OpenVibe.Live${aiNote}${streamCount > 1 ? ` (across ${streamCount} streams)` : ''}"><span class="ov-mark" data-size="14" data-static="1"></span> OV <i class="fa-solid fa-user-group" style="font-size:0.75em"></i> ${ovTotal}${hsAi > 0 ? ` <small class="ch-ai-count">· ${hsAi} AI</small>` : ''}</span>`;
-    }
-
-    // RS restream badge — reflect the WATCHED slot's robot only (not the first slot's).
-    const rsWatched = (watched && rsRestream[watched.id] && rsRestream[watched.id].active) ? rsRestream[watched.id] : null;
-    if (rsWatched) {
-        const rsViewers = rsWatched.viewer_count || 0;
-        const viewerStr = rsViewers > 0 ? ` · <i class="fa-solid fa-user-group" style="font-size:0.75em"></i> ${rsViewers}` : '';
-        if (rsWatched.robot_id) {
-            const rsUrl = `https://robotstreamer.com/robot/${esc(rsWatched.robot_id)}`;
-            html += `<a href="${rsUrl}" target="_blank" rel="noopener" class="ch-rs-badge" title="Also live on RobotStreamer${rsWatched.robot_name ? ': ' + esc(rsWatched.robot_name) : ''}${rsViewers ? ' (' + rsViewers + ' viewers)' : ''}"><i class="fa-solid fa-robot"></i> RS${viewerStr}</a>`;
-        } else {
-            html += `<span class="ch-rs-badge" title="Also live on RobotStreamer"><i class="fa-solid fa-robot"></i> RS${viewerStr}</span>`;
-        }
     }
 
     // Restream platform link badges (Twitch/Kick/YouTube) — only for the WATCHED slot,
@@ -2314,9 +2302,9 @@ function switchToLiveStream(username, streamId, btn) {
             rememberLastStream(username, streamId);
             // Update cumulative viewers with fresh data
             const liveStreams = streams.filter(s => s && s.is_live);
-            updateCumulativeViewers(liveStreams, data.rs_restream || {}, data.restream_links || null, data.external_viewers || null);
+            updateCumulativeViewers(liveStreams, data.restream_links || null, data.external_viewers || null);
             // Refresh tabs with latest viewer counts
-            loadLiveStreamTabs(username, streamId, liveStreams, data.rs_restream || {});
+            loadLiveStreamTabs(username, streamId, liveStreams);
         } else {
             toast('Stream is no longer live', 'error');
         }
@@ -3630,8 +3618,10 @@ function _applyBotEmbed(botEmbed, username) {
     _applyBotEmbed.setBar = setBar;
     function mountIn(container, mode, toggleSection) {
         stopFrame();
+        const before = container && container.firstChild;
         // The full panel without its activity feed: that has its own tab now (12-05).
         const frame = BotEmbed.mount(container, botEmbed, { mode: mode === 'panel' ? 'panel-tabbed' : mode, toggleSection });
+        if (frame && frame !== before) keysFresh();
         if (frame && typeof BotEmbed.listen === 'function') {
             _botEmbedStop = BotEmbed.listen({
                 frame, botEmbed,
@@ -3667,6 +3657,7 @@ function _applyBotEmbed(botEmbed, username) {
                     const v = document.getElementById('video-container');
                     if (v && v.classList) v.classList.toggle('is-stage-idle', !!on && _applyBotEmbed.mode === 'overlay');
                 },
+                onKeys: (room) => { if (_applyBotEmbed.robotNow === robotId) setKeys(room); },
                 onStage: (d) => {
                     // A game is drawn to the video's bottom edge: the layer reaches it, under the player's bar.
                     if (slot && d && d.game && slot.classList) slot.classList.add('is-stage-game');
@@ -3734,6 +3725,7 @@ function _applyBotEmbed(botEmbed, username) {
         // The controls over the picture: the sound's tap layer lets presses through to them (channel.css).
         pageEl.classList.toggle('ch-bot-overlay', mode === 'overlay' || mode === 'controllers');   // Controllers keeps them on the video
         pageEl.classList.toggle('ch-bot-chat', underVideo && !robotPane);
+        keysPlace();
         if (tabs && tabs.querySelectorAll) {
             for (const b of tabs.querySelectorAll('[data-bot-tab]')) {
                 const open = b.dataset.botTab === 'activity' ? activityPane : b.dataset.botTab === 'robot' ? robotPane : !robotPane && !activityPane;
@@ -3743,6 +3735,47 @@ function _applyBotEmbed(botEmbed, username) {
             }
             moveInk();
         }
+    }
+    // A stage game's keys (12-31): on a phone held upright they get a strip of their own under the picture, with the
+    // frame over it (channel.css .ch-bot-keys), as high as the frame says (bot-embed.js keysRoom), and only while the
+    // controls are on the video. What it said is kept per robot, so the next visit holds the strip before the frame
+    // loads; a kept strip a new frame does not confirm within 15 s goes (keysFresh). A robot without such a game changes nothing.
+    function keysPlace() {
+        if (!pageEl || !pageEl.classList) return;
+        const room = robotId && _applyBotEmbed.keysFor === robotId ? _applyBotEmbed.keys : 0;
+        const on = room > 0 && pageEl.classList.contains('ch-bot-overlay');
+        pageEl.classList.toggle('ch-bot-keys', on);
+        if (!pageEl.style || typeof pageEl.style.setProperty !== 'function') return;
+        if (on) pageEl.style.setProperty('--ch-bot-keys-h', `${room}px`); else pageEl.style.removeProperty('--ch-bot-keys-h');
+    }
+    // A new frame (a robot's first, or the same robot's again after Hidden, a move to the panel or a new stage) says
+    // its keys anew: until it does, the strip held is only kept, and goes if that frame does not confirm it within 15 s.
+    // The same frame kept by a redraw (BotEmbed.mount keeps one with the same address) has said it already.
+    function keysFresh() {
+        if (!robotId || _applyBotEmbed.keysFor !== robotId) return;
+        _applyBotEmbed.keysSaid = false;
+        clearTimeout(_applyBotEmbed.keysWait);
+        _applyBotEmbed.keysWait = _applyBotEmbed.keys ? setTimeout(() => setKeys(0), 15000) : null;
+    }
+    function setKeys(room) {
+        if (!robotId || _applyBotEmbed.keysFor !== robotId) return;
+        clearTimeout(_applyBotEmbed.keysWait);
+        // The frame says it again on every load of its stage: the same answer, once this visit has kept it, writes
+        // nothing (localStorage is synchronous). The first answer of each new frame is written even when it is the kept
+        // one, so a game that still takes keys is not forgotten after two weeks.
+        if (room === _applyBotEmbed.keys && _applyBotEmbed.keysSaid) return;
+        _applyBotEmbed.keysSaid = true;
+        if (BotEmbed.writeKeys) BotEmbed.writeKeys(window, robotId, room);
+        if (room === _applyBotEmbed.keys) return;
+        _applyBotEmbed.keys = room;
+        keysPlace();
+    }
+    // The keys give way to the keyboard: while chat's box (or any field) has the focus, the strip folds (channel.css).
+    if (pageEl && typeof pageEl.addEventListener === 'function' && pageEl.dataset && pageEl.dataset.botTyping !== '1') {
+        pageEl.dataset.botTyping = '1';
+        const FIELD = 'textarea, [contenteditable="true"], [contenteditable=""], input:not([type="range"], [type="checkbox"], [type="radio"], [type="button"], [type="submit"])';
+        pageEl.addEventListener('focusin', (e) => pageEl.classList.toggle('ch-bot-typing', !!(e.target && e.target.matches && e.target.matches(FIELD))));
+        pageEl.addEventListener('focusout', () => pageEl.classList.remove('ch-bot-typing'));
     }
     // The open tab's pill slides to it (12-05). One implementation on every site (plan 5.2): Shared's OVTabs.ink
     // (ov-tabs.js) draws and moves it, watching aria-selected and the bar's size itself; this attaches it once. Without
@@ -3813,6 +3846,13 @@ function _applyBotEmbed(botEmbed, username) {
     }
     function render() {
         if (typeof BotEmbed === 'undefined') return;
+        if (_applyBotEmbed.keysFor !== robotId) {
+            _applyBotEmbed.keysFor = robotId;
+            _applyBotEmbed.keysSaid = false;
+            clearTimeout(_applyBotEmbed.keysWait);
+            _applyBotEmbed.keysWait = null;
+            _applyBotEmbed.keys = robotId && BotEmbed.readKeys ? BotEmbed.readKeys(window, robotId) : 0;
+        }
         const stored = BotEmbed.readChoice(window, username, robotId);
         let mode = BotEmbed.effectiveMode(botEmbed, stored, { phone: !!(phoneMq && phoneMq.matches) });
         // A robot whose stage has a game (Shrimp Quest, 12-03) is played over the video: that is where it starts for a
@@ -5340,7 +5380,7 @@ function startStreamStatusPoll(stream) {
             // Check if current stream is still live
             const current = liveStreams.find(s => s.id === currentStreamId);
             if (current) _renderChStreamAi(current.ai_overview, current.ai_overview_short);
-            const rsRestream = data.rs_restream || {};
+            if (current && data.raids && data.raids[current.id] && typeof raidWatch === 'function') raidWatch(current.id);   // LIVE_RAID: loads its bar
             const restreamLinks = data.restream_links || null;
             const extViewers = data.external_viewers || null;
             if (!current && liveStreams.length > 0) {
@@ -5349,9 +5389,9 @@ function startStreamStatusPoll(stream) {
                     (s.viewer_count || 0) > (b.viewer_count || 0) ? s : b
                 , liveStreams[0]);
                 const bestTitle = best.title || 'another stream';
-                loadLiveStreamTabs(username, best.id, liveStreams, rsRestream);
+                loadLiveStreamTabs(username, best.id, liveStreams);
                 activateChannelStream(best);
-                updateCumulativeViewers(liveStreams, rsRestream, restreamLinks, extViewers);
+                updateCumulativeViewers(liveStreams, restreamLinks, extViewers);
                 rememberLastStream(username, best.id);
                 const bestMsRef = best.managed_stream_slug || best.managed_stream_id || null;
                 history.replaceState(null, '', _channelSlotAddress(username, bestMsRef));
@@ -5361,7 +5401,7 @@ function startStreamStatusPoll(stream) {
 
             // Update tabs with fresh viewer counts and uptime
             if (liveStreams.length > 1) {
-                loadLiveStreamTabs(username, currentStreamId, liveStreams, rsRestream);
+                loadLiveStreamTabs(username, currentStreamId, liveStreams);
             } else {
                 // Single stream — ensure tabs are hidden
                 const tabsC = document.getElementById('live-stream-tabs');
@@ -5371,7 +5411,7 @@ function startStreamStatusPoll(stream) {
             }
 
             // Update cumulative viewers
-            updateCumulativeViewers(liveStreams, rsRestream, restreamLinks, extViewers);
+            updateCumulativeViewers(liveStreams, restreamLinks, extViewers);
         } catch { /* silent — network error, retry next interval */ }
     };
 

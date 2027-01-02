@@ -259,6 +259,10 @@
             // not the move rather than a broken player.
             console.warn('[PiP] openvibe-shared/ov-float.js is not loaded');
             o.geom = o.geom || defaultsOf(o.pip);
+            // Size containment makes an unsized absolute box shrink to nothing. Keep this static
+            // picture at the player's lower corner, within even a smaller player.
+            const width = clamp(o.geom.w, MIN_W, MAX_W, 0.25) * 100;
+            Object.assign(el.style, { width: `min(100%, max(${MIN_PX}px, ${width}%))`, maxHeight: '100%', right: '0', bottom: '0' });
             container.appendChild(el);
         }
         wireMuteKey(o);
@@ -632,6 +636,40 @@
 
     /* ── the list ─────────────────────────────────────────────── */
 
+    // Without OVFloat the size container needs an explicit width and nobody can drag a covered picture out.
+    // Try the streamer's places first. Up to three sources fit in separate corners even on a small player.
+    function placeStatic(h) {
+        const boxes = [...h.overlays.values()].filter(o => !o.float);
+        if (!boxes.length) return;
+        if (!h.staticResize && typeof ResizeObserver !== 'undefined') {
+            h.staticResize = new ResizeObserver(() => { if (host === h) placeStatic(h); });
+            h.staticResize.observe(h.container);
+        }
+        const W = h.container.clientWidth, H = h.container.clientHeight;
+        if (!W || !H) return;
+        const limit = Math.min(W, H * BASE) / (boxes.length > 1 ? 2 : 1);
+        const placed = [];
+        for (const o of boxes) {
+            const d = o.geom;
+            const w = Math.min(Math.max(MIN_PX, W * d.w), limit);
+            const height = w / BASE, right = W - w, bottom = H - height;
+            const x = Math.min(W * d.x, right), y = Math.min(H * d.y, bottom);
+            const free = ([l, t]) => placed.every(b => l >= b.x + b.w || l + w <= b.x || t >= b.y + b.h || t + height <= b.y);
+            const distance = ([l, t]) => Math.hypot(l - x, t - y);
+            const corners = [[0, 0], [right, 0], [0, bottom], [right, bottom]];
+            const spot = free([x, y]) ? [x, y] : corners.sort((a, b) => distance(a) - distance(b)).find(free);
+            placed.push({ el: o.el, w, h: height, x: spot?.[0], y: spot?.[1] });
+        }
+        // A large centred picture can straddle all four corners. Only then move the earlier boxes too.
+        const grid = placed.some(b => b.x == null);
+        placed.forEach((b, i) => {
+            const x = grid ? (i % 2 ? W - b.w : 0) : b.x;
+            const y = grid ? (i === 2 ? H - b.h : 0) : b.y;
+            // build() painted the lower corner first (right/bottom); this place replaces it, not over-constrains it.
+            Object.assign(b.el.style, { boxSizing: 'border-box', width: `${b.w}px`, left: `${x}px`, top: `${y}px`, right: 'auto', bottom: 'auto' });
+        });
+    }
+
     /** Draw the live PIPs of `pips` and drop the rest; a PIP whose source restarted (a new stream) reconnects in place. */
     function sync(pips) {
         if (!host) return;
@@ -663,6 +701,7 @@
                 cur.pip = pip;
                 paintTitle(cur);
                 const nd = defaultsOf(pip);
+                if (!cur.float) Object.assign(cur.geom, { x: nd.x, y: nd.y, w: nd.w });
                 if (cur.float && !(cur.geom && cur.geom.at)) {
                     cur.float.set({ x: nd.x, y: nd.y, w: nd.w, mode: nd.mode, tuck: nd.tuck });
                     cur.geom = cur.float.geom();
@@ -688,6 +727,7 @@
             watchFrames(o);
             connect(o);
         });
+        placeStatic(host);
     }
 
     /** The label on an existing box (and its tooltip) after the streamer's list changed under it (M7-PIP). */
@@ -814,6 +854,7 @@
         gen++;
         if (!host) return;
         clearInterval(host.timer);
+        host.staticResize?.disconnect();
         clearTimeout(host.pollTimer);
         document.removeEventListener('visibilitychange', host.onVis);
         window.removeEventListener('openvibe:stream-live', host.onPush);
