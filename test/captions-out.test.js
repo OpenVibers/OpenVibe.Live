@@ -137,6 +137,47 @@ const cue = (text, t0, t1, extra = {}) => ({ text, final: true, engine: 'server'
         await r.tick(out.BATCH_MS);                                   // flushes 9,999 ms after the miss
         assert.deepStrictEqual(r.sent.map((x) => [x.sessionId, x.lines.map((l) => l.text)]), [['ses_d', ['refreshed']], ['ses_d', ['just after']]],
             'the lines after the session attached are sent, the one before it is not');
+        // attach-during-lookup: the first batch's lookup finds no session but is still waiting (here on the channel's
+        // language) when the feed attaches and a line is said. The miss drops only the line that waited for it; the one
+        // said during the lookup goes to the session at the next batch.
+        {
+            let release = null;
+            let hold = true;
+            attached = null;
+            r = rig({ session: () => attached });
+            r.hooks.languageOf = () => (hold ? new Promise((res) => { release = () => res('fr'); }) : 'fr');
+            out.take(27, cue('before feed', 0, 1000), { owner: 29 });
+            await r.tick(out.BATCH_MS);                                // the flush: no session, the lookup still waits
+            assert.ok(release, 'the lookup is waiting');
+            attached = 'ses_a';
+            r.t += 60;
+            out.take(27, cue('after feed', 1000, 1060), { owner: 29 });
+            hold = false;
+            release();
+            await r.tick(0);
+            assert.deepStrictEqual(r.sent, [], 'the miss sends nothing');
+            await r.tick(out.BATCH_MS);
+            assert.deepStrictEqual(r.sent.map((x) => [x.sessionId, x.lines.map((l) => [l.text, l.lang])]), [['ses_a', [['after feed', 'fr']]]],
+                'the line said during the lookup goes, the one before the feed does not');
+            out.take(27, cue('refreshed', 2000, 3000), { owner: 29 });
+            await r.tick(out.BATCH_MS);
+            assert.deepStrictEqual(r.sent.map((x) => x.lines.map((l) => l.text)), [['after feed'], ['refreshed']], 'and the next line follows');
+
+            // The same, but the feed never attaches: nothing is ever sent.
+            release = null;
+            hold = true;
+            r = rig({ session: null });
+            r.hooks.languageOf = () => (hold ? new Promise((res) => { release = () => res('fr'); }) : 'fr');
+            out.take(28, cue('before feed', 0, 1000), { owner: 30 });
+            await r.tick(out.BATCH_MS);
+            r.t += 60;
+            out.take(28, cue('after feed', 1000, 1060), { owner: 30 });
+            hold = false;
+            release();
+            for (let i = 0; i < 4; i++) await r.tick(out.BATCH_MS);
+            assert.deepStrictEqual(r.sent, [], 'never attached: nothing sent');
+            assert.strictEqual(out._streams.get('28').waiting.length, 0, 'and nothing left waiting');
+        }
         // And a stream that never gets a session still sends nothing, however often it is looked up.
         r = rig({ session: null });
         for (let i = 0; i < 5; i++) { out.take(18, cue(`alone ${i}`, i * 1000, i * 1000 + 500), { owner: 20 }); await r.tick(out.BATCH_MS); }

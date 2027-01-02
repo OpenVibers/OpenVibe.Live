@@ -101,7 +101,8 @@ function schedule(id, s, ms) {
 /** The session, the person's subject and the channel's language for a stream, looked up at most every LOOKUP_MS and
  *  again after a failure; a new broadcaster (take) or captions off (stop) start from nothing. A miss (no session or no
  *  subject yet) is not kept: the session is often found a moment after the first line (the feed attaches after the
- *  captions start), and the lines said after that must go (the ones that waited for the miss are dropped). */
+ *  captions start), and the lines said after that must go, those said while the lookup waits too (only the lines that
+ *  waited for the miss are dropped: flush takes them off the queue before looking up). */
 async function lookup(id, s) {
     if (s.looked && now() - s.looked.at < LOOKUP_MS) return s.looked;
     const [sessionId, subject, lang] = await Promise.all([
@@ -125,10 +126,18 @@ async function flush(id, s) {
     if (!enabled()) { s.waiting = []; return; }             // switched off meanwhile
     s.busy = true;
     try {
+        // What waits leaves the queue before the lookup: a miss drops only those lines, and the ones said during the
+        // lookup (the feed may attach meanwhile) wait for their own batch.
+        const taken = s.waiting;
+        s.waiting = [];
         const { sessionId, subject, lang } = await lookup(id, s);
         if (streams.get(id) !== s) return;
-        if (!sessionId || !subject) { s.waiting = []; return; }   // no OpenRestream session: nothing is sent
-        const batch = s.waiting.splice(0, BATCH_MAX).map((l) => ({ at: l.at, text: l.text, lang: l.lang || lang })).filter((l) => l.lang);
+        if (!sessionId || !subject) return;                          // no OpenRestream session: nothing is sent
+        const batch = taken.splice(0, BATCH_MAX).map((l) => ({ at: l.at, text: l.text, lang: l.lang || lang })).filter((l) => l.lang);
+        if (taken.length) {                                          // the rest goes first in the next batch
+            s.waiting = taken.concat(s.waiting);
+            if (s.waiting.length > MAX_WAITING) s.waiting.splice(0, s.waiting.length - MAX_WAITING);
+        }
         if (!batch.length) return;
         try {
             const r = await put(sessionId, batch, subject);
