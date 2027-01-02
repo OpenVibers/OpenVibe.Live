@@ -456,8 +456,8 @@ OpenRestream's `docs/rtmp-door.md` (`OPENRE_RTMP_DOOR=on` there); Live's half is
   door, ends it there. With the places off there, a door stream is announced from Live as any OBS stream.
 - **Video Live cannot take.** `video` is what works from OBS to a viewer, and today that is H.264 only:
   node-media-server passes HEVC and AV1 on as FLV codec 12 and 13, flv.js (the player, and the picture under the shared
-  player's buttons) plays codec 7 only, and ffmpeg (the recorder's pull, the thumbnails) reads 12 and 13 as "unknown"
-  (`test/obs-refused.test.js` shows each with a real file). OpenRestream refuses any other video at the door and tells
+  player's buttons) plays codec 7 only, so every viewer would see nothing (the recorder's ffmpeg reads HEVC from version
+  8 on, not 6.1; `test/obs-refused.test.js` shows each with a real file). OpenRestream refuses any other video at the door and tells
   Live `POST /internal/openre/rtmp-door/refused { stream_ref, reason, video, words }` (the same token; `reason`
   `video_not_taken` or `no_picture`; `words` plain text of at most 400 characters, else 400; an unknown `stream_ref`
   404). Live's own RTMP server does the same without the door: the first video message of a publish decides, and HEVC,

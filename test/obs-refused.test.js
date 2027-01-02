@@ -3,7 +3,8 @@
 // When OBS sends a picture Live cannot take, the streamer reads why (server/streaming/obs-refused.js; OpenRestream
 // docs/rtmp-door.md "Video Live cannot take"). With Live's real RTMP server and real ffmpeg files:
 //   - what Live takes, end to end: node-media-server passes HEVC and AV1 on as FLV codec 12 and 13 (a bare server
-//     shows it), which ffmpeg (the recorder's pull, the thumbnails) cannot read and flv.js plays only codec 7; H.264
+//     shows it), and flv.js, every viewer's player, plays codec 7 only (ffmpeg 6.1 cannot read them either, ffmpeg 8 on
+//     the server reads HEVC: a recording nobody could watch live); H.264
 //     publishes on Live and its FLV decodes. So the rtmp-key answer says video ["avc"];
 //   - Live's own server refuses HEVC (a slot's key) and AV1 (the account key) at once: OBS's log has the words, no
 //     stream is left live, and the streamer's Go live, studio card and dashboard read the sentence;
@@ -163,10 +164,10 @@ function flv(port, key, ms = 2500) {
         bare.stop();
         assert.deepStrictEqual(passedOn.hevc.ids, [12], `HEVC is passed on as FLV codec 12: ${JSON.stringify(passedOn.hevc)}`);
         assert.deepStrictEqual(passedOn.av1.ids, [13], `AV1 is passed on as FLV codec 13: ${JSON.stringify(passedOn.av1)}`);
-        for (const codec of ['hevc', 'av1']) {
-            assert.ok(passedOn[codec].bytes > 1000 && !passedOn[codec].decodes && passedOn[codec].codec !== codec,
-                `the recorder's ffmpeg cannot read ${codec} as passed on: ${JSON.stringify(passedOn[codec])}`);
-        }
+        for (const codec of ['hevc', 'av1']) assert.ok(passedOn[codec].bytes > 1000, `${codec} went through: ${JSON.stringify(passedOn[codec])}`);
+        // What decides is the viewer's player, which stops at any video but codec 7 (above). Whether ffmpeg reads the others depends on
+        // its version (6.1 none, 8.0 HEVC), so that is said here and not required.
+        console.log(`  this ffmpeg reads what is passed on: HEVC ${passedOn.hevc.decodes ? 'yes' : 'no'}, AV1 ${passedOn.av1.decodes ? 'yes' : 'no'}`);
 
         // The key answer says so.
         const yes = await post('/internal/openre/rtmp-key', { key: KEY, address: '203.0.113.7' });

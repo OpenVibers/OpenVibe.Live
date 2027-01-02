@@ -8,8 +8,8 @@
  *
  * The video Live takes (TAKES, the rtmp-key answer's `video`, OpenRestream docs/rtmp-door.md) is what works from the
  * encoder to a viewer: node-media-server 2.7.4 passes HEVC and AV1 on as FLV codec 12 and 13, which flv.js 1.6.2 (the
- * player, and the shared player's picture) does not play and ffmpeg 6.1 (the recorder's pull from Media, the
- * thumbnails) reads as "unknown". Only H.264 is taken (test/obs-refused.test.js shows each with a real file).
+ * player, and the shared player's picture) does not play: every viewer would see nothing. (The recorder's ffmpeg reads
+ * HEVC from version 8 on, not 6.1.) Only H.264 is taken (test/obs-refused.test.js shows each with a real file).
  *
  *   note(ref, { reason, video, words? }, owner)  keep a refusal for a stream_ref (words: OpenRestream's, else Live's)
  *   refuse(key|entry, video)                      Live's own RTMP server: the same for video it cannot pass on
