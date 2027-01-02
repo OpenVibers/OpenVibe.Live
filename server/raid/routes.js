@@ -81,8 +81,9 @@ async function tell(kind, r, by) {
     const events = require('../events/stream-events');
     const actor = by ? { type: 'user', id: by } : { type: 'service', id: 'live' };
     await db.getDb().tx(async () => {
-        await events.enqueue({ event_type: `live.raid.${kind}`, actor, subject: { type: 'stream', id: String(r.stream_id) }, visibility: 'internal',
+        const queued = await events.enqueue({ event_type: `live.raid.${kind}`, actor, subject: { type: 'stream', id: String(r.stream_id) }, visibility: 'internal',
             priority: 'important', payload: { raid_id: r.id, stream_id: r.stream_id, state: r.state, from: r.from, to: r.to, viewers: r.viewers, go_at: new Date(r.go_at).toISOString() } });
+        if (!queued) throw new Error('events are not sent from here');   // publishing is off: no countdown nobody hears of
     });
     events.kick();
 }

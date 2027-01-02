@@ -28,7 +28,8 @@ const raid = require('../server/raid/routes');
 
 const sent = [];
 let outboxDown = false;
-events.enqueue = async (env) => { if (outboxDown) throw new Error('outbox down'); sent.push(env); return env; };
+let outboxOff = false;   // EVENTS_PUBLISH=off: enqueue answers null
+events.enqueue = async (env) => { if (outboxDown) throw new Error('outbox down'); if (outboxOff) return null; sent.push(env); return env; };
 let blockState = 'ok';   // 'ok' | 'down'; user 905 blocked the raider
 chatReads.dmBlocked = async (a, b) => (blockState === 'down' ? null : [a, b].map(Number).includes(905));
 
@@ -106,6 +107,9 @@ let server;
     outboxDown = true;
     assert.strictEqual((await start('bea')).status, 503, 'no event queued: no countdown');
     outboxDown = false;
+    outboxOff = true;
+    assert.strictEqual((await start('bea')).status, 503, 'events are not sent at all: no countdown either');
+    outboxOff = false;
     assert.strictEqual((await call('GET', `/raid/stream/${alexStream}`)).body.raid, null, 'and nothing counts');
     assert.strictEqual(sent.length, 0);
 
