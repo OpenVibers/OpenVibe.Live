@@ -141,7 +141,8 @@ function page(html) {
 
 // The offline page's status check and the rerun, run as written (startOfflineStatusPoll, stopStreamStatusPoll and
 // _followRerun from app-channel.js) with a hand-driven timer and answers that come back when the test says.
-function channelPoll() {
+// route: the channel's name as the address says it (/@Rewinder); the channel answer says it as it is (rewinder).
+function channelPoll(route = 'rewinder') {
     const { ctx, window, document } = page('<div id="ch-offline-screen"></div>');
     const players = [];
     ctx.flvjs = {
@@ -166,9 +167,10 @@ function channelPoll() {
     };
     const timers = [];
     const asks = [];
+    const counts = { reloads: 0, faster: 0 };
     Object.assign(ctx, {
-        currentChannelUsername: 'rewinder', currentPage: 'channel', esc: (v) => String(v), _stopOfflineCycler() {}, loadChannelPage() {},
-        _accelerateStreamStatusPoll() {}, toast() {}, _profileSubject: () => false, _channelRecordKey: (u) => u, _slotAsk: () => '',
+        currentChannelUsername: route, currentPage: 'channel', esc: (v) => String(v), _stopOfflineCycler() {}, loadChannelPage() { counts.reloads++; },
+        _accelerateStreamStatusPoll() { counts.faster++; }, toast() {}, _profileSubject: () => false, _channelRecordKey: (u) => u, _slotAsk: () => '',
         _streamPollTimer: null, _streamPollFast: false, _streamPollFastUntil: 0, _streamPollRearm: null, _streamPollInterval: () => 15000,
         setInterval(fn) { timers.push(fn); return timers.length; }, clearInterval() {},
         api: (url) => new Promise((resolve) => asks.push({ url, resolve })),
@@ -181,11 +183,11 @@ function channelPoll() {
     const host = document.getElementById('ch-offline-screen');
     const ch = { username: 'rewinder', offline_screen_type: 'video', offline_screen_url: '/data/offline/loop.mp4' };
     // The page opens offline and its check starts; beat() is the timer's next beat (the newest poll's).
-    const open = () => { ctx._renderOfflineScreen(ch, { last_session: null }); ctx.startOfflineStatusPoll('rewinder'); };
+    const open = () => { ctx._renderOfflineScreen(ch, { last_session: null }); ctx.startOfflineStatusPoll(route); };
     const beat = () => timers[timers.length - 1]();
     const answer = (i, body) => { asks[i].resolve(body); return new Promise((r) => setTimeout(r, 0)); };
     const lines = () => [...host.querySelectorAll('.ch-rerun-line')].map((e) => e.textContent);
-    return { ctx, window, document, R, host, players, asks, open, beat, answer, lines };
+    return { ctx, window, document, R, host, players, asks, open, beat, answer, lines, counts };
 }
 const slot1Dec20 = { rerun: true, managed_stream_id: 100001, started_at: '2027-01-01T10:00:00Z', recorded_at: '2026-12-20T18:00:00Z', viewers: 2 };
 const slot1Dec12 = { ...slot1Dec20, recorded_at: '2026-12-12T18:00:00Z', viewers: 3 };
@@ -230,6 +232,40 @@ const pollChecks = (async () => {
         await t.answer(0, { streams: [], rerun: slot1Dec20 });
         assert.strictEqual(t.players.length, 1, 'stay: one player');
         console.log('  ✓ an answer that comes after the viewer left the channel starts no player (leave-during-poll)');
+    }
+
+    // mixed-case-start: the address says /@Rewinder (the route keeps it as typed, and the poll asks with it); the channel
+    // answer says rewinder. The rerun starts, its lines follow it, it is dropped when over, its end draws the offline
+    // screen and asks again, and a feed that just failed is not tried again: the same as /@rewinder.
+    {
+        const t = channelPoll('Rewinder');
+        t.open();
+        t.beat();
+        await t.answer(0, { streams: [], rerun: slot1Dec20 });
+        assert.strictEqual(t.players.length, 1, '/@Rewinder: the rerun starts, one player');
+        assert.ok(t.R.playing('rewinder') && t.R.playing('Rewinder'));
+        assert.strictEqual(t.players[0].source.url, '/api/streams/channel/rewinder/rerun.flv', 'the feed of the channel under its own name');
+        assert.deepStrictEqual(t.lines(), [t.R.recordedLine(slot1Dec20.recorded_at), '2 watching the rerun']);
+        t.beat();
+        await t.answer(1, { streams: [], rerun: slot1Dec12 });
+        assert.strictEqual(t.players.length, 1, 'the same rerun: the same picture');
+        assert.deepStrictEqual(t.lines(), [t.R.recordedLine(slot1Dec12.recorded_at), '3 watching the rerun'], 'its lines in place');
+        t.beat();
+        await t.answer(2, { streams: [] });
+        assert.ok(t.players[0].destroyed && !t.R.playing('rewinder'), 'over: zero players');
+        assert.ok(t.host.querySelector('video.ch-offline-media') && !t.host.querySelector('.ch-rerun'), 'the ordinary offline screen');
+        t.beat();
+        await t.answer(3, { streams: [], rerun: slot1Dec20 });
+        assert.strictEqual(t.players.length, 2, 'a rerun again: a player again');
+        t.players[1].handlers.complete(); // its feed ends at once
+        assert.strictEqual(t.counts.reloads, 0, 'no reload');
+        assert.strictEqual(t.counts.faster, 1, 'its end asks the status again soon');
+        assert.ok(t.host.querySelector('video.ch-offline-media') && !t.host.querySelector('.ch-rerun'), 'its end draws the offline screen');
+        t.beat();
+        await t.answer(4, { streams: [], rerun: slot1Dec20 });
+        assert.strictEqual(t.players.length, 2, 'a feed that just failed is not tried again (its minute, whatever the spelling)');
+        assert.ok(!t.R.mayPlay('Rewinder') && !t.R.mayPlay('rewinder'));
+        console.log('  ✓ /@Rewinder follows the rerun as /@rewinder does (mixed-case-start)');
     }
 
     // new-slot: slot 100001 plays Dec 20 with 2 viewers; a newer rerun on slot 100003 starts (Dec 12, nobody yet). Its

@@ -5088,17 +5088,23 @@ let _offlineView = null;
  * after the page opened starts here, one that is over is dropped for the ordinary offline screen, and one that goes on
  * keeps the day of the recording that plays now. No reload, and a feed that failed a moment ago is not tried again yet.
  */
+// One channel, whatever the spelling: the route keeps the address as typed (/@Rewinder), the channel answer says the
+// name as it is (rewinder), and the server finds the channel by either (lower(username)).
+const _sameChannelName = (a, b) => Boolean(a && b) && String(a).toLowerCase() === String(b).toLowerCase();
+
 function _followRerun(username, answer) {
     const view = _offlineView;
-    if (!window.ChannelRerun || !view || !view.ch || view.ch.username !== username || currentChannelUsername !== username) return;
+    if (!window.ChannelRerun || !view || !view.ch || !_sameChannelName(view.ch.username, username) || !_sameChannelName(currentChannelUsername, username)) return;
     if (typeof currentPage === 'string' && currentPage !== 'channel') return; // the channel page is not shown: no picture behind another
+    // The player, its retry minute and its end are kept under the channel's own name (ChannelRerun.show takes ch.username).
+    const name = view.ch.username;
     const rerun = answer && answer.rerun && answer.rerun.rerun === true ? answer.rerun : null;
-    if (ChannelRerun.playing(username)) {
+    if (ChannelRerun.playing(name)) {
         // The same rerun goes on: its lines follow it in place. Another one (a newer session, or one on another slot) is
         // another feed: the picture starts again, so the lines always say what plays. None: the ordinary offline screen.
-        if (rerun && ChannelRerun.update(username, rerun)) return;
+        if (rerun && ChannelRerun.update(name, rerun)) return;
         _renderOfflineScreen(view.ch, { ...view.data, rerun });
-    } else if (rerun && ChannelRerun.mayPlay(username)) {
+    } else if (rerun && ChannelRerun.mayPlay(name)) {
         _renderOfflineScreen(view.ch, { ...view.data, rerun });
     }
 }
@@ -5106,7 +5112,7 @@ function _followRerun(username, answer) {
 // The rerun's feed ended (it is over, or the streamer went live): the ordinary offline screen, and the status check
 // asked again in a moment (it opens a live stream, or a rerun that still plays once its minute has passed).
 function _rerunGone(ch, data) {
-    if (currentChannelUsername !== ch.username) return;
+    if (!_sameChannelName(currentChannelUsername, ch && ch.username)) return;
     _renderOfflineScreen(ch, { ...data, rerun: null });
     if (typeof _accelerateStreamStatusPoll === 'function') _accelerateStreamStatusPoll();
 }

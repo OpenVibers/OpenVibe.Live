@@ -10,7 +10,9 @@
 (function () {
     'use strict';
     const RETRY_MS = 60 * 1000;
-    const failedAt = new Map(); // username → when its feed last failed
+    const failedAt = new Map(); // channel (lower case) → when its feed last failed
+    // One channel whatever the spelling (/@Rewinder and /@rewinder are one page): its state is kept under this.
+    const nameKey = (username) => String(username || '').toLowerCase();
     let now = null; // { username, key, player, video, box, tags }
 
     /** "Recorded 20 December 2026" in the viewer's own words for a date, or '' when the day is not known. */
@@ -36,9 +38,9 @@
     }
 
     /** Whether this channel's rerun plays on the page now. */
-    const playing = (username) => Boolean(now && username && now.username === username);
+    const playing = (username) => Boolean(now && username && nameKey(now.username) === nameKey(username));
     /** Whether a rerun of this channel may be tried now (its feed did not fail in the last minute). */
-    const mayPlay = (username) => Date.now() - (failedAt.get(username) || 0) >= RETRY_MS;
+    const mayPlay = (username) => Date.now() - (failedAt.get(nameKey(username)) || 0) >= RETRY_MS;
 
     /** Which rerun an answer names: its slot and when it began (one OpenRestream session; never the session's id). */
     const rerunKey = (rerun) => `${Number(rerun && rerun.managed_stream_id) || ''}|${(rerun && rerun.started_at) || ''}`;
@@ -91,7 +93,7 @@
             if (gone || now !== mine) return;
             gone = true;
             // A feed that ends at once is taken as failed too, so the page never loads itself in a loop.
-            if (failed || Date.now() - began < 10000) failedAt.set(username, Date.now());
+            if (failed || Date.now() - began < 10000) failedAt.set(nameKey(username), Date.now());
             stop();
             if (typeof onGone === 'function') onGone();
         };
