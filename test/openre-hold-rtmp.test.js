@@ -147,6 +147,16 @@ let server;
         await waitFor(() => feed.sessionOf(info.streamId), 'the feed there');
         return { c, streamId: info.streamId, session: feed.sessionOf(info.streamId) };
     }
+    // OBS stopping: it says goodbye (FCUnpublish, and deleteStream unless `fcOnly`), then shuts its sending side, so the
+    // goodbye goes out before the close. The library's stop() destroys the socket right after writing it: with Live's
+    // last answers still unread there that close is a reset, and on a loaded machine the reset came before the goodbye
+    // was read (main at 7e2e9ee8): a goodbye read as a loss. Live then closes the connection, as after OBS's goodbye.
+    const bye = async (c, { fcOnly = false } = {}) => {
+        c.rtmpSendFCUnpublish();
+        if (!fcOnly) c.rtmpSendDeleteStream();
+        c.socket.end();
+        await waitFor(() => c.socket.destroyed, 'Live to close the connection after the goodbye');
+    };
     const kill = async (c) => {   // the process killed, the cable pulled: the socket goes with nothing said
         c.socket.destroy();
         await waitFor(() => !rtmp.activeStreams.has(KEY), 'Live to see the publisher gone');
@@ -206,16 +216,14 @@ let server;
     console.info('  ✓ back after the grace: a new Live stream goes on in the same session there');
 
     // ── A goodbye is an end ───────────────────────────────────────────────────────────
-    c.c.stop();   // FCUnpublish and deleteStream, then the socket closes
+    await bye(c.c);   // FCUnpublish and deleteStream, then the socket closes
     await waitFor(() => ended.length, 'the end there');
     assert.deepStrictEqual([ended, feed.heldOf(userId, slotId)], [[['ses_1', 'stream_ended']], null]);
     // FCUnpublish alone before the socket closes (the library does nothing with it) is a goodbye too.
     await graceOver(c.streamId);
     const d = await obs();
     assert.strictEqual(d.session, 'ses_2', 'a new session after an end');
-    d.c.rtmpSendFCUnpublish();
-    await sleep(50);
-    d.c.socket.destroy();
+    await bye(d.c, { fcOnly: true });
     await waitFor(() => ended.length === 2, 'the end there');
     assert.deepStrictEqual(ended[1], ['ses_2', 'stream_ended']);
     console.info('  ✓ an encoder that says goodbye (deleteStream, or FCUnpublish alone) ends the session there');
@@ -289,7 +297,7 @@ let server;
     assert.deepStrictEqual([k2.streamId, k2.session, feed.heldOf(userId, slotId)], [k.streamId, k.session, null]);
     await kill(k2.c);
     assert.deepStrictEqual([ended.length, (feed.heldOf(userId, slotId) || {}).sessionId], [n0, k.session], 'answer first, then lost: held');
-    await backAndLost(async (c2) => { c2.stop(); await waitFor(() => ended.length > n0, 'the end there'); });
+    await backAndLost(async (c2) => { await bye(c2); await waitFor(() => ended.length > n0, 'the end there'); });
     assert.deepStrictEqual([ended.slice(n0), feed.heldOf(userId, slotId)], [[[k.session, 'stream_ended']], null], 'a goodbye before the answer ends it, once');
     await graceOver(k.streamId);
     console.info('  ✓ lost again before the come-back\'s answer: still held, nothing ended; a goodbye then ends it once');
@@ -327,7 +335,7 @@ let server;
     assert.strictEqual(sessions.find((s) => s.id === fedTo).state, 'live', 'it goes on in a live session there');
     assert.strictEqual(feed.heldOf(userId, slotId), null);
     assert.strictEqual(endCalls, 1, 'pressed twice while the first was on its way: one end sent');
-    back.stop();
+    await bye(back);
     await waitFor(() => ended.some(([id]) => id === fedTo), 'the goodbye ends it');
     await graceOver(m.streamId);
     console.info('  ✓ End now on its way when OBS comes back: the come-back goes on in a new session, not the ended one');
