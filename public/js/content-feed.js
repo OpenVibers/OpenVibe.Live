@@ -152,8 +152,10 @@
         const bits = el('span', { class: 'cf-facts' });
         if (it.ai_label) bits.append(el('span', { class: 'cf-ailabel', text: it.ai_label }));
         if (it.created_at) bits.append(el('time', { datetime: it.created_at, title: new Date(it.created_at).toLocaleString(), text: ago(it.created_at) }));
+        const momentCount = S && S.feed === 'moments' && typeof ovMomentCountPlace === 'function' ? ovMomentCountPlace(it) : null;
+        if (momentCount) bits.append(momentCount);
         if (it.kind === 'recap') { if (it.views) bits.append(el('span', { text: `peak ${compact(it.views)} watching` })); }
-        else bits.append(el('span', { text: `${compact(it.views)} view${it.views === 1 ? '' : 's'}` }));
+        else if (!momentCount && S?.feed !== 'moments') bits.append(el('span', { text: `${compact(it.views)} view${it.views === 1 ? '' : 's'}` }));
         if (it.kind === 'paste' && it.likes) bits.append(el('span', { class: 'cf-likes' }, icon('fa-heart'), ` ${compact(it.likes)}`));
         if (extra) bits.append(extra);
         row.append(bits);
@@ -198,7 +200,7 @@
             body.append(el('div', { class: 'cf-by' }, icon('fa-scissors'), ' Clipped by ', it.by.href ? spa(personHref(it.by), {}, bySpan) : bySpan));
         }
         if (it.excerpt) body.append(el('p', { class: 'cf-excerpt', text: it.excerpt }));
-        const viewAttr = typeof ovViewsOptedOut === 'function' && ovViewsOptedOut() ? {} : { 'data-ov-view': `media:clip:${it.id}` };
+        const viewAttr = it.ai || (typeof ovViewsOptedOut === 'function' && ovViewsOptedOut()) ? {} : { 'data-ov-view': `media:clip:${it.id}` };
         const card = el('article', { class: `cf-card cf-card--clip${it.ai ? ' cf-card--ai' : ''}`, ...viewAttr }, box, body);
         if (video && S) S.clips.observe(video);
         return card;
@@ -397,6 +399,18 @@
             let card;
             try { card = BUILD[it.kind](it); } catch (err) { console.warn('[Feed] card failed', it.key, err); continue; }
             card.dataset.key = it.key;
+            if (S.feed === 'moments' && !it.nsfw && typeof ovWatchMoment === 'function') {
+                ovWatchMoment(card, it.key, proof => {
+                    const bits = card.querySelector('.cf-facts');
+                    if (!bits) return;
+                    bits.querySelector('[data-ov-view-count]')?.remove();
+                    const slot = ovMomentCountPlace(proof);
+                    if (slot) {
+                        const when = bits.querySelector('time');
+                        if (when) when.after(slot); else bits.append(slot);
+                    }
+                });
+            }
             const node = selectable(it, card);
             S.cards.push(node);
             place(node);
