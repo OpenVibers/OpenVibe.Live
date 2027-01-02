@@ -383,7 +383,8 @@
         const card = $('dash-aibot-card'); if (!card) return;
         const epoch = _budgetEpoch;
         try {
-            _cfg = await api('/ai-viewers/config');
+            const at = ++_askSeq;
+            if (!takeAnswer(at, await api('/ai-viewers/config'))) return;
             const c = _cfg.config || {}, s = _cfg.settings || {};
             renderSettings();
             const set = (id, v) => { const el = $(id); if (el) el.value = v; };
@@ -553,7 +554,7 @@
         try { await api(`/ai-viewers/bots/${id}`, { method: 'PATCH', body: { identity: next } }); toast('Updated', 'success'); loadAivRoster(); } catch (e) { toast(e.message || 'Failed', 'error'); }
     };
     window.aivMuteBot = async function aivMuteBot(id, mute) {
-        try { const d = await api(`/ai-viewers/bots/${id}/${mute ? 'mute' : 'unmute'}`, { method: 'POST', body: {} }); toast(d.message || 'ok', 'success'); _cfg = await api('/ai-viewers/config'); loadAivRoster(); } catch (e) { toast(e.message || 'Failed', 'error'); }
+        try { const d = await api(`/ai-viewers/bots/${id}/${mute ? 'mute' : 'unmute'}`, { method: 'POST', body: {} }); toast(d.message || 'ok', 'success'); const at = ++_askSeq; takeAnswer(at, await api('/ai-viewers/config')); loadAivRoster(); } catch (e) { toast(e.message || 'Failed', 'error'); }
     };
     window.aivClearBot = async function aivClearBot(id) {
         if (!confirm('Clear this viewer’s rolling memory? Its personality stays.')) return;
