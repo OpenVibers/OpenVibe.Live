@@ -408,7 +408,7 @@ const server = http.createServer(app).listen(0, '127.0.0.1', async () => {
         let audience = 'public';
         media.rundownSourceAuthority = async (streamId, vodId) => (streamId === stream && vodId === 100 ? { exists: true, visibility: audience } : null);
         const moment = { vodId: 100, offset: 5, title: 'x', thumbnail: frame, userId: owner, freshUntil: Date.now() + 10 * 60_000 };
-        const layer = `<div class="hero-bg-layer active" style="background-image:linear-gradient(var(--hero-veil,rgba(0,0,0,0.5)),var(--hero-veil,rgba(0,0,0,0.5))),url(&quot;${frame}&quot;)"></div><div class="hero-bg-layer"></div>`;
+        const layer = `<div class="hero-bg-layer active" style="background-image:url(&quot;${frame}&quot;)"></div><div class="hero-bg-layer"></div>`;
         await db.setState('home_hero_moments', JSON.stringify({ moments: [moment] }));
         assert.ok(!('heroImage' in await pages._pageMeta('/')), 'the cached page never carries the frame');
         let home = (await get('/')).body;

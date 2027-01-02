@@ -171,7 +171,7 @@ function samples(featuredTheme) {
                         assert.equal(measured.overflow, false);
                         for (const key of ['stat', 'legacy', 'shared', 'chat']) {
                             const s = measured[key];
-                            assert.match(s.filter, /blur\(14px\) saturate\(1\.4\)/);
+                            assert.equal(s.filter, 'none', 'what lies in the page has no blur of its own (2027-01-01): a denser fill, the contrast below holds');
                             assert.match(s.image, /linear-gradient/);
                             assert.notEqual(s.shadow, 'none');
                             assert.ok(s.contrast >= 4.5, key + ' contrast ' + s.contrast);
@@ -190,7 +190,6 @@ function samples(featuredTheme) {
                         await page.evaluate("document.querySelector('.hero-stats').classList.add('is-swapping')");
                         const swapping = await read(page);
                         assert.equal(swapping.stat.filter, 'none', 'there is no active filter while the stat board changes height');
-                        assert.notEqual(swapping.chat.filter, 'none', 'no unrelated style changes outside the board');
                         // Calm and Off motion ask for solid surfaces too (openvibe-shared 4.504, ov-home.css), not only the window style.
                         // All four Home surfaces, blur and see-through alike. Polled: the board's tile may still be
                         // fading to solid from the swap above, at full motion.
@@ -215,7 +214,7 @@ function samples(featuredTheme) {
                         await page.goto(baseUrl + '&core=1', { maxMs: 8000 });
                         await h.eventually(async () => {
                             const core = await read(page); assert.ok(hasAll(core), 'waiting for first-paint glass fixture: ' + JSON.stringify(core));
-                            for (const key of ['stat','legacy','shared','chat']) assert.match(core[key].filter, /blur\(14px\)/);
+                            for (const key of ['stat','legacy','shared','chat']) assert.equal(core[key].filter, 'none');
                         }, { timeout: 5000 });
                     }
                     if (!before && theme === 'dark') {

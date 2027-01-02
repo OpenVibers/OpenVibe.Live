@@ -1467,7 +1467,7 @@ async function _homeHeroImage() {
 }
 /** The first hero layer showing a frame (the same background app-home.js gives it). */
 function _heroLayer(html, image) {
-    return html.replace('<div class="hero-bg-layer"></div>', () => `<div class="hero-bg-layer active" style="background-image:linear-gradient(var(--hero-veil,rgba(0,0,0,0.5)),var(--hero-veil,rgba(0,0,0,0.5))),url(&quot;${esc(image)}&quot;)"></div>`);
+    return html.replace('<div class="hero-bg-layer"></div>', () => `<div class="hero-bg-layer active" style="background-image:url(&quot;${esc(image)}&quot;)"></div>`);
 }
 /** The home page as sent: its first hero frame preloaded in the head and on the first layer, when there is one. */
 function _homeHeroFrame(html, image) {
