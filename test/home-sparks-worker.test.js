@@ -28,7 +28,7 @@ const loopSrc = src.slice(a, b);
 // It runs on a fake canvas with nothing from outside: draws while running, stops when told, resizes its canvas.
 const ctx = { vm: 0, canvas: { width: 0, height: 0 } };
 const calls = { arc: 0, clear: 0 };
-Object.assign(ctx, { clearRect: () => calls.clear++, beginPath() {}, arc: () => calls.arc++, fill() {}, globalAlpha: 1, shadowBlur: 0, fillStyle: '', shadowColor: '' });
+Object.assign(ctx, { setTransform() {}, clearRect: () => calls.clear++, beginPath() {}, arc: () => calls.arc++, fill() {}, globalAlpha: 1, shadowBlur: 0, fillStyle: '', shadowColor: '' });
 const frames = [];
 const sandbox = { Math };
 vm.createContext(sandbox);
@@ -42,13 +42,14 @@ const before = calls.clear;
 while (frames.length) frames.shift()(5000);
 assert.strictEqual(calls.clear, before, 'stopped: no more frames drawn');
 loop.size(800, 500);
-assert.deepStrictEqual([ctx.canvas.width, ctx.canvas.height], [800, 500], 'a resize sizes its canvas');
+assert.deepStrictEqual([ctx.canvas.width, ctx.canvas.height], [400, 250], 'a resize sizes its canvas: half the hero, a quarter of the pixels (2027-01-01)');
+assert.ok(!/shadowBlur|shadowColor/.test(loopSrc), 'the glow is a fainter spark, not a blur on every frame');
 
 // At most 30 frames a second (12-29): a 60 Hz screen's frames draw every other one, a 120 Hz screen's every fourth, and
 // the drift is by time, so a spark goes as far in a second either way.
 function drawsPerSecond(hz) {
     const c = { clear: 0 }, q = [];
-    const cx = Object.assign({ canvas: { width: 0, height: 0 } }, { clearRect: () => c.clear++, beginPath() {}, arc() {}, fill() {}, globalAlpha: 1, shadowBlur: 0, fillStyle: '', shadowColor: '' });
+    const cx = Object.assign({ canvas: { width: 0, height: 0 } }, { setTransform() {}, clearRect: () => c.clear++, beginPath() {}, arc() {}, fill() {}, globalAlpha: 1, shadowBlur: 0, fillStyle: '', shadowColor: '' });
     const l = sandbox.sparkLoop(cx, { w: 390, h: 800, glow: 0, colors: ['1,2,3'] }, (f) => { q.push(f); return q.length; }, () => {});
     l.run(true);
     for (let i = 0; i < hz && q.length; i++) q.shift()(1000 + (i * 1000) / hz);
@@ -69,7 +70,7 @@ assert.ok(/n: COARSE \? Math\.min\(46, Math\.max\(12, Math\.round\(w \/ 26\)\)\)
 assert.ok(src.includes('const sparkLoop = ${sparkLoop.toString()};'), 'the worker runs sparkLoop\'s own source');
 assert.ok(src.includes("canvas.transferControlToOffscreen()") && src.includes("worker.postMessage({ type: 'init', canvas: off, ...opts }, [off]);"), 'the page hands the canvas to the worker');
 assert.ok(src.includes("control = sparkLoop(canvas.getContext('2d'), opts,"), 'without OffscreenCanvas it draws here, as before');
-assert.ok(src.includes("const sync = () => control && control.run(!document.hidden && heroOnScreen && !hero.hasAttribute('data-fx-rest'));"), 'off screen, hidden or at rest: no drawing, either way');
+assert.ok(src.includes("const sync = () => control && control.run(!document.hidden && heroOnScreen && !scrolling && !hero.hasAttribute('data-fx-rest'));"), 'off screen, hidden, while the page scrolls or at rest: no drawing, either way');
 // The hero's size from a ResizeObserver (12-29): read right after the canvas went in, it forced a restyle and layout of the whole page.
 const sparks = src.slice(src.indexOf('function startSparks'), src.indexOf('// ── Cursor spotlight'));
 const observed = sparks.slice(0, sparks.indexOf('// Older engines also lack OffscreenCanvas.'));

@@ -35,7 +35,7 @@ function fixture(theme, motion, legacy, lite = false) {
 const read = `(() => {
     const hero = document.querySelector('.hero'), r = hero.getBoundingClientRect();
     const canvases = hero.querySelectorAll('canvas.hfx-sparks'), c = canvases[0];
-    return { n: canvases.length, actual: c ? [c.width,c.height] : null, expected: [Math.round(r.width),Math.round(r.height)],
+    return { n: canvases.length, actual: c ? [c.width,c.height] : null, expected: [Math.ceil(Math.round(r.width)/2),Math.ceil(Math.round(r.height)/2)],
         frames: sparksFrames, pixels: !!c && c.getContext('2d').getImageData(0,0,c.width,c.height).data.some((v,i) => i%4===3 && v>0),
         scrollWidth: document.documentElement.scrollWidth, viewport: document.documentElement.clientWidth,
         pointer: c && getComputedStyle(c).pointerEvents, hidden: c && c.getAttribute('aria-hidden') };
@@ -72,14 +72,14 @@ const wait = async (page, pred) => {
                     } else {
                         const first = await wait(page, m => m.n === 1 && m.frames > 1 && m.pixels);
                         assert.equal(first.n, 1, label + ': one canvas even without the observer');
-                        assert.deepEqual(first.actual, first.expected, label + ': canvas sized to the hero');
+                        assert.deepEqual(first.actual, first.expected, label + ': canvas half the size of the hero');
                         assert.ok(first.frames > 1 && first.pixels, label + ': real drawn sparks');
                         assert.equal(first.pointer, 'none', label + ': decoration does not catch input');
                         assert.equal(first.hidden, 'true');
                         assert.ok(first.scrollWidth <= first.viewport, label + ': no sideways scroll');
                         await page.evaluate(`document.querySelector('.hero').style.height = '324px'; window.dispatchEvent(new Event('resize'))`);
                         const resized = await wait(page, m => m.actual && m.actual[1] === 324 && m.pixels);
-                        assert.deepEqual(resized.actual, [width, 324], label + ': resize follows hero');
+                        assert.deepEqual(resized.actual, [width / 2, 162], label + ': resize follows hero');
                         assert.ok(resized.pixels, label + ': draws after resize');
                         // Removing the active page must remove its decorative canvas and stop drawing.
                         await page.evaluate("document.getElementById('page-home').classList.remove('active')");
@@ -92,7 +92,7 @@ const wait = async (page, pred) => {
                         await page.evaluate("document.getElementById('page-home').classList.add('active')");
                         const returned = await wait(page, m => m.n === 1 && m.frames > frames && m.pixels);
                         assert.equal(returned.n, 1, label + ': route return has one canvas');
-                        assert.deepEqual(returned.actual, [width,324], label + ': route return uses current size');
+                        assert.deepEqual(returned.actual, [width / 2, 162], label + ': route return uses current size');
                         assert.ok(returned.pixels, label + ': drawing resumes');
                     }
                     // The synthetic button remains reachable; the canvas is never an input target.

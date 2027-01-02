@@ -365,28 +365,6 @@ body.ov-nav-overlay .navbar.ovnav-top {
     position: relative;
     overflow: hidden;
 }
-.hero::before,
-.hero::after {
-    content: '';
-    position: absolute;
-    border-radius: 50%;
-    pointer-events: none;
-}
-.hero::before {
-    width: 520px;
-    height: 520px;
-    top: -260px;
-    left: 50%;
-    transform: translateX(-50%);
-    background: radial-gradient(circle, color-mix(in srgb, var(--accent) 18%, transparent), transparent 68%);
-}
-.hero::after {
-    width: 300px;
-    height: 300px;
-    right: 8%;
-    bottom: -130px;
-    background: radial-gradient(circle, color-mix(in srgb, var(--accent, var(--accent)) 14%, transparent), transparent 70%);
-}
 .hero-content {
     position: relative;
     z-index: 1;
@@ -774,7 +752,7 @@ body.ov-nav-overlay .navbar.ovnav-top {
     font-size: .8rem; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums;
     box-shadow: 0 2px 10px color-mix(in srgb, var(--live-red) 45%, transparent);
 }
-.stream-card-live::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #fff; animation: ov-live-beat 1.4s ease-in-out infinite; }
+.stream-card-live::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: #fff; animation: ov-live-beat 1.4s ease-in-out 7; }
 .stream-card-live > i { font-size: .78em; opacity: .95; }
 /* Task CO: AI viewers count toward the live number and are said beside it. */
 .stream-card-ai { font-size: .72em; font-weight: 600; letter-spacing: 0; opacity: .92; white-space: nowrap; }
@@ -782,19 +760,19 @@ body.ov-nav-overlay .navbar.ovnav-top {
 /* 286, "live looks live": a live card wears its own frame as a soft backdrop under its words (blurred, tinted by the
    theme's card colour, so text always sits on a scrim), a red hairline and glow, the LIVE pill, and the ring on the
    face. Hovered on a computer, or centred on a phone (app-home.js _liveCentreWatch), the frame drifts closer and the
-   backdrop wakes. NSFW cards keep no backdrop (app-home.js leaves --live-bg out). */
+   backdrop wakes. NSFW cards keep no backdrop (app-home.js _liveBack). */
 .stream-card.is-live { position: relative; isolation: isolate; border-color: color-mix(in srgb, var(--live-red) 38%, var(--border)); box-shadow: var(--shadow-soft), 0 14px 36px -18px color-mix(in srgb, var(--thumb-tint, var(--live-red)) 70%, transparent); }
-.stream-card.is-live::before { content: ""; position: absolute; inset: -20%; z-index: -2; background: var(--live-bg, none) center / cover no-repeat; filter: blur(30px) saturate(1.7); opacity: .6; transition: opacity .5s ease; }
+.stream-card.is-live > .live-back { position: absolute; left: -12%; top: -12%; width: 124%; height: 124%; z-index: -2; opacity: .6; pointer-events: none; transition: opacity .5s ease; }
 .stream-card.is-live::after { content: ""; position: absolute; inset: 0; z-index: -1; background: linear-gradient(180deg, color-mix(in srgb, var(--bg-card) 18%, transparent) 0%, color-mix(in srgb, var(--bg-card) 52%, transparent) 58%, color-mix(in srgb, var(--bg-card) 70%, transparent) 100%); }
 .stream-card.is-live .stream-card-info { position: relative; background: none; }
 .stream-card.is-live .stream-card-thumb img { transition: transform 7s cubic-bezier(.2, .6, .3, 1), opacity .4s; }
 .stream-card.is-live:hover .stream-card-thumb img, .stream-card.is-live.is-centred .stream-card-thumb img { transform: scale(1.07); }
-.stream-card.is-live:hover::before, .stream-card.is-live.is-centred::before { opacity: .85; }
 .stream-card.is-live:hover { border-color: color-mix(in srgb, var(--live-red) 60%, var(--border)); box-shadow: 0 0 0 1px color-mix(in srgb, var(--live-red) 40%, transparent), 0 18px 44px -16px color-mix(in srgb, var(--thumb-tint, var(--live-red)) 80%, transparent); }
+.stream-card.is-live:hover > .live-back, .stream-card.is-live.is-centred > .live-back { opacity: .85; }
 .stream-card.is-live .stream-card-avatar { box-shadow: 0 0 0 2px var(--live-red), 0 0 0 4px var(--bg-card); }
 html[data-ov-motion=off] .stream-card-live::before { animation: none; }
+body.theme-light .stream-card.is-live > .live-back { opacity: .35; }
 html[data-ov-motion=off] .stream-card.is-live .stream-card-thumb img { transition: none; transform: none; }
-body.theme-light .stream-card.is-live::before { opacity: .35; }
 .stream-card-thumb .protocol-badge {
     position: absolute; bottom: 8px; left: 8px;
 }
@@ -1061,26 +1039,22 @@ body.theme-light .stream-card.is-live::before { opacity: .35; }
 /* Hover lift on the inner — eases smoothly, never fights the drift */
 
 /* Scrim over the collage so the centered hero copy stays readable */
+/* The one layer of light over the hero's picture (2027-01-01). There were ten, each as large as the screen: the hero's own
+   gradient, a veil in the picture, its vignette, two scrims, four of an aurora and a mask on the edge cards, all worked out again on every
+   step of a scroll (Firefox: 2 to 3 frames a second with the processor alone). These two read the same: the page's colour behind the
+   words, and the picture running out into the page at the top, the sides and the bottom. */
 .hero-scrim {
     position: absolute; inset: 0; z-index: 1; pointer-events: none;
     background:
-        radial-gradient(ellipse 62% 60% at 50% 46%, var(--bg-primary) 0%, color-mix(in srgb, var(--bg-primary) 82%, transparent) 42%, transparent 78%),
-        linear-gradient(180deg, color-mix(in srgb, var(--bg-primary) 55%, transparent) 0%, transparent 22%, transparent 78%, var(--bg-primary) 100%);
+        radial-gradient(ellipse 66% 64% at 50% 46%, var(--bg-primary) 0%, color-mix(in srgb, var(--bg-primary) 84%, transparent) 46%, transparent 92%),
+        linear-gradient(180deg, color-mix(in srgb, var(--bg-primary) 55%, transparent) 0%, transparent 22%, transparent 58%, var(--bg-primary) 100%);
 }
 
 /* Light themes: the frame behind the hero is darkened for dark themes (brightness .5 and a black veil), so on a light
    page it read as a dark smudge behind the dark copy at the edges. A pale wash over the whole hero and a softer frame
    keep it a quiet picture (Daylight sweep, 2026-11-01). */
-html[data-theme-mode="light"] .hero-scrim {
-    background:
-        radial-gradient(ellipse 62% 60% at 50% 46%, var(--bg-primary) 0%, color-mix(in srgb, var(--bg-primary) 82%, transparent) 42%, transparent 78%),
-        linear-gradient(180deg, color-mix(in srgb, var(--bg-primary) 55%, transparent) 0%, transparent 22%, transparent 78%, var(--bg-primary) 100%),
-        linear-gradient(color-mix(in srgb, var(--bg-primary) 64%, transparent), color-mix(in srgb, var(--bg-primary) 64%, transparent));
-}
 /* The frame's veil, baked into its background (home-fx.css keeps filters off this animating layer, so the filter that
    was here never applied): black on dark themes, white on light ones, where the black veil turned the hero grey. */
-.hero-bg { --hero-veil: rgba(0, 0, 0, 0.5); }
-html[data-theme-mode="light"] .hero-bg { --hero-veil: rgba(255, 255, 255, 0.62); }
 
 /* ── Hero background: one AI moment frame at a time, Ken-Burns crossfade ─────────── */
 .hero-bg { position: absolute; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
@@ -1103,11 +1077,6 @@ html[data-ov-motion=off] .hero-bg-layer.active{transform: scale(1.08)}
 
 @keyframes heroFloatIn { to { opacity: var(--op, 0.6); } }
 /* 3D drift: translate in x/y + slow z-tilt so cards feel like they float in space. */
-@keyframes heroFloat3d {
-    0%   { transform: translate3d(-4px, -9px, var(--z, 0px)) rotateX(var(--rx, 5deg)) rotateY(var(--ry, -6deg)) rotate(var(--rot, -2deg)); }
-    50%  { transform: translate3d(5px, 3px, var(--z, 0px)) rotateX(calc(var(--rx, 5deg) * -0.7)) rotateY(calc(var(--ry, -6deg) * 0.35)) rotate(calc(var(--rot, -2deg) * 0.3)); }
-    100% { transform: translate3d(3px, 9px, var(--z, 0px)) rotateX(var(--rx, 5deg)) rotateY(calc(var(--ry, -6deg) * -0.85)) rotate(calc(var(--rot, -2deg) * -0.6)); }
-}
 @keyframes heroSheen { 0% { background-position: 0% 0%; } 100% { background-position: 100% 100%; } }
 
 /* keep the whole content column centered even when a card's nowrap text is wide */
@@ -9076,36 +9045,6 @@ html[data-ov-motion=off] body.fabs-tucked .floating-chat-fab,html[data-ov-motion
 /* ── Home hero: animated aurora glow + shimmering title ── */
 .hero { position: relative; overflow: hidden; }
 .hero-content { position: relative; z-index: 1; }
-/* ── Campfire hero ambience (theme-aware) ─────────────────────────
-   A warm fire glow rising from the bottom + drifting embers. Colours are
-   mixed from the active theme's --accent so it fits any theme, warmed toward
-   fire tones. Overlaid glow uses lighten so it reads on light + dark. */
-.hero-aurora {
-    position: absolute; inset: 0; z-index: 0; pointer-events: none;
-    background:
-        radial-gradient(70% 50% at 50% 118%, color-mix(in srgb, var(--accent, var(--accent)) 58%, #ff7a18) 0%, transparent 70%),
-        radial-gradient(40% 32% at 50% 110%, color-mix(in srgb, var(--accent-light, var(--accent, var(--accent))) 68%, #ffd479) 0%, transparent 72%);
-    filter: blur(32px);
-    opacity: 0.42;
-    mix-blend-mode: lighten;
-    will-change: opacity;
-}
-/* Two large, soft light pools drifting slowly in opposite directions — gentle
-   "living light" with no twinkle/flicker. All warm-toned to match the fire. */
-/* Smooth two-stop breathing — buttery, never a hard flicker. */
-@keyframes heroGlowBreathe {
-    0%, 100% { opacity: 0.5;  transform: translateY(0) scale(1); }
-    50%      { opacity: 0.66; transform: translateY(-1.5%) scale(1.035); }
-}
-@keyframes heroDriftA {
-    0%, 100% { transform: translateX(0) translateY(0);       opacity: 0.34; }
-    50%      { transform: translateX(6%) translateY(-3%);    opacity: 0.46; }
-}
-@keyframes heroDriftB {
-    0%, 100% { transform: translateX(0) translateY(0);       opacity: 0.28; }
-    50%      { transform: translateX(-7%) translateY(-4%);   opacity: 0.42; }
-}
-
 /* Stream description on live cards (collapsible) */
 
 /* Clickable channel-points bonus chest */

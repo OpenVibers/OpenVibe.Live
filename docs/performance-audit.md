@@ -95,6 +95,27 @@ What did **not** improve: layout on the home page is dominated by the page's own
 | Font Awesome self-hosted (woff2 only, content-hashed URLs) | no third-party connection on the critical path |
 | Dead `theme-engine.js` (parser-blocking) removed | one fewer blocking script |
 
+### 2027-01-01: the home page at rest and while scrolling
+
+Measured as processor time (all of the browser's processes, no graphics card), so a busy machine does not change it:
+`1280 x 860`, a stream live, before and after on the same page.
+
+| | before | after |
+|---|---|---|
+| Firefox, scrolling below the top, per frame | 734 ms | 207 ms |
+| Chrome, scrolling below the top, per frame | 122 ms | 49 ms |
+| Chrome, scrolling the top, per frame | 10 ms | 4 ms |
+| Chrome 390 px, scrolling below the top, per frame | 28 ms | 15 ms |
+| video requests without anybody asking (Firefox) | 7 | 0 |
+
+- No live stream plays by itself: the featured card and the live cards are thumbnails, and the live picture comes for a mouse that
+  rests on one, a finger that holds it, or the Preview button. No player script is loaded before that.
+- Nothing that lies in the page is blurred (posts, tiles, chat preview, pills): a denser fill instead. Glass stays for what floats.
+- One layer of light over the hero's picture where there were ten as large as the screen.
+- What moved for ever now ends: the picture's zoom, the drifting cards, the live dots; the sparks are drawn at half size and hold
+  while the page scrolls.
+- A live card's soft backdrop is its thumbnail painted once at 48 px and stretched, not a 30 px blur.
+
 ## Server
 
 | Metric | Before | After | How measured |

@@ -10,8 +10,8 @@
  * Nothing plays by itself (the owner, 2027-01-01: "allows live streams to autoplay, we should get rid of that … Use the
  * thumbnail … if the user hovers their mouse … shows like a preview of the live feed"): no player, no video and none of
  * their scripts until somebody asks for the live picture. A mouse resting on the picture shows it while it is there; on a
- * touch screen, holding the picture or the Preview button (also for the keyboard) turns it on, until it is pressed again,
- * the card turns to another stream or leaves the screen.
+ * touch screen, holding the picture or the Preview button (also for the keyboard) turns it on, until it is pressed again
+ * or the card turns to another stream; off the screen it pauses.
  *
  * Playback by protocol, without the channel page's player (which is bound to that page's DOM):
  *   rtmp    → HTTP-FLV through flv.js, the same relay the channel uses as its backup
@@ -1142,6 +1142,7 @@
     async function startPlayer(s) {
         destroyPlayer(true);
         const media = $('.hf-media');
+        syncPeek();
         if (!media || !canStart()) { dropStill(); return; }
         st.playback = new AbortController();
         const { signal } = st.playback;
@@ -1205,17 +1206,14 @@
         // or made again on other ports); the card and its retries open that one, not the address it first got.
         const relayMoved = relayKey(s) !== relayKey(st.current);
         if (relayMoved) st.current.endpoint = s.endpoint;
+        let moved = relayMoved;
         if (s.preview_url !== st.current.preview_url) {
             st.current.preview_url = s.preview_url;
-            if (!relayEndpoint(s) && !relayMoved) {
-                st.retries = 0;
-                startPlayer(st.current);
-            }
+            if (!relayEndpoint(s) && !relayMoved) moved = true;
         }
-        if (relayMoved) {
-            st.retries = 0;
-            startPlayer(st.current);
-        }
+        // Only a live picture that is on moves to the new address; the thumbnail stays as it is, and the button learns of it.
+        if (moved && st.peek) { st.retries = 0; startPlayer(st.current); }
+        else if (moved) syncPeek();
         syncRotateControls(d);
         updateCounts(s);
         for (const t of st.el.querySelectorAll('.hf-title')) if (t.textContent !== (s.title || 'Untitled Stream')) t.textContent = s.title || 'Untitled Stream';
@@ -1282,7 +1280,7 @@
             st.onVis = () => {
                 st.rotLast = Date.now();
                 if (document.hidden || !st.visible) {
-                    if (st.peek) { st.peek = ''; syncPeek(); destroyPlayer(); }
+                    if (st.peek === 'hover') { st.peek = ''; syncPeek(); destroyPlayer(); }
                     else if (st.player) st.player.pause();
                     else destroyPlayer(true);
                 } else if (st.current && canStart()) {

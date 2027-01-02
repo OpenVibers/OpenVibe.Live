@@ -569,20 +569,6 @@ html[data-ov-motion=off] .cta-hero-grad{-webkit-text-fill-color: var(--accent);c
 .stream-card-uptime, .stream-card-vcount { display: inline-flex; align-items: center; white-space: nowrap; }
 .stream-card-appear { animation: streamCardAppear var(--ov-dur-4, 0.6s) var(--ov-ease-out, ease); }
 .stream-card-leave { opacity: 0; transform: scale(0.94); transition: opacity var(--ov-dur-3, 0.4s) var(--ov-ease-out, ease), transform var(--ov-dur-3, 0.4s) var(--ov-ease-out, ease); pointer-events: none; }
-.hero-aurora::before, .hero-aurora::after {
-    content: ''; position: absolute; pointer-events: none; border-radius: 50%;
-    mix-blend-mode: lighten; filter: blur(44px);
-}
-.hero-aurora::before {
-    width: 48%; height: 150%; left: 6%; bottom: -42%;
-    background: radial-gradient(circle, color-mix(in srgb, var(--accent, var(--accent)) 46%, #ff9d3c) 0%, transparent 66%);
-    opacity: 0.24;
-}
-.hero-aurora::after {
-    width: 42%; height: 140%; right: 6%; bottom: -40%;
-    background: radial-gradient(circle, color-mix(in srgb, var(--accent-light, var(--accent, var(--accent))) 55%, #ffce7a) 0%, transparent 66%);
-    opacity: 0.18;
-}
 .stream-card-desc {
     font-size: 0.8rem; color: var(--text-secondary); margin-top: 5px;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
@@ -2175,7 +2161,7 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
    tiles solid without re-rasterizing the photo on every animation frame. */
 #page-home .hero-stats { background: none; }
 #page-home .hero-stats.is-swapping,
-html:where([data-ov-window=solid], [data-ov-window=outline], [data-ov-contrast=more]) #page-home {
+html:where([data-ov-window=solid], [data-ov-window=outline], [data-ov-contrast=more], [data-ov-motion=reduced], [data-ov-motion=off]) #page-home {
     --live-home-glass-fill: var(--live-home-glass-base);
     --live-home-glass-filter: none;
     --live-home-glass-sheen: none;
@@ -2231,12 +2217,9 @@ html[data-ov-contrast=more] #page-home {
    in place, no sideways drift, a vignette that settles into the page), and the network chips an even grid across the
    hero's full width with bigger type, 44 px targets and more air above. */
 /* The picture stands still (2027-01-01): its slow zoom moved a layer as large as the screen under everything else, without end. */
-.hero .hero-bg-layer.active { opacity: .42; animation: none; transform: scale(1.06); }
-html[data-theme-mode="light"] .hero .hero-bg-layer.active { opacity: .3; }
-.hero .hero-bg::after {
-    content: ""; position: absolute; inset: 0; pointer-events: none;
-    background: radial-gradient(125% 75% at 50% 32%, transparent 0%, color-mix(in srgb, var(--bg-primary) 50%, transparent) 62%, var(--bg-primary) 100%);
-}
+.hero .hero-bg-layer { transform: none; }
+.hero .hero-bg-layer.active { opacity: .24; animation: none; }
+html[data-theme-mode="light"] .hero .hero-bg-layer.active { opacity: .08; }
 .hero .hero-net {
     display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px;
     width: 100%; max-width: 720px; margin: 26px auto 14px; padding: 0;
@@ -2254,12 +2237,10 @@ html[data-theme-mode="light"] .hero .hero-bg-layer.active { opacity: .3; }
 @media (max-width: 360px) {
     .hero .hero-net a, .hero .hero-net .hn-here, .hero .hero-net .hn-more { font-size: .94rem; }
 }
-/* the floating moment cards stay at the edges: faded, and masked out of the centre so none sits behind the headline,
+/* the floating moment cards stay at the edges: faded, under the scrim's middle so none sits behind the headline,
    the AI line or the chips (the owner: "reduce BG") */
 .hero .hero-collage {
     opacity: .6;
-    -webkit-mask-image: radial-gradient(58% 62% at 50% 46%, transparent 55%, #000 82%);
-    mask-image: radial-gradient(58% 62% at 50% 46%, transparent 55%, #000 82%);
 }
 
 /* 12-20 (the owner: the stat cards were "super ugly and too long and not showing all the cool stats … think about layout

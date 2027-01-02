@@ -1030,7 +1030,7 @@ function renderHeroBackground(media, moments) {
     // Unless the server painted this frame (seo/pages.js): set it and restart the Ken Burns drift.
     // A frame already showing drifts anew: it goes for one frame drawn without it, never by a layout forced here (12-29).
     if (!(layers[0].style.backgroundImage || '').includes(frames[0])) {
-        layers[0].style.backgroundImage = `linear-gradient(var(--hero-veil, rgba(0,0,0,0.5)), var(--hero-veil, rgba(0,0,0,0.5))), url("${frames[0]}")`;
+        layers[0].style.backgroundImage = `url("${frames[0]}")`;
         if (layers[0].classList.contains('active')) {
             layers[0].classList.remove('active');
             requestAnimationFrame(() => requestAnimationFrame(() => { if (version === _heroBgVersion && !_heroBgActive) layers[0].classList.add('active'); }));
@@ -1048,9 +1048,8 @@ function renderHeroBackground(media, moments) {
         const pre = new Image();
         pre.onload = () => {
             if (version !== _heroBgVersion) return;
-            // The veil is part of the frame's own background rather than a filter or an overlay element: either of those
-            // becomes a second full-hero layer on top of an animating one. Its colour is the theme's (--hero-veil, style.css).
-            el.style.backgroundImage = `linear-gradient(var(--hero-veil, rgba(0,0,0,0.5)), var(--hero-veil, rgba(0,0,0,0.5))), url("${frames[idx]}")`;
+            // No veil over it: the layer is as faint as the picture should be (home.css), one layer less to draw.
+            el.style.backgroundImage = `url("${frames[idx]}")`;
             el.classList.add('active');   // it has rested since it last showed: its drift starts anew
             layers[_heroBgActive].classList.remove('active');
             _heroBgActive = next;
@@ -2968,6 +2967,20 @@ async function loadHomePastes(opts) {
 
 // Markup for a single stream card (live or recent). Extracted so the home page
 // can reconcile the live grid in place for real-time updates.
+// A live card wears its own frame as a soft backdrop under its words (plan ask 286). The frame is painted once into a
+// picture 48 px wide and shown as large as the card: that is a blur by itself. 2027-01-01: a CSS blur of 30 px over the
+// whole frame was worked out again for every live card on each step of a scroll. Painted whenever a live card's picture
+// arrives or changes; an NSFW card keeps none (data-no-back). A canvas that is only shown needs nobody's permission.
+function _liveBack(img) {
+    const card = img.closest && img.closest('.stream-card.is-live:not([data-no-back])');
+    if (!card || !img.closest('.stream-card-thumb') || !img.naturalWidth) return;
+    let back = card.querySelector(':scope > .live-back');
+    if (!back) { back = document.createElement('canvas'); back.className = 'live-back'; back.width = 48; back.height = 27; back.setAttribute('aria-hidden', 'true'); card.prepend(back); }
+    const small = document.createElement('canvas'); small.width = 12; small.height = 7;
+    for (const [c, from] of [[small, img], [back, small]]) { const x = c.getContext('2d'); if (!x) return; x.imageSmoothingQuality = 'high'; x.drawImage(from, 0, 0, c.width, c.height); }
+}
+document.addEventListener('load', (e) => { if (e.target && e.target.tagName === 'IMG') _liveBack(e.target); }, true);
+
 /**
  * The colour a card's picture sits on until it arrives (plan L52: "a fake thumbnail… so it is not jarring"): the
  * streamer's own profile colour, or one drawn from their name, so a grid fills in colour rather than grey boxes.
@@ -3129,9 +3142,8 @@ function streamCardHTML(s, isLive) {
     const shown = topics.filter((t) => t !== cat).slice(0, 2);
     // 286 ("when they're live … sets the background based on … their thumbnail"): a live card wears its own frame as a
     // soft backdrop (style.css .stream-card.is-live), a LIVE pill, and the live ring on the face.
-    const liveBg = isLive && !s.is_nsfw ? _liveBg(thumb) : '';
     return `
-        <a class="stream-card${isLive ? ' is-live' : ''}"${liveBg ? ` style="--live-bg:${esc(liveBg)}"` : ''}${ovLabelsAttr(s)}${typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : ''}${isLive ? ` data-topics="${esc(topics.join('|'))}" data-user="${esc(String(s.user_id || ''))}"` : ''} data-stream-id="${esc(String(s.id || ''))}"${typeof previewAttrs === 'function' ? previewAttrs(s.is_nsfw ? null : (isLive ? s : { preview_url: s.vod_preview_url, preview_webm_url: s.vod_preview_webm_url })) : ''} href="${esc(navUrl)}" onclick="return handleLinkClick(event, '${esc(navUrl)}')">
+        <a class="stream-card${isLive ? ' is-live' : ''}"${isLive && s.is_nsfw ? ' data-no-back' : ''}${ovLabelsAttr(s)}${typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : ''}${isLive ? ` data-topics="${esc(topics.join('|'))}" data-user="${esc(String(s.user_id || ''))}"` : ''} data-stream-id="${esc(String(s.id || ''))}"${typeof previewAttrs === 'function' ? previewAttrs(s.is_nsfw ? null : (isLive ? s : { preview_url: s.vod_preview_url, preview_webm_url: s.vod_preview_webm_url })) : ''} href="${esc(navUrl)}" onclick="return handleLinkClick(event, '${esc(navUrl)}')">
             <div class="stream-card-thumb" data-ov-preview-box style="--thumb-tint:${esc(_thumbTint(s))}" data-ov-labels-media>
                 ${thumbImg(thumb, 'fa-circle-nodes', s.title, !isLive && s.vod_id ? `/api/thumbnails/generate/vod/${s.vod_id}` : null)}
                 ${isLive && !s.is_nsfw ? _stageLive(s) : ''}
@@ -3200,13 +3212,6 @@ function renderStreamGrid(containerId, streams, isLive) {
     c.innerHTML = streams.map(s => streamCardHTML(s, isLive)).join('');
     if (empty) { empty.style.display = 'none'; c.appendChild(empty); }
     if (isLive) _liveCentreWatch(c);
-}
-
-/** A live card's backdrop: its own frame, only from our own addresses (a CSS url() never carries a stranger's). */
-function _liveBg(u) {
-    const v = String(u || '');
-    if (!/^(\/[^/]|https:\/\/([a-z0-9-]+\.)*openvibe\.(live|media|video)\/)/i.test(v) || /["'()\\\s]/.test(v)) return '';
-    return `url("${v}")`;
 }
 
 /**
@@ -3309,8 +3314,6 @@ function _updateLiveCard(card, s) {
     // Thumbnail: live cards render a placeholder icon (no <img>) until the first frame
     // is captured. Crossfade if an <img> exists, else swap the placeholder for one.
     if (s.thumbnail_url) {
-        const bg = _liveBg(s.thumbnail_url);
-        if (bg && !s.is_nsfw) card.style.setProperty('--live-bg', bg);
         const thumbBox = card.querySelector('.stream-card-thumb');
         const img = thumbBox && thumbBox.querySelector('img');
         if (img) {
