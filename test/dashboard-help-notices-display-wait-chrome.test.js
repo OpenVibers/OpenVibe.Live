@@ -47,6 +47,22 @@ window.runSettings=()=>{
     broadcastState.streams.clear();seed();
     return {failureFirst,failureLast,ordinaryOnly,endedOnly};
 };
+// A failed read of one metadata source is not a decision about any other source.
+window.runStreamSettings=()=>{
+    const unavailable={getVideoTracks:()=>{throw Error('fixture unavailable');}};
+    const live={readyState:'live',getSettings:()=>({displaySurface:'monitor'})};
+    const ended={readyState:'ended',getSettings:()=>({displaySurface:'monitor'})};
+    const ordinary={readyState:'live',getSettings:()=>({})};
+    const track=(t)=>({getVideoTracks:()=>[t]});
+    const show=(...slots)=>{broadcastState.streams.clear();slots.forEach((slot,i)=>broadcastState.streams.set(i,slot));seed();return state();};
+    const nextSlot=show({_screenStream:unavailable},{localStream:track(live)});
+    const sameSlotLocal=show({_screenStream:unavailable,localStream:track(live)});
+    const sameSlotScreen=show({_screenStream:track(ordinary),localStream:unavailable});
+    const noDisplay=show({_screenStream:unavailable,localStream:track(ordinary)},{localStream:track(ended)});
+    const afterEnd=show({_screenStream:unavailable,localStream:track(ended)});
+    show();
+    return {nextSlot,sameSlotLocal,sameSlotScreen,noDisplay,afterEnd};
+};
 `;
 (async()=>{
     const tmpDir=fs.mkdtempSync(path.join(os.tmpdir(),'ov-notice-wait-'));
@@ -65,6 +81,9 @@ window.runSettings=()=>{
                 const settings=await p.evaluate('runSettings()');
                 for(const k of ['failureFirst','failureLast'])assert.deepEqual(settings[k],waiting,label+' unreadable metadata keeps checking: '+k);
                 for(const k of ['ordinaryOnly','endedOnly'])assert.deepEqual(settings[k],visible,label+' neutral metadata control: '+k);
+                const streams=await p.evaluate('runStreamSettings()');
+                for(const k of ['nextSlot','sameSlotLocal','sameSlotScreen'])assert.deepEqual(streams[k],waiting,label+' independent metadata source: '+k);
+                for(const k of ['noDisplay','afterEnd'])assert.deepEqual(streams[k],visible,label+' non-display or ended metadata: '+k);
                 console.log(label+': pending/overlap/cancel/end/stop and per-item metadata controls');
             }finally{await p.close();}
         }

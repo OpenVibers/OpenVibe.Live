@@ -7434,13 +7434,13 @@ function _loadMediaPipScriptOnce(src) {
     if (!src) return Promise.reject(new Error('Missing script URL'));
     if (_mediaPipScriptPromises.has(src)) return _mediaPipScriptPromises.get(src);
 
-    const promise = new Promise((resolve, reject) => {
+    const request = new Promise((resolve, reject) => {
         const key = encodeURIComponent(src);
         const existing = document.querySelector(`script[data-external-src="${key}"]`);
         if (existing) {
             if (existing.dataset.loaded === 'true') return resolve();
             existing.addEventListener('load', () => resolve(), { once: true });
-            existing.addEventListener('error', () => reject(new Error(`Failed to load ${src}`)), { once: true });
+            existing.addEventListener('error', () => { existing.remove(); reject(new Error(`Failed to load ${src}`)); }, { once: true });
             return;
         }
 
@@ -7452,10 +7452,15 @@ function _loadMediaPipScriptOnce(src) {
             script.dataset.loaded = 'true';
             resolve();
         };
-        script.onerror = () => reject(new Error(`Failed to load ${src}`));
+        script.onerror = () => { script.remove(); reject(new Error(`Failed to load ${src}`)); };
         document.head.appendChild(script);
     });
 
+    // A failed asset must not keep either a dead tag or a rejected promise for the next request.
+    const promise = request.catch((err) => {
+        if (_mediaPipScriptPromises.get(src) === promise) _mediaPipScriptPromises.delete(src);
+        throw err;
+    });
     _mediaPipScriptPromises.set(src, promise);
     return promise;
 }

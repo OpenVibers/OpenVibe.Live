@@ -62,6 +62,18 @@
 .recap-vod-body b { font-size: 1.05rem; } .recap-vod-body b i { color: var(--g); margin-right: 4px; }
 .recap-vod-body span { font-size: 0.84rem; color: var(--text-secondary); }
 .recap-share { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 20px; }
+/* Who sees this report (the streamer's box, and the chip everyone else let in by link or by name sees). */
+.recap-aud-chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--bg-tertiary); color: var(--text-secondary); font-size: 0.76rem; font-weight: 700; white-space: nowrap; }
+.recap-aud-chip i { font-size: 0.7rem; }
+.recap-own { display: flex; align-items: flex-start; gap: 10px; margin: 0 0 16px; padding: 12px 14px; border-radius: 14px; border: 1px solid var(--border); background: var(--bg-secondary); }
+.recap-own-icon { flex: none; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 10px; background: var(--bg-tertiary); color: var(--g); }
+.recap-own > div { min-width: 0; }
+.recap-own-who { margin: 0; font-size: 0.95rem; }
+.recap-own-line { margin: 2px 0 0; color: var(--text-secondary); font-size: 0.86rem; }
+@media (pointer: coarse) {
+    .recap-share .btn, .recap-share button { min-height: 44px; }
+}
 .recap-more { display: grid; gap: 8px; }
 .recap-more-item { display: grid; grid-template-columns: 34px 1fr auto; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px; background: var(--bg-tertiary); border: 1px solid var(--border); text-decoration: none; color: var(--text-primary); }
 .recap-more-item:hover { border-color: var(--g); }

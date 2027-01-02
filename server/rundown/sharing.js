@@ -171,16 +171,27 @@ function maySee(eff, { ownerUserId = null, viewer = null } = {}) {
     return false;
 }
 
-/** The Share sheet's description of an episode: its title and where it lives. */
+/** The Share sheet's description of an episode: its title and where it lives. A stream whose after-show report
+ *  opened the sheet before the desk wrote it up has no episode title: the report's headline and its own page are
+ *  the description instead (the report follows this same setting). */
 async function describe(ref) {
     const id = Number(ref && ref.id);
     if (!Number.isSafeInteger(id) || id <= 0) return {};
     const ep = await db.get('SELECT title FROM rundown_episodes WHERE stream_id = ?', [id]);
     let base = 'https://openvibe.live';
     try { base = String(require('../config').baseUrl || base).replace(/\/+$/, ''); } catch { /* */ }
+    if (ep && ep.title) {
+        return { title: ep.title, link: `${base}/rundown/e/${id}`, roles: ['viewer'], transferable: false };
+    }
+    let headline = null;
+    try {
+        const row = await db.get('SELECT json FROM stream_recaps WHERE stream_id = ?', [id]);
+        const parsed = row && row.json ? JSON.parse(row.json) : null;
+        headline = parsed && parsed.write && parsed.write.headline ? String(parsed.write.headline) : null;
+    } catch { headline = null; }
     return {
-        title: ep && ep.title ? ep.title : 'Episode',
-        link: `${base}/rundown/e/${id}`,
+        title: headline || 'Episode',
+        link: `${base}${headline ? `/recap/${id}` : `/rundown/e/${id}`}`,
         roles: ['viewer'],
         transferable: false,
     };
