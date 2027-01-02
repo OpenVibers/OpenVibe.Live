@@ -1573,6 +1573,21 @@ async function saveRecordingVisibility() {
 
 /* The dashboard uses the same saved preferences as Go live, with the VOD switch scoped to each Live-owned slot. */
 let _dashStreamSwitchRead = 0;
+/* Saves still in flight, by person and switch ("7:about", "7:slot:3"). A read that starts while one is
+   pending would show the old value and enable it; the loader waits for the save to settle, then reads. */
+const _dashSwitchPending = new Map();
+function _dashTrackSwitchWrite(key, write) {
+    const settled = Promise.allSettled([_dashSwitchPending.get(key), write]).then(([before, now]) => {
+        if (_dashSwitchPending.get(key) === settled) _dashSwitchPending.delete(key);
+        return before.value === true || now.status === 'rejected';
+    });
+    _dashSwitchPending.set(key, settled);
+    return write;
+}
+async function _dashSwitchSettled(prefix) {
+    const waiting = [..._dashSwitchPending].filter(([key]) => key.startsWith(prefix)).map(([, p]) => p);
+    return (await Promise.all(waiting)).includes(true);  // true: one of them was not saved
+}
 function _dashSummaryOn(ch) {
     return (ch.ai_overview_pref || (Number(ch.hide_ai_overview) ? 'hide' : 'auto')) !== 'hide';
 }
@@ -1594,7 +1609,7 @@ async function loadDashboardStreamSwitches() {
     rows.replaceChildren();
     aiStatus.textContent = recStatus.textContent = 'Loading…';
     if (!uid) { aiStatus.textContent = recStatus.textContent = 'Sign in to change your settings.'; return; }
-    const bind = (input, status, saved, save, message) => {
+    const bind = (input, status, key, saved, save, message) => {
         input.checked = saved;
         input.disabled = false;
         input.onchange = async () => {
@@ -1603,7 +1618,7 @@ async function loadDashboardStreamSwitches() {
             input.disabled = true;
             status.textContent = 'Saving…';
             try {
-                await save(on);
+                await _dashTrackSwitchWrite(`${uid}:${key}`, save(on));
                 if (!current() || !input.isConnected) return;
                 saved = on;
                 status.textContent = message(on);
@@ -1615,22 +1630,28 @@ async function loadDashboardStreamSwitches() {
         };
     };
     const loadAbout = async () => {
+        let failed = false;
         try {
+            if (_dashSwitchPending.has(`${uid}:about`)) { aiStatus.textContent = 'Saving…'; failed = await _dashSwitchSettled(`${uid}:about`); }
+            if (!current()) return;
             const data = await api('/streams/channel'), ch = data?.channel || data;
             if (!ch || typeof ch !== 'object' || (!('ai_overview_pref' in ch) && !('hide_ai_overview' in ch))) throw Error('No channel setting');
             if (!current()) return;
-            aiStatus.textContent = '';
-            bind(box, aiStatus, _dashSummaryOn(ch), on => api('/streams/channel', {
+            aiStatus.textContent = failed ? 'Could not save that. Try again.' : '';
+            bind(box, aiStatus, 'about', _dashSummaryOn(ch), on => api('/streams/channel', {
                 method: 'PUT', body: { ai_overview_pref: on ? 'show' : 'hide', hide_ai_overview: on ? 0 : 1 }
             }), on => on ? 'The AI summary shows in your About.' : 'The AI summary is hidden from your About.');
         } catch { if (current()) aiStatus.textContent = 'Could not load your AI summary setting.'; }
     };
     const loadSlots = async () => {
+        let failed = false;
         try {
+            if ([..._dashSwitchPending.keys()].some(key => key.startsWith(`${uid}:slot:`))) { recStatus.textContent = 'Saving…'; failed = await _dashSwitchSettled(`${uid}:slot:`); }
+            if (!current()) return;
             const data = await api('/streams/managed');
             if (!Array.isArray(data?.managed_streams)) throw Error('No slot settings');
             if (!current()) return;
-            recStatus.textContent = '';
+            recStatus.textContent = failed ? 'Could not save that. Try again.' : '';
             for (const slot of data.managed_streams) {
                 if (slot?.ingest_authority !== 'live' || !Number.isSafeInteger(Number(slot.id)) || Number(slot.id) <= 0 || !('slot_vod_recording_enabled' in slot)) continue;
                 const label = document.createElement('label'); label.className = 'ovk-set-row ovk-set-switch';
@@ -1641,7 +1662,7 @@ async function loadDashboardStreamSwitches() {
                 const input = document.createElement('input'); input.type = 'checkbox'; input.className = 'ovk-switch';
                 input.setAttribute('role', 'switch');
                 label.append(words, input); rows.append(label);
-                bind(input, recStatus, _dashVodOn(slot), on => api(`/streams/managed/${Number(slot.id)}`, {
+                bind(input, recStatus, `slot:${Number(slot.id)}`, _dashVodOn(slot), on => api(`/streams/managed/${Number(slot.id)}`, {
                     method: 'PUT', body: { slot_vod_recording_enabled: on ? 1 : 0 }
                 }), on => title.textContent + (on ? ': recording on.' : ': recording off.'));
             }

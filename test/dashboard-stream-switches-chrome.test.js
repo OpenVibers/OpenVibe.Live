@@ -17,14 +17,15 @@ const dash = read('js/dashboard.js'), code = dash.slice(dash.indexOf('let _dashS
 assert.ok(cards.includes('id="dash-ai-about"') && code.includes('function loadDashboardStreamSwitches'));
 const script = source => '<script>' + source.replace(/<\/script/gi, '<\\/script') + '</script>';
 const setup = `
-let currentUser={id:1}, savedAbout=false, savedVod=true, refused=false, writes=0;
+let currentUser={id:1}, savedAbout=false, savedVod=true, refused=false, writes=0, hold=null, release=null;
+const holdWrites=()=>{hold=new Promise(r=>{release=()=>{hold=null;r();};});};
 const api=async (name, opts)=>{
     if(!opts) return name==='/streams/channel' ? {channel:{ai_overview_pref:savedAbout?'show':'hide'}} : {managed_streams:[
         {id:1,title:'Morning',ingest_authority:'live',slot_vod_recording_enabled:savedVod?1:0},
         {id:2,title:'Evening',ingest_authority:'live',slot_vod_recording_enabled:0},
         {id:3,title:'Other',ingest_authority:'openre',slot_vod_recording_enabled:1}
     ]};
-    writes++; if(refused) throw Error('Not saved');
+    writes++; if(hold) await hold; if(refused) throw Error('Not saved');
     if(name==='/streams/channel') savedAbout=opts.body.ai_overview_pref==='show';
     else if(name.endsWith('/1')) savedVod=opts.body.slot_vod_recording_enabled===1;
 };
@@ -66,6 +67,21 @@ async function activate(p, selector, touch) {
                 await p.evaluate('refused=false;loadDashboardStreamSwitches()');
                 await h.eventually(async()=>assert.deepEqual((await view(p)).checked,[true,false,false],label+' reload reflects saved values'));
                 assert.equal((await view(p)).writes,3,label+' only explicit interactions');
+                // return-during-save: reopen Home while a slot save is still in flight.
+                const held=`(()=>{const i=document.querySelector('#dash-vod-recording-slots input');return {saving:document.getElementById('dash-vod-recording-status').textContent.startsWith('Saving'),enabled:!!i&&!i.disabled};})()`;
+                for(const [refuse,want,say] of [[false,true,'commit'],[true,true,'refusal']]){
+                    await p.evaluate('holdWrites();refused='+refuse);
+                    const before=(await view(p)).writes;
+                    await activate(p,'#dash-vod-recording-slots input',touch);
+                    await h.eventually(async()=>assert.equal((await view(p)).writes,before+1,label+' '+say+' save started'));
+                    await p.evaluate('void loadDashboardStreamSwitches()');
+                    await h.eventually(async()=>assert.deepEqual(await p.evaluate(held),{saving:true,enabled:false},label+' '+say+': no switch enabled before the save settles'));
+                    await p.evaluate('release()');
+                    await h.eventually(async()=>{const v=await view(p);assert.deepEqual([v.checked[1],v.enabled,v.savedVod],[want,true,want],label+' '+say+' reread after settlement');});
+                    assert.equal(await p.evaluate(`document.getElementById('dash-vod-recording-status').textContent.startsWith('Could not save')`),refuse,label+' '+say+' says whether it saved');
+                    await p.evaluate('refused=false');
+                }
+                assert.equal((await view(p)).writes,5,label+' one write per held interaction');
                 console.log(label+': switches, touch/keyboard, refusal/reload and targets pass');
             }finally{await p.close();await ctx.dispose();}
         }
