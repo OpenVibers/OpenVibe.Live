@@ -1340,6 +1340,8 @@ async function dashBulkActionByAge() {
             const uc = result?.updated?.clips || 0;
             toast(`${verb}: ${uv} VOD(s), ${uc} clip(s)`, 'success');
         }
+        const failed = (result?.failed?.vods || 0) + (result?.failed?.clips || 0);
+        if (failed > 0) toast(`${failed} item(s) could not be changed. Try again later.`, 'warning');
 
         if (deleteVods) loadDashVods();
         if (deleteClips) {

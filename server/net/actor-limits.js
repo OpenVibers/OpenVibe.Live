@@ -14,7 +14,7 @@
  * process: a restart forgets them.
  *
  * Never counted: device and broadcast traffic that must keep flowing — robot controls, ONVIF, kiosks,
- * RobotStreamer publishing, recording chunks and finalize, live thumbnails, broadcaster heartbeats and diag logs —
+ * recording chunks and finalize, live thumbnails, broadcaster heartbeats and diag logs —
  * and /api/auth (its own limiter). Everything outside /api (/internal, /whip, /metrics, …) is never seen here.
  */
 'use strict';
@@ -25,7 +25,7 @@ const num = (v, d) => { const n = parseInt(v, 10); return Number.isFinite(n) && 
 
 /** Writes never counted per actor (paths relative to /api). */
 const EXEMPT = [
-    /^\/auth\//, /^\/kiosk(\/|$)/, /^\/robotstreamer(\/|$)/,
+    /^\/auth\//, /^\/kiosk(\/|$)/,
     /^\/vods\/stream\/[^/]+\/(chunk|finalize)$/, /^\/thumbnails\/live(\/|$)/,
     /^\/streams\/[^/]+\/heartbeat$/, /^\/streams\/diag-log$/,
 ];

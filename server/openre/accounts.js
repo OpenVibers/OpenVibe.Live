@@ -67,4 +67,37 @@ async function accountsOf(userId) {
     return rows.length ? rows : null;
 }
 
-module.exports = { accountsOf, connectUrl, PLATFORMS };
+/**
+ * A place without a key (the add form): true when this person's restreams go through OpenRestream and their account of
+ * this platform is connected there with the `video` right, so its OPENRE_ACCOUNT_KEYS fills the key at go-live. A
+ * connection only Live has (`from: 'live'`) gives OpenRestream no key, and OpenRestream away is not connected.
+ */
+async function givesKey(userId, platform) {
+    if (!PLATFORMS.includes(platform)) return false;
+    const rows = await accountsOf(userId).catch(() => null);
+    const a = (rows || []).find((x) => x.platform === platform);
+    return !!a && a.state === 'connected' && !a.from && a.can.includes('video');
+}
+
+/**
+ * Disconnect (the panel's question first): OpenRestream forgets the person's account of this platform
+ * (DELETE /api/v1/accounts/:platform, in their name), then the rows as they are now: { accounts, removed }. accounts is
+ * null when that read fails: the account is gone all the same. A connection only Live has is not OpenRestream's to
+ * forget; it stays, and reads connected (`from: 'live'`). Refused: { status: 404 } while the part is not there.
+ */
+async function disconnect(userId, platform) {
+    const off = () => Object.assign(new Error('Your accounts are not on right now.'), { status: 404, code: 'accounts.off' });
+    if (!PLATFORMS.includes(platform) || !client.enabled()) throw off();
+    if (await require('./restream-by').restreamBy(userId) !== 'openre') throw off();
+    const subject = await require('../auth/identity-sync').subjectOf(userId);
+    if (!subject) throw off();
+    try {
+        await client.request('DELETE', `/api/v1/accounts/${platform}`, { subject });
+    } catch (err) {
+        if (err.status === 404) throw off();
+        throw err;
+    }
+    return { accounts: await accountsOf(userId).catch(() => null), removed: true };
+}
+
+module.exports = { accountsOf, givesKey, connectUrl, disconnect, PLATFORMS, NAMES };

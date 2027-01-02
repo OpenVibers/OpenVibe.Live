@@ -70,7 +70,7 @@ const cookieParser = require('cookie-parser');
 const rateLimit = drill.enabled ? () => (req, res, next) => next() : require('express-rate-limit');
 const config = require('./config');
 const assets = require('./web/assets');
-const { sendDocument } = require('./web/document-response');
+const { sendDocument, warmHomeShell } = require('./web/document-response');
 const { applyStandaloneCsp, documentProfile } = require('./web/standalone-csp');
 const cache = require('openvibe-shared/cache-policy');
 // Starts the event-loop delay histogram at boot so the first diagnostics window is complete.
@@ -986,6 +986,7 @@ app.get('/embed/:username', require('./streaming/channel-embed').page);
 // A stream's popout: only its picture and sound, the whole window, a volume (12-02; a browser source or a window).
 app.get(['/@:username/popout', '/@:username/:slot/popout'], require('./streaming/channel-embed').popout);
 app.use('/api/cam', require('./cam/routes'));                // the cam button: a viewer takes a still of a live stream
+app.use('/api/polls', require('./polls/routes').router);   // Everybody plays: one poll from every chat (LIVE_POLLS, off)
 app.use('/api/comments', commentRoutes);
 // Step 8's operator view: why each kind is (not) advertised, behind the admin guard.
 require('./streaming/capabilities').mountAdminCapabilities(app, {
@@ -1007,7 +1008,6 @@ app.use('/api/admin/rundown', require('./rundown/admin').router);
 app.use('/api/admin', adminRoutes);
 app.use('/api/mod', require('./admin/mod-routes'));
 app.use('/api/mod', require('./admin/archive-requests-routes').createArchiveRequestsRouter());
-app.use('/api/robotstreamer', (req, res) => res.status(410).json({ error: 'No longer served' }));
 app.use('/api/restream', restreamRoutes);
 // Stream thumbnails are public pictures other OpenVibe sites show (the network's front door lists who is live), so
 // they may be embedded cross-site; everything else keeps helmet's same-origin resource policy.
@@ -1254,6 +1254,11 @@ app.get(/^\/obs\/alerts\/[A-Za-z0-9_.-]{1,40}\/?$/, (req, res) => {
 //   /obs/viewers/<username>[/<slot>]?show=total|platforms&logos=0&bg=1&size=<px>&label=0&align=left|center|right
 app.get(/^\/obs\/viewers\/[A-Za-z0-9_.-]{1,40}(?:\/[A-Za-z0-9_.-]{1,80})?\/?$/, (req, res) => {
     sendDocument(res, 'obs/viewers.html');
+});
+
+// Everybody plays (LIVE_POLLS): the running poll's bars, then its result for 15 s, on a transparent ground.
+app.get(/^\/obs\/poll\/[A-Za-z0-9_.-]{1,40}(?:\/[A-Za-z0-9_.-]{1,80})?\/?$/, (req, res) => {
+    sendDocument(res, 'obs/poll.html');
 });
 
 // New overlay routes — per-slot and global
@@ -1610,8 +1615,8 @@ async function start() {
         // OBS started: the chats of their other platforms and their AI bots start with the ingest (streaming/on-air.js).
         require('./streaming/on-air').start(streamId).catch((err) => console.warn(`[RTMP] stream ${streamId}: ${err.message}`));
     });
-    rtmpServer.on('unpublish', ({ streamId }) => {
-        restreamManager.stopAllForStream(streamId);
+    rtmpServer.on('unpublish', ({ streamId, lost }) => {
+        restreamManager.stopAllForStream(streamId, { lost });   // lost: OBS went without a goodbye
         // OBS stopped: the chat relays and AI bots end with the ingest.
         require('./streaming/on-air').stop(streamId);
     });
@@ -1669,6 +1674,8 @@ async function start() {
     // identical to run by hand, in dev, or on a box that has not been switched over.
     const socketActivated = process.env.LISTEN_FDS === '1' && Number(process.env.LISTEN_PID) === process.pid;
     if (socketActivated) console.log('[Server] socket-activated: listening on the socket systemd handed us (fd 3)');
+    // Static files only: prepare the home's existing render caches before the first accepted request.
+    warmHomeShell();
     server.listen(socketActivated ? { fd: 3 } : { port: config.port, host: config.listenHost }, async () => {
         console.log('');
         console.log(`[Server] HTTP server:  http://${config.host}:${config.port}`);
@@ -1787,7 +1794,7 @@ async function start() {
 
     // 8. Start stale stream heartbeat cleanup (every 60 seconds)
     let heartbeatCleanupRunning = false;
-    // Browser and WHIP streams with no media for 30 minutes end (server/streaming/dead-air.js).
+    // Browser, WHIP, OBS and JSMPEG streams with no media for 30 minutes end (server/streaming/dead-air.js).
     const deadAir = require('./streaming/dead-air').createDeadAir({ limitMs: Math.max(5, Number(process.env.LIVE_DEAD_AIR_MINUTES) || 30) * 60 * 1000 });
     /** Everything a stream that is gone needs: ended, its recording finalized, its bridges, restreams and room closed. */
     async function endGoneStream(stream, reason) {
@@ -1806,13 +1813,13 @@ async function start() {
         chatRelayService.stopForStream(stream.id);
         // Stop AI chatbots for this stream
         try { require('./integrations/ai-chatbot-service').stopForStream(stream.id); } catch { /* non-critical */ }
-        // Stop any active restreams for this stream
-        restreamManager.stopAllForStream(stream.id);
+        // Stop any active restreams for this stream: a stall Live gives up on is a loss, OpenRestream holds its feed
+        restreamManager.stopAllForStream(stream.id, { lost: true });
         // Close signaling room and notify viewers
         broadcastServer.endStream(stream.id);
         const user = await db.getUserById(stream.user_id);
         if (stream.protocol === 'jsmpeg' && user) {
-            jsmpegRelay.destroyChannel(user.stream_key);
+            jsmpegRelay.destroyChannel(stream.managed_stream_key || user.stream_key);   // a slot's relay has the slot's key
         } else if (stream.protocol === 'webrtc') {
             webrtcSFU.closeRoom(`stream-${stream.id}`);
         }
@@ -1838,24 +1845,27 @@ async function start() {
                 await endGoneStream(stream, 'heartbeat_lost');
             }
 
-            // Dead air (server/streaming/dead-air.js): a browser or WHIP stream whose page heartbeats while its
-            // producers receive nothing ends like a stale stream, and the streamer is told why.
-            const browserLive = await db.all(`SELECT id, user_id, protocol FROM streams WHERE is_live = 1 AND protocol IN ('webrtc', 'browser', 'screen')`);
-            deadAir.keep(new Set(browserLive.map((x) => x.id)));
-            for (const stream of browserLive) {
+            // Dead air (server/streaming/dead-air.js): a browser, WHIP, OBS or JSMPEG stream that receives nothing ends
+            // like a stale stream (a silent OBS has its connection closed first), and the streamer is told why.
+            const measured = await db.all(`SELECT s.id, s.user_id, s.protocol, m.stream_key AS managed_stream_key FROM streams s
+                LEFT JOIN managed_streams m ON m.id = s.managed_stream_id
+                WHERE s.is_live = 1 AND s.protocol IN ('webrtc', 'browser', 'screen', 'rtmp', 'jsmpeg')`);
+            await require('./streaming/dead-air').sweep(measured, {
+                deadAir, sfu: webrtcSFU, rtmp: rtmpServer, jsmpeg: jsmpegRelay, streamKeyOf: getStreamKey,
                 // A WebRTC session OpenRestream holds (a robot's camera, Live #1114) never reaches this SFU: it has no
                 // producer bytes here at all, and was ended as dead air after a few minutes (11-30, the owner's robot, twice).
                 // OpenRestream ends a publisher that goes silent itself (its media watchdog), and the mirror ends the row.
-                if (await require('./openre/mirror').hasLiveSession(stream.id)) continue;
-                if (!deadAir.observe(stream.id, await webrtcSFU.producerBytes(`stream-${stream.id}`))) continue;
-                console.log(`[Heartbeat] Ending stream ${stream.id}: no video or audio for ${Math.round(deadAir.limitMs / 60000)} minutes (dead air)`);
-                await endGoneStream(stream, 'dead_air');
-                require('./utils/notify').pushNotification({
-                    user_id: stream.user_id, type: 'STREAM_SUMMARY', category: 'stream', title: 'Your stream was ended',
-                    message: `No video or audio reached OpenVibe for ${Math.round(deadAir.limitMs / 60000)} minutes, so your stream was ended and its recording saved. Go live again whenever you are ready.`,
-                    url: 'https://openvibe.live/broadcast',
-                });
-            }
+                held: (stream) => require('./openre/mirror').hasLiveSession(stream.id),
+                end: async (stream) => {
+                    console.log(`[Heartbeat] Ending stream ${stream.id}: no video or audio for ${Math.round(deadAir.limitMs / 60000)} minutes (dead air)`);
+                    await endGoneStream(stream, 'dead_air');
+                    require('./utils/notify').pushNotification({
+                        user_id: stream.user_id, type: 'STREAM_SUMMARY', category: 'stream', title: 'Your stream was ended',
+                        message: `No video or audio reached OpenVibe for ${Math.round(deadAir.limitMs / 60000)} minutes, so your stream was ended and its recording saved. Go live again whenever you are ready.`,
+                        url: 'https://openvibe.live/broadcast',
+                    });
+                },
+            });
 
             // Also finalize recordings whose stream already ended (finalize was never called)
             try {
@@ -1982,6 +1992,7 @@ async function startDrill() {
     // Its port taken: stop (the process-wide handler would log EADDRINUSE and keep running unready).
     server.once('error', (err) => { console.error(`[Drill] HTTP server: ${err.message}`); process.exit(1); });
     // Never fd 3: a drill does not serve on a socket systemd handed over (assertSafe refuses that too).
+    warmHomeShell();  // only static files, also safe in the read-only drill
     server.listen({ port: config.port, host: config.listenHost }, () => {
         _bootComplete = true;
         console.log(`[Drill] Ready: http://${config.host}:${config.port} (reads only)`);

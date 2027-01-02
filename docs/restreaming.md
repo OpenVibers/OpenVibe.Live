@@ -88,10 +88,10 @@ whatever was created (PlainTransports, the SDP file) is closed.
 |---|---|---|
 | Streamer ends the stream | `DELETE /api/streams/:id` | chat relays, AI bots, restreams (via room close), voice channel |
 | Broadcaster socket gone for 60 s | `broadcast-server.js` grace timer → `_stopForwarders()` | restreams, chat relays, AI bots |
-| OBS stops (RTMP `donePublish`) | `index.js` `rtmpServer.on('unpublish')` | restreams, chat relays, AI bots |
+| OBS stops (RTMP `donePublish`) | `index.js` `rtmpServer.on('unpublish')` | restreams, chat relays, AI bots (with the hold on, a feed to OpenRestream lost without a goodbye is held there: see [The stream that never drops](#the-stream-that-never-drops)) |
 | WHIP session ends | `whip-handler.js` `endActiveWhipStream` | restreams, chat relays, AI bots, room |
 | No heartbeat for 5 min | `index.js` stale sweep | chat relays, AI bots, restreams, room |
-| No video or audio for 30 min, page still open (dead air, `LIVE_DEAD_AIR_MINUTES`) | `index.js` stale sweep + `streaming/dead-air.js` (the SFU room's producer bytes, read each minute); the streamer gets a notification | the same as a stale stream |
+| No video or audio for 30 min, page or OBS still connected (dead air, `LIVE_DEAD_AIR_MINUTES`) | `index.js` stale sweep + `streaming/dead-air.js` (read each minute: the SFU room's producer bytes, a connected OBS's media messages, counted again from a reconnect, the JSMPEG relay's last bytes); a silent OBS has its connection closed once its stream is ended (while it is being ended, a reconnect on its key is refused and no reconnect grace is kept; after it, OBS gets a new stream); the streamer gets a notification | the same as a stale stream |
 | Admin force-end | `DELETE /api/admin/streams/:id` | restreams, chat relays, AI bots, room, SFU room, voice channel |
 
 ## Dashboard
@@ -146,6 +146,45 @@ The viewer counts (`getExternalViewerCountsForUser`, `POST /viewer-counts`) and 
 `channelView`), each answer kept 15 s so a busy channel page asks OpenRestream a few times a minute; a
 change through the tab is seen at once.
 
+### The stream that never drops
+
+When OBS's connection goes away, the places of a person on OpenRestream keep the stream, with a "Back in a moment"
+card, for the person's own minutes there (off, 2, 5, 15 or 60; 5 to begin with), and a come-back goes on as the same
+stream everywhere. OpenRestream holds a session whose source was lost (its `OPENRE_HOLD`); Live's part is to not end it.
+`LIVE_OPENRE_HOLD=on` switches that on (off by default: every loss ends the session, as before).
+
+- **An end** ends the session there at once: an encoder that says goodbye (RTMP `FCUnpublish`, `deleteStream` or
+  `closeStream` before its socket closes: `rtmp-server.js` `saidGoodbye`), End pressed on any device or through the
+  API (`DELETE /api/streams/:id`), staff ending it, a Stop pressed on one of the places, End now in the Restream tab,
+  and going live with another slot or kind (the studio after OBS).
+- **A loss** is not an end: OBS's socket gone with none of these (the process killed, the cable pulled, a timeout), a
+  stall Live gives up on (the stale sweep), a Live restart. `restream-manager.js stopAllForStream(id, { lost: true })`
+  lets the feed go without an end (`live-feed.js release`); Live keeps it as held.
+- Live's own stream does exactly what it did: it waits 90 s for the same key (`resume-grace.js`) and then ends, with its
+  page, notices, recording and points as before.
+- **A come-back** announces the same slot and kind again. Within Live's 90 s it is the same Live stream; after them it
+  is a new one, and OpenRestream goes on in the held session (201 `resumed`), so no platform reconnects. OBS lost again
+  before OpenRestream's answer to that announce lands is a loss too: the session stays held, and the late answer
+  (`live-feed.js settleLate`) ends nothing; a goodbye then ends it once.
+- **An end that does not reach OpenRestream** (5xx, timeout) keeps the session held: End now answers 502 and can be
+  pressed again; a held session is forgotten only once OpenRestream confirmed the end (or has it no more: 404, 409).
+- **An end still on its way when OBS comes back** (OpenRestream slow): a second press waits for the first, and a
+  come-back answered with the session being ended waits for that end and is announced again, into a new session, so it
+  is never left fed to the session the end takes down (`live-feed.js endedByLive`).
+- **Nobody comes back:** OpenRestream ends the session by itself after the person's minutes.
+
+While a session is held, the Restream tab has one line above the places (`public/js/restream-hold.js`):
+"Your places show 'Back in a moment' for up to 4 more minutes", with **End now**, which ends it on every place.
+`GET /api/restream/hold?managed_stream_id=N` answers `{ held, minutes_left, since }` (`minutes_left` null when the
+person's minutes could not be read there; `held: false` when OBS came back while OpenRestream was read, or the minutes
+are over); `POST /api/restream/hold/end { managed_stream_id }` ends it (`ended: false` when nothing was held any more:
+the tab then says so, not "Ended"; 502 when OpenRestream was not reached). Only the person's own slot is found. The tab
+asks again every 30 s while the Restreams fold is open and the page in view, held or not, and at once when the fold is
+opened, so a loss after the panel was opened gets its line without a reload.
+
+So far only OBS (RTMP) streams are held; the studio, phones, WHIP and JSMPEG end their session on a loss as before. The
+minutes and the card's two colours are set on OpenRestream's stream page for now.
+
 ### Moving everybody over
 
 OpenRestream's `scripts/migrate-from-live.js` copies the destinations; Live's half is
@@ -167,8 +206,9 @@ is moved again only by hand.
 ### One chat and your accounts
 
 Under the places in the Go live panel's Restreams fold there is one more part, closed to one line until
-it is opened. Each half is there only while its own server has it switched on. With both off, the tab is
-the same as before, pixel for pixel.
+it is opened. It is there only while OpenRestream has the accounts on, and each switch in it only while its own
+server has it on. With them off, the tab is the same as before, pixel for pixel. Opened, it has, in this order:
+the accounts, One chat everywhere, One title everywhere and Ban once ("Post when I go live" is its own row after it).
 
 - **One chat everywhere** reads and saves Chat's `/api/chat/one-chat` (`CHAT_OPENRE_OUT` on Chat). It has
   the streamer's switch, whether anons count, and where it writes now: the connected accounts that may
@@ -177,14 +217,88 @@ the same as before, pixel for pixel.
 - **Your accounts** reads `GET /api/restream/accounts` (`server/openre/accounts.js`). Live's server asks
   OpenRestream's `GET /api/v1/accounts` in the person's name (`OPENRE_ACCOUNTS` there; a 404 or no answer
   means no part). Each of Twitch, Kick and YouTube is connected, "connect again" with OpenRestream's reason,
-  or has a Connect link. The link goes to OpenRestream's `/accounts/<platform>/connect?for=video` (`video,chat`
-  while One chat everywhere is on) and comes back to `/broadcast?restreams=accounts`, which opens this part.
-  A platform Live already has a connection for counts as connected, so nobody is asked twice. While this
-  browser is live, the link opens a new tab so the stream goes on.
+  or has a Connect link. The link goes to OpenRestream's `/accounts/<platform>/connect?for=…` and comes back to
+  `/broadcast?restreams=accounts`, which opens this part. It asks for what is switched on, never more: `video`
+  always, `chat` while One chat everywhere is on, `channel` while One title everywhere is on and `moderate`
+  while Ban once is on (the last two on Twitch and Kick only). A connected account without the right a switch
+  that is on needs says so on its row ("Connected, but it may not change your title yet") with "Connect
+  again", which asks for the missing rights together with the ones it has (`can`). Nobody whose switches need
+  nothing new is asked again. A platform Live already has a connection for counts as connected, so nobody is
+  asked twice. While this browser is live, the link opens a new tab so the stream goes on.
+  **Disconnect** asks one question first, saying what stops, then `DELETE /api/restream/accounts/:platform`
+  (OpenRestream's `DELETE /api/v1/accounts/:platform`, in the person's name) answers `{ accounts, removed }`.
+  A connection only Live has is not offered a Disconnect here.
+- **One title everywhere** (`GET/PUT /api/restream/one-title`, `server/openre/one-title.js`) sits beside the
+  accounts while OpenRestream has it on (`OPENRE_CHANNEL_INFO` and `OPENRE_ACCOUNTS` there: its
+  `GET /api/v1/categories` answers 404 while off). Each streamer switches it on (`users.one_title`, off to begin
+  with). Then the title and category of a slot go to their Twitch and Kick through OpenRestream's
+  `PUT /api/v1/streams/:id/channel-info`, in their name: from the Go live panel, Auto title, the API and going
+  live. Only the owner's own change goes, as they wrote it (nothing added: Twitch's simulcast rules), once per
+  change; going live sends again only what did not reach every platform. A slot that is not on air while another
+  one is does not change the channel. The part says per platform what happened, with a "Connect again" link that
+  asks for `for=…,channel`. While it is on, Live's own Keep title rests on Twitch and Kick, so a channel never
+  has two writers. OpenRestream away (no answer) is not off: the switch stays and Keep title keeps resting.
+- **Ban once** is Chat's `ban_once` on the same `/api/chat/one-chat` (OpenVibe.Chat's `server/chat/ban-once.js`):
+  a ban or time-out in the streamer's chat here also counts on their Twitch and Kick. It is drawn only when Chat's
+  answer has the field, is off to begin with, and saves in its own lane, as One chat's two switches do. A 503
+  `one_chat.ban_once_off` says so and the switch is not drawn again on that page.
 - **A key that comes by itself:** a destination on OpenRestream whose key the connected account gave at
   go-live (`OPENRE_ACCOUNT_KEYS`) says so on its card, and that a typed key wins. OpenRestream's
   `stream_key_note` says what the account could not do. Both fields are only in the answer when they
   say something.
+- **A place without a key:** in the add form, when Twitch, Kick or YouTube is chosen and that account is connected
+  there for video (state connected, `can` has `video`; a connection only Live has does not count), the key field is
+  optional and says the key comes from the account by itself. Saved without one, the place is made at OpenRestream
+  with no typed key, and its card says the key comes at go-live. Not connected: the form asks for the key as before,
+  with Connect beside it. `POST /api/restream/destinations` refuses a Twitch, Kick or YouTube place without a key for
+  a person on OpenRestream who is not connected (`code: restream.key_needed`, in plain words), and keeps
+  "Stream key is required" for everybody else. Editing it, an empty key keeps it without one, so it is renamed or
+  turned off even while its account needs connecting again. Its Start (and Retry) during a stream goes to
+  OpenRestream, which fills the key from the account; with the account no longer giving one, the same
+  `restream.key_needed` answer, and nothing starts.
+- **Also in:** under One chat everywhere, while it is on, one quiet row for a Discord channel and one for a Telegram
+  group of the chosen slot (OpenRestream's chat places, `/api/v1/streams/:id/chat-places`, on with its
+  `OPENRE_CHAT_RELAY_OUT`; a 404 or 503 there draws no rows). Set up shows three short steps and a password field
+  (Discord: the channel's webhook address; Telegram: the bot's token and the group). Save sends the secret once and
+  empties the field; the row then shows the name and the secret's last 4, a switch, "Send a test line" with what came
+  back, and Remove after one question. Live's server (`server/openre/chat-places.js`) asks in the person's name, for
+  their own slot only, passes the secret on as pasted and keeps, answers and logs nothing of it; an API token gets 403.
+
+| Route | Body | Answer |
+|---|---|---|
+| `GET /api/restream/chat-places?managed_stream_id=N` | | `{ chat_places: null }` or `{ chat_places: { places: [{ id, platform, name, on, room, hint, state, writes, message }] } }` |
+| `POST /api/restream/chat-places` | `{ managed_stream_id, platform, secret, room? }` | 201 `{ place }` |
+| `PATCH /api/restream/chat-places/:id` | `{ on?, secret?, room? }` | `{ place }` |
+| `DELETE /api/restream/chat-places/:id` | | `{ removed: true }` |
+| `POST /api/restream/chat-places/:id/test` | | `{ ok, said, place }` |
+
+Lines from Discord and Telegram in the chat carry their mark and name, as Twitch's do (`public/js/chat.js` RELAY_BADGE).
+
+### Post when I go live
+
+One more quiet row after that part, closed to one line, only while OpenRestream has `OPENRE_LIVE_POST` on (a 404,
+an error or no answer draws nothing). Live's server asks OpenRestream's `/api/v1/live-post` in the person's name
+(`server/openre/live-post.js`) and passes on only the place, its state and handle, the switch, the words, what happens
+at the end and its choices, the connect address and the last post; never a token.
+
+| Call | Body | Answer |
+| --- | --- | --- |
+| `GET /api/restream/live-post` | | `{ live_post: null }` or `{ live_post: { places: [{ place, name, state, handle, on, words, at_end, at_end_choices, message, connect, last }] } }` |
+| `PUT /api/restream/live-post/:place` | `{ on, words?, at_end? }` | the same as the GET, read again after the change; `{ live_post: null, saved: true }` when the change was taken but that read failed |
+| `POST /api/restream/live-post/nostr` | `{ bunker: 'bunker://…' }` | the same |
+| `DELETE /api/restream/live-post/:place` | | the same: OpenRestream forgets the place and signs out there (Disconnect) |
+
+A change OpenRestream took stands even when the read after it fails: the answer is `saved: true`, never "Nothing
+changed", and the page keeps the switch (or Nostr connected) as the person left it.
+
+Opened, it says what is posted (the picture, the title or the person's words, the link), that it is once a public
+stream and never for unlisted or private ones, and lets them choose the end (change the post, take it away, leave it,
+as each place can). Mastodon asks for the server and Bluesky for the handle, then go to OpenRestream's
+`/live-post/<place>/connect?server=` (or `?handle=`) `&next=` back to `/broadcast?restreams=post`; Nostr takes a
+`bunker://` address from the person's signer. Every place is off until the person switches it on. While this browser
+is live a Connect opens a new tab. A connected place has Disconnect, with one question first that says nothing more is
+posted there (for Nostr, the person also removes OpenVibe from their signer). A refusal is said in plain words (409 connect it first, 404 off, 502 away: nothing
+changed); an API token reads nothing and changes nothing.
 
 ## Your page there
 
@@ -275,13 +389,80 @@ Tests: `test/pages-elsewhere-more-sites.test.js` (stubs of the three APIs answer
 never a real site) and `test/page-there-sites-chrome.test.js` (the sheet at 390 and 1280 px, dark and light, over a stub;
 never a real site).
 
+## Everybody plays: a poll every chat can vote in
+
+Off unless `LIVE_POLLS=1` (with OpenRestream configured and `OPENRE_POLLS=on` there), and for each stream off until its
+streamer switches on **Ask everybody** (Go live, Stream settings; `managed_streams.everybody_plays`). Then the live
+controls have an **Ask everybody** button: a question, 2 to 5 answers, 1, 2 or 5 minutes. One poll runs at a time.
+
+OpenRestream keeps the poll and counts it (its `server/polls.js`): on Twitch and Kick people type `1`, `!1`, the
+answer's words or an emote; on OpenVibe they press an answer under the player. Each person counts once, and a new vote
+replaces their old one until the end. Live keeps no poll and no vote (`server/polls/routes.js`): it starts and ends the
+poll in the streamer's name and passes on a signed-in person's vote as theirs. The page gets the counts only, never a
+name; the result stays under the player for a minute.
+
+An anon votes too, once OpenRestream counts anons (OpenRestream#702): Live names them as `anon:<opaque>`, an HMAC with
+the server's secret over the poll's id and the address Express reads behind Cloudflare and nginx (`req.ip`, trust
+proxy), so one connection is one vote, nothing about the address leaves Live, and two polls cannot be tied together.
+Live does not assume OpenRestream has that change: its poll says how many of the total are anons (`anons`) only when it
+counts them, so Live's poll says `anon_votes: true` then, and only then does the page give an anon the buttons. Before
+that an anon reads "Sign in to vote here." with how to vote in Twitch or Kick chat, and one that votes anyway through
+the API is told "Sign in to vote here for now." Signed-in and chat votes are the same either way. Nobody banned from
+the stream or site-wide, by account or by address (the `bans` rows chat and the page check), can vote, and one address
+casts at most 20 votes a minute.
+
+The stream's chat is told through `chat-delivery` (a system line in OpenVibe.Chat, no new grant): "📊 Which map next?
+Type 1 for Dust, 2 for Inferno" when the poll starts, and "📊 Which map next? Dust wins with 3 of 5 votes." once Live
+sees it ended (the streamer's End now, or any read up to ten minutes after OpenRestream's clock ran out, even once the
+page no longer shows the result). Each line has its own key (`poll:<id>:start|result`), so Chat keeps it once when two
+processes send it. A line counts as told only when Chat took it (or refused it for good): when chat-client gave up on
+Chat, a read 30 seconds or more later sends it again, under the same key and with the same words.
+
+**OBS overlay:** `/obs/poll/<username>[/<slot>]` (`public/obs/poll.html`; the address with Copy is in the Ask everybody
+panel). A browser source, 1920 × 1080, on a transparent ground: the running poll's bars, then the result for 15 seconds,
+and nothing otherwise. It enters and leaves with a short motion (a fade on Calm, none on Off; `?motion=calm|off` sets it
+for OBS), takes `?theme=` and `?pos=right`, reads every 2 seconds while it shows something and every 5 otherwise, and
+stops asking when polls are off on the server.
+
+- `GET /api/polls/stream/:id` — `{ on, poll }` for whoever may see the stream (an unlisted one needs `?slot=`)
+- `GET /api/polls/channel/:username` — the same for the overlay (`?slot=<id or name>`)
+- `POST /api/polls/:pollId/votes` — `{ choice, stream }` (`?slot=` as the page), signed in or an anon (not an API token)
+- `POST /api/polls/slot/:id` — `{ question, options, seconds }`, the streamer while live; `POST /api/polls/slot/:id/end`
+
+Tests: `test/everybody-plays.test.js` (the routes over a fake OpenRestream), `test/everybody-plays-anons.test.js` (anon
+voters, bans, the rate limit, the chat lines once, the overlay's read), `test/everybody-plays-chrome.test.js` (the studio
+and the channel page at 390 and 1280 px, light and dark, by keyboard, with what a screen reader hears; an anon votes
+once OpenRestream counts anons; channel → studio and studio → channel by SPA navigation) and
+`test/poll-overlay-chrome.test.js` (the overlay at 1920 × 1080 and 1280 × 720, its motion, its 15 s and its reads).
+
 ## Tests
 
+- `test/openre-hold-rtmp.test.js`: the real RTMP server and a real RTMP publisher: killed without a goodbye (held, not
+  ended), back within the grace and after it (a new Live stream, the same session), a goodbye, End pressed while OBS
+  is away, End now (and its retry after a 503), Stop on a place, the studio after OBS, not back, a come-back during the
+  tab's read, a second loss before the come-back's answer, End now still on its way when OBS comes back, a Live restart and the switch off.
+- `test/restream-hold-chrome.test.js`: the held line and End now at 390 and 1280, dark and light; a loss after the
+  panel opened (the fold opened, then the poll); End now answered `ended: false`.
 - `test/openre-accounts.test.js`: `/api/restream/accounts` switched off, away, on, Live's own connection,
-  connect addresses, and a key from the account or typed.
+  connect addresses, a key from the account or typed, and Disconnect.
+- `test/openre-one-title.test.js`: One title everywhere off there, off for the person, on (one call, as written,
+  Keep title resting), the same title again, staff, going live, another slot on air, away, a refusal.
+- `test/one-title-chrome.test.js`: its switch and what each platform said, in Chrome at 390 and 1280 px.
+- `test/openre-live-post.test.js`: `/api/restream/live-post` off, away, on, switched, refused, Nostr, Disconnect, an API token
+  and a person on Live; a change saved but not read again; a place without a key while connected, not connected,
+  connected on Live only, or away, its Start during a stream, and its edit without a key.
+- `test/openre-chat-places.test.js`: `/api/restream/chat-places` not there, off, away, on; another person's slot; add,
+  switch, a new secret, test, remove, gone; an API token on each route; no secret answered or logged; the chat's marks.
+- `test/chat-places-chrome.test.js`: "Also in" in Chrome at 390 and 1280 px, light and dark: absent while the route is
+  404, the two rows, set up by keyboard, the secret gone from the page after Save, the switch, a test line, Remove,
+  Telegram's group, 44 px targets on touch.
+- `test/live-post-chrome.test.js`: "Post when I go live" and the key field in Chrome at 390 and 1280 px, light and
+  dark: absent (the same tab) while off, the places, the switch, words and end, a switch saved but not read again,
+  Connect, Nostr, Disconnect, and a keyless place, made and then edited while its account needs connecting again.
 - `test/one-chat-accounts-chrome.test.js`: the part in Chrome at 390 and 1280 px, light and dark. It is
   absent and the tab is unchanged while switched off; it shows the switches, the accounts and the way back
-  when on. It also covers Chat's "Keep mine on OpenVibe".
+  when on, in their order, Ban once, the rights each Connect asks for, and Disconnect. It also covers Chat's
+  "Keep mine on OpenVibe".
 - `test/restream-manager-lifecycle.test.js` — URL building (RTMP/RTMPS/Kick/SRT), per-transport
   output flags, 1× VBV, friendly errors, and the progress-based live ACK against a real ffmpeg.
 - `test/restream-reconnect.test.js` — the reconnect decisions: which producer a start takes, fast source-change
