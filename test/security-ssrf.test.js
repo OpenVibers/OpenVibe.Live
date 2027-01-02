@@ -374,6 +374,7 @@ async function check(name, fn) {
             'server/monetization/payments.js': 'PayPal (fixed host)',
             'server/monetization/cosmetics.js': 'legacy quest API (env)',
             'server/openre/openre-client.js': 'OpenRestream (configured)',
+            'server/openre/rerun-player.js': 'the OpenRestream worker on this host that plays the rerun: only http://127.0.0.1:<port>/live/ses_….flv, as its playback descriptor says (FLV_RE), nothing of it from a user',
             'server/streaming/rtmp-door.js': 'OpenRestream, to close a stream at its RTMP door (configured)',
             'server/ai/ai-service.js': 'OpenVibe.AI (configured)',
             'server/ai/clip-evaluation.js': 'OpenVibe.Bench (configured LIVE_BENCH_URL): the AI\'s clip picks against people\'s, with Live\'s service token',
