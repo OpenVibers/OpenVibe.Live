@@ -44,6 +44,8 @@ function handler(name) {
             const out = await keptPage(name, req.query || {});
             // A partial page must not be kept: the next request should ask the missing source again.
             res.set('Cache-Control', out.partial ? 'no-store' : `public, max-age=${out.sort === 'top' ? 60 : 15}`);
+            const training = require('../auth/ai-training-lists');
+            training.signal(res, out[training.TRAIN_SUBJECTS] || training.feedSubjects(out.items));
             res.json(out);
         } catch (err) {
             if (err instanceof feed.FeedError) return res.status(err.status).json({ error: err.message });

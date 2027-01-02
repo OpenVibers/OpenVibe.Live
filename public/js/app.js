@@ -1382,6 +1382,14 @@ function ovViewAttr(kind, id) {
     if (kind === 'stream') return ` data-ov-view="live:stream:${n}"`;
     return '';
 }
+/** Cached server cards have a count-only place, left inert for an opted-out browser. No impression is added here. */
+function activatePrintedPasteCounts(scope) {
+    if (!scope || ovViewsOptedOut()) return;
+    for (const el of scope.querySelectorAll('[data-ov-paste-ref]')) {
+        const ref = el.getAttribute('data-ov-paste-ref');
+        if (/^community:paste:[\w-]{1,120}$/.test(ref || '')) el.setAttribute('data-ov-view-count', ref);
+    }
+}
 /** A paste card's ref: only a public paste is counted (a private one is its owner's alone). */
 function pasteViewAttr(p) { return p && (!p.visibility || p.visibility === 'public') ? ovViewAttr('paste', p.slug) : ''; }
 // OpenVibeViews arrives with openvibe-shared 4.457.0: the shared navbar loads ov-views.js by itself for a page
