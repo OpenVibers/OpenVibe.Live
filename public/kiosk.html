@@ -363,6 +363,12 @@ button{font:inherit}
   word-break:break-word
 }
 .msg:nth-child(odd){background:rgba(255,255,255,.02)}
+.messages:not(:has(>.kiosk-ai-fold[open]))>[data-kiosk-ai-folded]{display:none}
+.kiosk-ai-fold summary{
+  min-height:44px;min-width:44px;padding:8px;box-sizing:border-box;
+  color:var(--text-secondary);font-size:max(14px,.86vw);cursor:pointer;
+  overflow-wrap:anywhere;align-content:center
+}
 .msg .name{
   font-weight:950;color:var(--gold);margin-right:.38vw;cursor:pointer
 }
@@ -883,6 +889,52 @@ button{font:inherit}
     }
     return `<span class="chat-src global" title="Global chat"><i class="fa-solid fa-globe"></i>global</span>`;
   }
+  // Kiosk has only the loaded history and arriving frames, not Chat Global's whole-room
+  // quiet snapshot. Group the AI rows we have seen, never hide a person's own line.
+  const KIOSK_AI_QUIET_MS=10*60*1000, aiRoomPeople=new Map();
+  let aiRoomTimer;
+  // A room's keys are its stable owner id and owner subject (Chat's roomKeys, global-room-feed.js), never the
+  // handle: a renamed owner's lines still meet. A row Chat's shared classifier does not place in a room never folds.
+  function aiRoomKeys(m){
+    const mark=window.ovChatAiMark, o=mark&&mark.classifyGlobalRoomOrigin&&mark.classifyGlobalRoomOrigin(m);
+    return o&&o.kind==="room"?[o.owner&&"o"+o.owner,o.subject&&"s"+o.subject].filter(Boolean):[];
+  }
+  function noteAiRoom(m,el){
+    // Only a chat line counts: history sends system lines, sounds and donations as type chat with their message_type.
+    if(m.type==="system"||m.is_deleted||(m.message_type||"chat")!=="chat")return;
+    const keys=aiRoomKeys(m);
+    if(!keys.length)return;
+    if(window.ovChatAiMark.isMessage(m))el.dataset.kioskAiRoom=keys.join(" ");
+    else{
+      const stamp=String(m.timestamp||"");
+      const parsed=Date.parse(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(stamp)?stamp.replace(" ","T")+"Z":stamp);
+      const now=Date.now(), until=(Number.isFinite(parsed)?Math.min(now,parsed):now)+KIOSK_AI_QUIET_MS;
+      for(const k of keys)aiRoomPeople.set(k,Math.max(aiRoomPeople.get(k)||0,until));
+    }
+  }
+  function syncAiRoomFold(){
+    clearTimeout(aiRoomTimer);
+    const now=Date.now(), rooms=new Set();
+    let next=Infinity,last=null;
+    for(const [key,until] of aiRoomPeople)if(until<=now)aiRoomPeople.delete(key);
+    messages.querySelectorAll(":scope > [data-kiosk-ai-room]").forEach(row=>{
+      const keys=row.dataset.kioskAiRoom.split(" "), until=Math.max(0,...keys.map(k=>aiRoomPeople.get(k)||0));
+      const folded=until<=now;
+      row.toggleAttribute("data-kiosk-ai-folded",folded);
+      if(folded){rooms.add(keys[0]);last=row;}
+      else next=Math.min(next,until);
+    });
+    let fold=messages.querySelector(":scope > .kiosk-ai-fold");
+    if(!rooms.size){
+      if(fold){const focused=fold.contains(document.activeElement);fold.remove();if(focused){messages.tabIndex=-1;messages.focus({preventScroll:true});}}
+    }else{
+      if(!fold){fold=document.createElement("details");fold.className="kiosk-ai-fold";fold.append(document.createElement("summary"));}
+      const summary=fold.firstElementChild;
+      summary.textContent=rooms.size+(rooms.size===1?" room":" rooms")+" with AI viewers · recent chat";
+      if(last.nextElementSibling!==fold){const focused=fold.contains(document.activeElement);last.after(fold);if(focused)summary.focus({preventScroll:true});}
+    }
+    if(next<Infinity)aiRoomTimer=setTimeout(syncAiRoomFold,Math.max(1,next-now));
+  }
   function addMsg(m){
     trackChatter(m);
     // Auto-scroll only if the viewer is already near the bottom (don't yank them up mid-read).
@@ -914,8 +966,10 @@ button{font:inherit}
       html += `<span class="msg-text">${OpenVibeSpoilers.withSpoilers(m.message||"", OpenVibeChat.linkify)}</span>`;
       el.innerHTML = html;
     }
+    noteAiRoom(m,el);
     messages.appendChild(el);
-    while(messages.children.length>200)messages.removeChild(messages.firstChild);
+    while(messages.children.length-(messages.querySelector(":scope > .kiosk-ai-fold")?1:0)>200)messages.querySelector(":scope > .msg").remove();
+    syncAiRoomFold();
     if(nearBottom) messages.scrollTop = messages.scrollHeight;
   }
 
@@ -980,6 +1034,7 @@ button{font:inherit}
       const d=await get("/chat/global/history?limit=50");
       messages.innerHTML="";
       (d.messages||[]).forEach(m=>addMsg({...m,type:"chat"}));
+      syncAiRoomFold();
       messages.scrollTop=messages.scrollHeight;
     }catch{}
   }
@@ -998,7 +1053,7 @@ button{font:inherit}
       try{
         const m=JSON.parse(e.data);
         if(m.type==="chat")addMsg(m);
-        else if(m.type==="delete-messages"&&Array.isArray(m.ids)){const gone=new Set(m.ids.map(String));messages.querySelectorAll("[data-id]").forEach(x=>{if(gone.has(x.dataset.id))x.remove();});}
+        else if(m.type==="delete-messages"&&Array.isArray(m.ids)){const gone=new Set(m.ids.map(String));messages.querySelectorAll("[data-id]").forEach(x=>{if(gone.has(x.dataset.id))x.remove();});syncAiRoomFold();}
         // (footer now shows unique chatters from the log, updated in trackChatter)
       }catch{}
     };
@@ -1253,7 +1308,7 @@ button{font:inherit}
     if(document.activeElement===input) return;   // already typing in the bar — let it be
     if(e.key==="Escape") return;
     const t=e.target;
-    if(t && (t.tagName==="INPUT"||t.tagName==="TEXTAREA"||t.isContentEditable)) return;
+    if(t && (t.tagName==="INPUT"||t.tagName==="TEXTAREA"||t.isContentEditable||t.closest?.(".kiosk-ai-fold"))) return;
     if(e.ctrlKey||e.metaKey||e.altKey) return;
     if(e.key==="/"){ e.preventDefault(); open(""); return; }
     if(e.key.length===1){ e.preventDefault(); open((input.value||"")+e.key); }
