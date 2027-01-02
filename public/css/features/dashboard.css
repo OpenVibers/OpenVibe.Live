@@ -79,6 +79,7 @@
 }
 .dash-bucks-badge:hover { background: color-mix(in srgb, var(--accent) 26%, transparent); }
 .dash-bucks-badge:active { transform: scale(0.96); }
+@media (pointer: coarse) { .dash-bucks-badge { min-height: 44px; padding-inline: 14px; } }
 .bucks-log-modal { background: var(--bg-card); border: 1px solid var(--border); border-radius: 16px; width: 100%; max-width: 440px; max-height: 80vh; display: flex; flex-direction: column; box-shadow: var(--shadow-lg); }
 .bucks-log-head { display: flex; align-items: center; justify-content: space-between; padding: 16px 18px; border-bottom: 1px solid var(--border); }
 .bucks-log-close { background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 1.05rem; padding: 4px; border-radius: 6px; }
