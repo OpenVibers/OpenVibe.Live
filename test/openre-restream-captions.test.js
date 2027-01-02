@@ -69,6 +69,7 @@ let server;
     assert.strictEqual(on.body.captions.lang, 'en', 'the channel\'s language comes first');
     assert.ok(on.body.captions.langs.some((l) => l.code === 'es' && l.name === 'Spanish'), 'the languages, with their names');
     const twitch = byId(on, ids.twitch);
+    const there = (name) => [...ore.dests.values()].find((d) => d.name === name);   // the place as OpenRestream keeps it
 
     // ── The switch on Twitch: turned on in the channel's language ─────────────────────
     const tw = await api('PUT', `/destinations/${twitch.id}`, { captions: true });
@@ -82,6 +83,15 @@ let server;
     assert.strictEqual(kept.body.destination.captions_lang, 'es');
     const badLang = await api('PUT', `/destinations/${twitch.id}`, { captions: true, captions_lang: 'not a language' });
     assert.deepStrictEqual([badLang.status, badLang.body.error], [400, 'Choose the language you speak on stream.']);
+    // A language with a script and a region, as OpenRestream takes it: renaming the place resubmits it unchanged.
+    const hant = await api('PUT', `/destinations/${twitch.id}`, { captions: true, captions_lang: 'zh-Hant-TW' });
+    assert.deepStrictEqual([hant.status, hant.body.destination?.captions_lang], [200, 'zh-Hant-TW'], 'a script and a region');
+    const desk = await api('PUT', `/destinations/${twitch.id}`, { name: 'Desk', captions: true, captions_lang: 'zh-Hant-TW' });
+    assert.deepStrictEqual([desk.status, desk.body.destination?.name, desk.body.destination?.captions_lang], [200, 'Desk', 'zh-Hant-TW'],
+        'renamed: the saved language goes back as it was and is taken');
+    const br = await api('PUT', `/destinations/${twitch.id}`, { name: 'Twitch', captions: true, captions_lang: 'pt-br' });
+    assert.deepStrictEqual(ore.calls.filter((c) => c.update).pop().body.captions_lang, 'pt-BR', 'sent in its usual form');
+    assert.deepStrictEqual([br.status, br.body.destination.captions_lang, there('Twitch').captions_lang], [200, 'pt-BR', 'pt-BR'], 'pt-BR saved on both sides');
     const offAgain = await api('PUT', `/destinations/${twitch.id}`, { captions: false });
     assert.deepStrictEqual([offAgain.status, offAgain.body.destination.captions], [200, false], 'and off again');
     quiet('  ✓ a place\'s switch and language go to OpenRestream');
@@ -113,9 +123,22 @@ let server;
     // ── A new place: off, or on in the channel's language ─────────────────────────────
     const quietNew = await api('POST', '/destinations', { platform: 'twitch', name: 'Second Twitch', server_url: 'rtmps://live.twitch.tv/app', stream_key: 'live_1_second', managed_stream_id: slotId, captions: false });
     assert.strictEqual(quietNew.status, 200);
-    assert.strictEqual('captions' in ore.calls.filter((c) => c.add).pop().body, false, 'off: nothing about captions is sent');
-    assert.strictEqual(quietNew.body.destination.captions, false);
+    assert.deepStrictEqual([ore.calls.filter((c) => c.add).pop().body.captions, 'captions_lang' in ore.calls.filter((c) => c.add).pop().body], [false, false],
+        'off: only the switch, off; no language is chosen for it');
+    assert.deepStrictEqual([quietNew.body.destination.captions, quietNew.body.destination.captions_lang], [false, null]);
     await api('DELETE', `/destinations/${quietNew.body.destination.id}`);
+    // Added off, with a language and YouTube's address chosen: both are kept, the switch stays off (docs/restreaming.md).
+    const offNew = await api('POST', '/destinations', { platform: 'youtube', name: 'Third YouTube', server_url: 'rtmp://a.rtmp.youtube.com/live2', stream_key: 'yt-third-key', managed_stream_id: slotId,
+        captions: false, captions_lang: 'es', captions_url: ADDRESS });
+    assert.strictEqual(offNew.status, 200);
+    const offSent = ore.calls.filter((c) => c.add).pop().body;
+    assert.deepStrictEqual([offSent.captions, offSent.captions_lang, offSent.captions_url], [false, 'es', ADDRESS], 'off at create: the language and the address go to OpenRestream');
+    assert.deepStrictEqual([offNew.body.destination.captions, offNew.body.destination.captions_lang, offNew.body.destination.has_captions_url], [false, 'es', true], 'kept there, still off');
+    const offEdit = await api('PUT', `/destinations/${offNew.body.destination.id}`, { captions: false, captions_lang: 'es' });
+    assert.deepStrictEqual([offEdit.status, offEdit.body.destination.captions, offEdit.body.destination.captions_lang, offEdit.body.destination.has_captions_url], [200, false, 'es', true],
+        'the same off edit keeps both');
+    assert.ok(!offNew.text.includes('closedcaption') && !offEdit.text.includes('closedcaption'), 'the address is in no answer');
+    await api('DELETE', `/destinations/${offNew.body.destination.id}`);
     const loudNew = await api('POST', '/destinations', { platform: 'youtube', name: 'Second YouTube', server_url: 'rtmp://a.rtmp.youtube.com/live2', stream_key: 'yt-second-key', managed_stream_id: slotId, captions: true });
     assert.strictEqual(loudNew.status, 200);
     const sent = ore.calls.filter((c) => c.add).pop().body;

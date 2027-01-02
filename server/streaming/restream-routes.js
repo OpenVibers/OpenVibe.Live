@@ -188,24 +188,31 @@ function parseCustomOverrides(body) {
     return overrides;
 }
 
+/** A BCP 47 tag as OpenRestream reads it (its server/captions/lines.js langOf): "pt-br" → "pt-BR", "zh-Hant-TW" kept; or null. */
+function captionsLang(raw) {
+    if (typeof raw !== 'string' || raw.length > 20 || !/^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8}){0,3}$/.test(raw)) return null;
+    try { return Intl.getCanonicalLocales(raw)[0]; } catch { return null; }
+}
+
 /**
  * A place's captions (OpenRestream's OPENRE_CAPTIONS, its docs/captions.md): the switch, the language of the lines it
  * gets, and for YouTube the caption address. Only for a person whose places are on OpenRestream, and on an edit only
  * for a place it answered them for (captions on there); anything else is left out, as before. Turned on without a
  * language, the channel's own: the language Live sends its lines in (server/openre/captions-out.js). The address is
  * passed on and never kept or logged here: OpenRestream checks it and seals it. A place that takes none is refused
- * there (400 openre.captions_not_here, with the reason). → { fields } or { error } for a 400.
+ * there (400 openre.captions_not_here, with the reason). A new place starts off unless the switch is sent on; the
+ * language and address sent with it are kept either way. → { fields } or { error } for a 400.
  */
-const CAPTIONS_LANG = /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i;
 async function captionFields(body, store, userId, dest = null) {
     if (store.by !== 'openre' || (dest && typeof dest.captions !== 'boolean')) return { fields: {} };
     const f = {};
+    // A new place starts off unless its person turns it on; what they chose for it (a language, an address) is kept.
     if (body.captions !== undefined) f.captions = body.captions === true ? 1 : 0;
-    if (!dest && !f.captions) return { fields: {} };   // a new place: off, as every place starts
     if (body.captions_lang !== undefined) {
-        const lang = body.captions_lang == null ? '' : String(body.captions_lang).trim();
-        if (lang && !CAPTIONS_LANG.test(lang)) return { error: 'Choose the language you speak on stream.' };
-        f.captions_lang = lang || null;
+        const raw = body.captions_lang == null ? '' : String(body.captions_lang).trim();
+        const lang = raw ? captionsLang(raw) : null;
+        if (raw && !lang) return { error: 'Choose the language you speak on stream.' };
+        f.captions_lang = lang;
     }
     if (f.captions === 1 && !f.captions_lang && !(dest && dest.captions_lang)) f.captions_lang = await require('../i18n/translate').channelLanguage(userId);
     if (body.captions_url === null) f.captions_url = null;

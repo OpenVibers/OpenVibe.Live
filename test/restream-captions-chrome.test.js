@@ -161,7 +161,46 @@ window.drawn = _wsLoadRestreamDests(${slotId}).then(() => true);
             await p.close();
             await ctx.dispose();
         }
-        say(`restream-captions-chrome: ok (${views.length} views)`);
+
+        // Added with captions off: the language and the address chosen for it are kept, the switch stays off, and its
+        // form says so when opened again (docs/restreaming.md, "Saved there").
+        {
+            for (const d of ore.dests.values()) Object.assign(d, { captions: false, captions_lang: null, captions_url: null });
+            const ctx = await browser.newContext();
+            const p = await h.openPage(browser, ctx, { width: 390, height: 1400 });
+            await gotoReady(p, `http://127.0.0.1:${server.address().port}/?ov-try=paper`, { timeout: 45000 });
+            await h.eventually(async () => assert.equal(await p.evaluate('window.drawn.then(() => document.querySelectorAll(".bc-ws-restream-captions").length)'), 6), { timeout: 30000 });
+            await p.evaluate('_wsAddRestreamDest()');
+            await h.eventually(async () => assert.equal(await p.evaluate('!!document.getElementById("ws-rs-captions")'), true), { timeout: 10000 });
+            await p.evaluate(`(() => {
+                document.querySelector('[data-restream-platform="youtube"]').click();
+                const put = (id, v) => { const f = document.getElementById(id); f.value = v; f.dispatchEvent(new Event('input', { bubbles: true })); };
+                put('ws-rs-name', 'Added YouTube');
+                put('ws-rs-server-url', 'rtmp://a.rtmp.youtube.com/live2');
+                put('ws-rs-stream-key', 'yt-added-key');
+                const lang = document.getElementById('ws-rs-captions-lang'); lang.value = 'es'; lang.dispatchEvent(new Event('change', { bubbles: true }));
+                put('ws-rs-captions-url', ${JSON.stringify(ADDRESS)});
+                document.getElementById('ws-rs-captions').click();
+                document.getElementById('ws-rs-captions').click();
+                document.getElementById('ws-rs-save').click();
+            })()`);
+            await h.eventually(async () => assert.equal(await p.evaluate('!!document.getElementById("ws-rs-captions")'), false), { timeout: 10000 });
+            const body = (await p.evaluate('window.sent')).pop();
+            assert.deepEqual([body.platform, body.captions, body.captions_lang, body.captions_url], ['youtube', false, 'es', ADDRESS], 'add, off: the form sends both');
+            const added = there('youtube', 'Added YouTube');
+            assert.deepEqual([added.captions, added.captions_lang, added.captions_url], [false, 'es', ADDRESS], 'add, off: OpenRestream keeps the language and the address');
+            const id = await p.evaluate('_wsRestreamDests.find((d) => d.name === "Added YouTube").id');
+            assert.equal(await p.evaluate(lineOf(id)), 'Captions: off', 'its card says off');
+            await p.evaluate(`document.querySelector('[data-restreamid="${id}"] button[title="Edit"]').click()`);
+            await h.eventually(async () => assert.equal(await p.evaluate('!!document.getElementById("ws-rs-captions")'), true), { timeout: 10000 });
+            assert.deepEqual(await p.evaluate(`[document.getElementById('ws-rs-captions').checked, document.getElementById('ws-rs-captions-lang').value,
+                document.getElementById('ws-rs-captions-url').placeholder, document.body.innerHTML.includes('closedcaption')]`),
+            [false, 'es', 'Saved. Leave blank to keep it', false], 'reopened: off, in Spanish, the address saved and not shown');
+            assert.deepEqual((p.state.errors || []).filter((e) => !/favicon/.test(e.url || '')), [], 'add, off: no page errors');
+            await p.close();
+            await ctx.dispose();
+        }
+        say(`restream-captions-chrome: ok (${views.length} views, and a place added off)`);
     } finally {
         await browser.close();
         server.close();
