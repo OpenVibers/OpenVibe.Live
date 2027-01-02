@@ -210,7 +210,8 @@ async function restsUntouched(p, width) {
         await phone.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: 200, y: 300 }] });
         await phone.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
         const touched = await phone.evaluate(LOOK);
-        assert.ok(!touched.rest && touched.running > 0, 'a touch wakes it: the ring pulses again');
+        assert.ok(!touched.rest, 'a touch wakes the hero');
+        assert.strictEqual(touched.ring, '0', 'a finished live-dot ring does not restart on a touch');
         await phone.close();
 
         const errors = [...wide.state.errors, ...clocked.state.errors, ...phone.state.errors].filter((e) => e.source === 'exception');
