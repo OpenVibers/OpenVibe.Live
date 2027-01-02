@@ -5050,6 +5050,7 @@ function _wsRenderRestreamList(container) {
             ${d.page_there && window.ovPageThere && window.ovPageThere.titles[d.platform] ? `<button type="button" class="ovk-btn ovk-btn--quiet bc-ws-page-there" onclick="ovPageThere.openSite(_wsState.selectedId, '${d.platform}')">${esc(window.ovPageThere.titles[d.platform])}</button>` : ''}
         </div>`;
     }).join('');
+    if (window.ovRestreamWhere) window.ovRestreamWhere.mark(container);   // "OpenVibe's server took over", kept on a redraw
 }
 
 /**

@@ -279,7 +279,9 @@ const whereAnswer = async (res, run) => {
         res.status(502).json({ error: 'Could not reach your restream settings right now. Try again soon.' });
     }
 };
-router.get('/where', requireAuth, (req, res) => whereAnswer(res, (w) => w.read(req.user.id, parseInt(req.query.managed_stream_id, 10))));
+// ?sheet=1: the sheet asks, so the person's paired Link machines are read too (with the verified Network session only).
+router.get('/where', requireAuth, (req, res) => whereAnswer(res, (w) => w.read(req.user.id, parseInt(req.query.managed_stream_id, 10),
+    { token: req.authSource === 'network' ? verifiedNetworkToken(req) : null, sheet: req.query.sheet === '1' })));
 router.put('/where', requireAuth, (req, res) => whereAnswer(res, (w) => w.set(req.user.id, parseInt(req.body && req.body.managed_stream_id, 10), String((req.body && req.body.where) || ''))));
 // POST /where/pairing { managed_stream_id } → { command, expires_at, fresh }: the sheet's one command, with a pairing
 // code OpenVibe.Network makes for this person now, asked with the Network session this request was verified with.
