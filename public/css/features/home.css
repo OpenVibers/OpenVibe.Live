@@ -2423,3 +2423,6 @@ html[data-theme-mode="light"] #page-home .digest-topic-chip--replay { color: #be
 #page-home .digest-title .digest-total { color: #fff; font-size: .78rem; font-weight: 850; white-space: nowrap; }
 #hero-stats .hero-stat-strip.hsd[hidden], #hero-stats .hero-stat-strip.hsd[hidden] + .hero-stat-legend { display: none !important; }
 #hero-stats .hsd-now .hero-stat-label { white-space: normal; overflow: visible; text-overflow: clip; }
+/* Always on: the "On a loop" row (public/js/home-loops.js) wears the Agents row's cards; a face stands in for a missing picture. */
+.home-loops .agent-card-media .home-loop-face { width: 40%; height: auto; aspect-ratio: 1; margin: 7% auto 0; border-radius: 50%; }
+.home-loops .agent-card-media .home-loop-chip { background: var(--bg-card); color: var(--text-primary); border: 1px solid var(--border); }

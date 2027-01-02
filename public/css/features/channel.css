@@ -3108,3 +3108,10 @@ html[data-ov-motion=off] #page-channel :is(.ch-elsewhere-link,.ch-social-tile,.c
     #page-channel :is(#ch-panel-videos,#ch-panel-clips,#ch-panel-pastes) { grid-template-columns:minmax(0,1fr) auto; }
     #page-channel :is(#ch-panel-videos,#ch-panel-clips,#ch-panel-pastes) > .ch-panel-bar { grid-column:2; grid-row:1; justify-content:flex-end; }
 }
+/* Always on: the channel's rerun on its offline screen (public/js/channel-rerun.js). A plain chip, never LIVE red. */
+.ch-rerun { position: relative; width: 100%; height: 100%; }
+.ch-rerun-video { display: block; width: 100%; height: 100%; object-fit: contain; background: var(--bg-tertiary); }
+.ch-rerun-tags { position: absolute; top: 10px; left: 10px; right: 10px; display: flex; flex-wrap: wrap; gap: 6px; pointer-events: none; }
+.ch-rerun-chip, .ch-rerun-line { padding: 2px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--bg-card); color: var(--text-primary); font-size: .75rem; line-height: 1.5; }
+.ch-rerun-chip { font-weight: 800; }
+.ch-rerun-line { color: var(--text-secondary); }

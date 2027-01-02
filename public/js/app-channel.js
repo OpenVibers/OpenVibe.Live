@@ -1366,6 +1366,7 @@ async function loadChannelPage(username, managedStreamRef = null, legacySessionI
 
         if (liveStreams.length > 0) {
             // ── LIVE STATE ──
+            if (window.ChannelRerun) ChannelRerun.stop(); // a real stream always wins over the rerun
             document.getElementById('ch-live-area').style.display = '';
             document.getElementById('ch-offline-area').style.display = 'none';
             _setChannelLive(true);
@@ -5077,6 +5078,11 @@ function _renderOfflineScreen(ch, data) {
     const host = document.getElementById('ch-offline-screen');
     if (!host) return;
     _stopOfflineCycler(); // clear any prior offline cycler before re-rendering
+    // Always on: the channel plays its rerun here (channel-rerun.js); when it ends, the channel is loaded again.
+    if (window.ChannelRerun && data && data.rerun && ChannelRerun.show(host, ch, data.rerun, () => {
+        if (currentChannelUsername === ch.username) loadChannelPage(ch.username);
+    })) return;
+    if (window.ChannelRerun) ChannelRerun.stop();
     const type = ch && ch.offline_screen_type;
     const url = ch && ch.offline_screen_url;
     if (type === 'image' && url) {

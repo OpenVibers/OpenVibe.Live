@@ -37,7 +37,8 @@ router.get('/status', requireAdmin, async (req, res) => {
         slots,
         live_sessions: live,
         // Always on: the reruns OpenRestream plays now, apart from live sessions (server/openre/reruns.js).
-        ...(require('./reruns').on() ? { reruns: await require('./reruns').list() } : {}),
+        // Each with its own viewers, and their sum (rerun_viewers), never in a live count.
+        ...(require('./reruns').on() ? await require('./reruns').status() : {}),
     });
 });
 

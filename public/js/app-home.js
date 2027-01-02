@@ -1971,6 +1971,7 @@ async function loadHome() {
             // instead of the biggest staying on top). The server's own order stays for its other readers.
             const streams = (liveData.streams || []).slice().sort((a, b) => (Date.parse(b.started_at) || 0) - (Date.parse(a.started_at) || 0));
             document.getElementById('live-count').textContent = streams.length;
+            _homeLoops(liveData.on_a_loop);
             // The cards, the topics and the featured player (its video) wait for the grid to open; the two hidden
             // blocks above it open with it.
             _homeLater('stream-grid-live', 'live', () => {
@@ -3385,6 +3386,7 @@ async function refreshHomeLive() {
     let d;
     try { d = await api('/streams'); streams = d.streams || []; agents = d.agents || []; } catch { return; }
     renderHomeAgents(agents);
+    _homeLoops(d.on_a_loop);
     const grid = document.getElementById('stream-grid-live');
     if (!grid) return;
     const countEl = document.getElementById('live-count');
@@ -3423,6 +3425,18 @@ function _homeLiveApply(grid, streams) {
         }
     });
     _homeTopicsSync(streams);
+}
+
+// Always on: channels on a loop, a row below real streams (home-loops.js, loaded once one is on a loop).
+// The newest answer is kept, an empty one too, and the row is drawn from it once the script arrives: a kept list that
+// started the load must not win over a fresh [] that came in meanwhile (that channel went live).
+let _homeLoopsLatest = null;
+let _homeLoopsLoading = null;
+function _homeLoops(l) {
+    _homeLoopsLatest = l;
+    if (window.homeLoops) { window.homeLoops(l); return; }
+    if (!(l && l.length) || !window.ov || _homeLoopsLoading) return;
+    _homeLoopsLoading = ov.load('homeLoops').then(() => { if (window.homeLoops) window.homeLoops(_homeLoopsLatest); }, () => { _homeLoopsLoading = null; });
 }
 
 /** The Agents live row: public AI agent streams in their own row after people's streams (S2). */
