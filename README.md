@@ -123,6 +123,7 @@ API writes are limited per person (`server/net/actor-limits.js`, `LIVE_LIMITS_MI
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
+| `LIVE_AUDIENCE_RECAP` | off | `1` keeps OpenRestream's `openre.session.audience` totals and shows the "Who came from where" card after a stream, on Go live's end screen and the dashboard's Where from tab, when more than one place was on (`server/openre/audience-recap.js`) |
 | `LIVE_BOT_EMBED` | off | `1` turns on the channel ↔ Bot robot binding and `bot_embed` on the channel JSON (`server/bot/`) |
 | `LIVE_BOT_INTERNAL_URL` | `http://127.0.0.1:4630` | where Live sends a bound channel's chat robot commands (Bot's `POST /api/v1/robots/:id/commands`, as the viewer, Network grant `bot.robot.control`) |
 | `LIVE_BOT_URL` | `https://openvibe.bot` | Bot's origin for the embed URL; a bare https origin (http://localhost* outside production), else the default with a warning |

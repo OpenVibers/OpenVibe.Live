@@ -1,7 +1,8 @@
 /* Dashboard, Where from: who came from where (GET /api/analytics/where-from, server/analytics/where-from.js).
    One plain sentence, viewers on each place minute by minute with the stream's moments under them, each place's
    average and peak, and the last 30 days side by side by title, category and hour. Counts only; a place that gives
-   no number says so. While the stream is live it reads again every minute. Built with DOM nodes, no innerHTML. */
+   no number says so. While the stream is live it reads again every minute. Built with DOM nodes, no innerHTML.
+   Above it, once OpenRestream sent them, the stream's totals on each place (public/js/audience-recap.js). */
 'use strict';
 
 (function () {
@@ -85,6 +86,8 @@
         let data;
         try { data = await api(`/analytics/where-from?${q}`); } catch { body.replaceChildren(h('p', { class: 'muted' }, 'Could not load this. Try again in a minute.')); return; }
         render(body, data, load);
+        // The stream's totals on each place from OpenRestream, when it sent them (public/js/audience-recap.js).
+        if (window.OVAudienceRecap) window.OVAudienceRecap.load(document.getElementById('dash-wf-recap'), data.stream ? data.stream.id : null).catch(() => {});
         if (data.stream && data.stream.is_live) {
             // Read again each minute while this tab is open; on another tab it waits, off the dashboard it stops.
             const again = () => {

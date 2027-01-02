@@ -9,6 +9,7 @@
  * Streamer-only:
  * GET /api/analytics/channel/:username/dashboard - Detailed dashboard (owner only)
  * GET /api/analytics/where-from?stream=&tzo=     - Who came from where: the signed-in streamer's own streams only
+ * GET /api/analytics/audience-recap?stream=      - Each place's totals after a stream (OpenRestream, LIVE_AUDIENCE_RECAP)
  */
 'use strict';
 
@@ -128,6 +129,23 @@ router.get('/where-from', requireAuth, async (req, res) => {
         res.json(data);
     } catch (err) {
         console.error('[Analytics] where-from error:', err.message);
+        res.status(500).json({ error: 'Failed to load who came from where' });
+    }
+});
+
+// ── Streamer-only: each place's totals after a stream, from OpenRestream (server/openre/audience-recap.js) ──
+// The card on Go live's end screen and the Where from tab. Off (LIVE_AUDIENCE_RECAP): { recap: null }. Another
+// streamer's stream answers 404; without ?stream= it is the caller's newest stream that has a card.
+router.get('/audience-recap', requireAuth, async (req, res) => {
+    try {
+        const stream = req.query.stream != null && req.query.stream !== '' ? parseInt(req.query.stream, 10) : null;
+        if (stream != null && !(stream > 0)) return res.status(400).json({ error: 'Invalid stream' });
+        const data = await require('../openre/audience-recap').forStream(req.user.id, stream);
+        if (!data) return res.status(404).json({ error: 'Stream not found' });
+        res.set('Cache-Control', 'private, no-store');
+        res.json(data);
+    } catch (err) {
+        console.error('[Analytics] audience-recap error:', err.message);
         res.status(500).json({ error: 'Failed to load who came from where' });
     }
 });

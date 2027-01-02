@@ -18,6 +18,16 @@ own clock). While you are live it reads again every minute. A place that gives n
 Only numbers are kept, for 180 days, and only you see them: how long people stayed, who chats and who came back are not
 on the page yet, since the platforms count viewers, not people.
 
+With `LIVE_AUDIENCE_RECAP=1` and the stream sent through OpenRestream, a **Who came from where** card also shows after
+the stream ends, at the top of this tab and on Go live's end screen, when more than one place was on. It comes from
+OpenRestream's `openre.session.audience` event (once a session it counted has ended) and lists each place from the one
+that brought the most: viewers on average and at most, minutes watched (an estimate: each counted minute's viewers
+added up), and for an outside platform its chat lines, the people who wrote, how many of them wrote there in the 30 days
+before and paid messages. A number a place did not give is left out and said by its name ("YouTube gave no viewer numbers."),
+never guessed. **The last 30 days on OpenRe.Stream** opens OpenRestream's own page for the days
+(`/streams/:id/audience`). Live keeps only those counts (`openre_session_audience`, 180 days, gone with the stream), and
+`GET /api/analytics/audience-recap?stream=` answers only the streamer.
+
 ## Schedule
 
 The home tab's Schedule card lists your next streams from [OpenVibe.Today](https://openvibe.today/) and links to its
