@@ -11,7 +11,24 @@ const client = require('../../server/openre/openre-client');
 const iso = (liveText) => (liveText ? new Date(String(liveText).replace(' ', 'T') + 'Z').toISOString() : null);
 const problem = (status, code, detail) => Object.assign(new Error(detail), { status, code, body: { code, detail } });
 
-function install() {
+// OpenRestream's catalogue `captions` of the places Live offers (server/catalogue/*.json, captionsOf): a way, or why none.
+const CAPTION_WAYS = {
+    twitch: { ways: ['embedded'] },
+    youtube: { ways: ['embedded', 'http'] },
+    kick: { ways: [], why: 'Kick makes its own captions for selected channels and says there is nothing a streamer can send or set up, so OpenRestream sends none there.' },
+    custom: { ways: [], why: 'We found no way Any RTMP, RTMPS or SRT server takes captions sent with a live stream, so OpenRestream sends none there.' },
+};
+const langOf = (raw) => {
+    if (typeof raw !== 'string' || raw.length > 20 || !/^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8}){0,3}$/.test(raw)) return null;
+    try { return Intl.getCanonicalLocales(raw)[0]; } catch { return null; }
+};
+
+/**
+ * `captions`: OpenRestream with OPENRE_CAPTIONS on (its store/outputs.js captionFields and checkCaptions): a place answers
+ * captions, captions_lang and has_captions_url, takes them in POST and PATCH, and refuses them where its platform takes
+ * none. Off (the default), as OpenRestream off: none of the three is answered and none is taken.
+ */
+function install({ captions = false } = {}) {
     const defs = new Map();       // Live slot id → OpenRestream stream id
     const dests = new Map();      // id → its row (with the key, which no answer carries)
     const outputs = [];           // { id, session_id, destination_id, desired, state, … }
@@ -29,13 +46,44 @@ function install() {
         last_error: d.last_error || null, last_failed_at: d.last_failed_at || null, created_at: d.created_at, updated_at: d.updated_at,
         // OpenRestream #686: where the key came from, and what the connected account could not do (never the key).
         stream_key_from: d.key ? (d.from || 'typed') : null, stream_key_note: d.note || null,
+        ...(captions ? { captions: Boolean(d.captions), captions_lang: d.captions_lang || null, has_captions_url: Boolean(d.captions_url) } : {}),
     });
+    const captionFields = (d, b) => {
+        const bad = (msg) => problem(400, 'openre.invalid_field', msg);
+        const f = {};
+        if (b.captions !== undefined) f.captions = b.captions === true || b.captions === 'on' || b.captions === 1;
+        if (b.captions_lang !== undefined) {
+            const raw = b.captions_lang == null ? '' : String(b.captions_lang).trim();
+            f.captions_lang = raw ? langOf(raw) : null;
+            if (raw && !f.captions_lang) throw bad('captions_lang is the language of the lines to send there, such as en or pt-BR');
+        }
+        if (b.captions_url !== undefined && b.captions_url !== '__keep__') {
+            const raw = b.captions_url == null ? '' : String(b.captions_url).trim();
+            if (raw && d.platform !== 'youtube') throw bad('captions_url is only for youtube destinations');
+            let u = null;
+            try { u = new URL(raw); } catch { /* */ }
+            if (raw && (!u || !['http:', 'https:'].includes(u.protocol) || u.username || u.hostname !== 'upload.youtube.com')) {
+                throw bad('captions_url is the captions ingestion URL YouTube Studio shows for "POST captions to URL" (https://upload.youtube.com/…)');
+            }
+            f.captions_url = raw || null;   // sealed there; here only kept to answer has_captions_url
+        }
+        const row = { ...d, ...f };
+        if (row.captions) {
+            const { ways, why } = CAPTION_WAYS[row.platform] || CAPTION_WAYS.custom;
+            if (!ways.length && b.captions === undefined) f.captions = false;
+            else if (!ways.length) throw problem(400, 'openre.captions_not_here', why);
+            else if (!row.captions_lang) throw bad('captions_lang: the language of the lines to send there, such as en');
+        }
+        return f;
+    };
     const fields = (d, b) => {
+        const cf = captions ? captionFields(d, b) : null;   // checked before anything is written, as there
         for (const k of ['name', 'server_url', 'srt_latency_ms', 'quality_preset', 'custom_video_bitrate', 'custom_audio_bitrate', 'custom_fps', 'custom_encoder_preset', 'enabled', 'auto_start']) {
             if (b[k] !== undefined) d[k] = b[k];
         }
         if (b.stream_key !== undefined && b.stream_key !== '__keep__') Object.assign(d, { key: b.stream_key || null, from: null, note: null });   // a typed key wins
         if (b.srt_passphrase !== undefined && b.srt_passphrase !== '__keep__') d.pass = b.srt_passphrase || null;
+        if (cf) Object.assign(d, cf);
         if (typeof d.enabled !== 'boolean' || typeof d.auto_start !== 'boolean') throw new Error('on/off go to OpenRestream as booleans');
         d.updated_at = at();
         return d;

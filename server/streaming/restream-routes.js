@@ -114,6 +114,7 @@ function sanitizeDest(d) {
         transport: /^srt:\/\//i.test(String(d.server_url || '')) ? 'srt' : 'rtmp',
         srt_latency_ms: d.srt_latency_ms || null,
         srt_passphrase: undefined,                       // never leaves the server
+        captions_url: undefined,                         // YouTube's caption address: sealed at OpenRestream, never shown
         has_srt_passphrase: !!d.srt_passphrase,
         powerchat_relay: d.powerchat_relay !== 0,
         powerchat_count_views: d.powerchat_count_views !== 0,
@@ -187,6 +188,37 @@ function parseCustomOverrides(body) {
     return overrides;
 }
 
+/**
+ * A place's captions (OpenRestream's OPENRE_CAPTIONS, its docs/captions.md): the switch, the language of the lines it
+ * gets, and for YouTube the caption address. Only for a person whose places are on OpenRestream, and on an edit only
+ * for a place it answered them for (captions on there); anything else is left out, as before. Turned on without a
+ * language, the channel's own: the language Live sends its lines in (server/openre/captions-out.js). The address is
+ * passed on and never kept or logged here: OpenRestream checks it and seals it. A place that takes none is refused
+ * there (400 openre.captions_not_here, with the reason). → { fields } or { error } for a 400.
+ */
+const CAPTIONS_LANG = /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i;
+async function captionFields(body, store, userId, dest = null) {
+    if (store.by !== 'openre' || (dest && typeof dest.captions !== 'boolean')) return { fields: {} };
+    const f = {};
+    if (body.captions !== undefined) f.captions = body.captions === true ? 1 : 0;
+    if (!dest && !f.captions) return { fields: {} };   // a new place: off, as every place starts
+    if (body.captions_lang !== undefined) {
+        const lang = body.captions_lang == null ? '' : String(body.captions_lang).trim();
+        if (lang && !CAPTIONS_LANG.test(lang)) return { error: 'Choose the language you speak on stream.' };
+        f.captions_lang = lang || null;
+    }
+    if (f.captions === 1 && !f.captions_lang && !(dest && dest.captions_lang)) f.captions_lang = await require('../i18n/translate').channelLanguage(userId);
+    if (body.captions_url === null) f.captions_url = null;
+    else if (typeof body.captions_url === 'string' && body.captions_url.trim()) f.captions_url = body.captions_url.trim().slice(0, 2000);
+    return { fields: f };
+}
+
+/** The languages the Restream tab offers for a place's captions, and the channel's own (chosen first). */
+async function captionChoices(userId) {
+    const t = require('../i18n/translate');
+    return { lang: await t.channelLanguage(userId), langs: Object.entries(t.LANG_NAMES).map(([code, name]) => ({ code, name })) };
+}
+
 // ── GET /presets — platform hints for the client ─────────────
 router.get('/presets', requireAuth, (req, res) => {
     res.json({
@@ -217,7 +249,9 @@ router.get('/destinations', requireAuth, async (req, res) => {
         } else {
             dests = await store.forSlot(req.user.id, null) || [];
         }
-        res.json({ destinations: dests.map(sanitizeDest) });
+        // Captions on there (OpenRestream answered a place's switch): the languages for the form.
+        const captions = dests.some((d) => typeof d.captions === 'boolean') ? await captionChoices(req.user.id) : null;
+        res.json({ destinations: dests.map(sanitizeDest), ...(captions ? { captions } : {}) });
     } catch (err) {
         console.error('[Restream] List destinations error:', err.message);
         res.status(500).json({ error: 'Failed to load restream destinations' });
@@ -373,6 +407,9 @@ router.post('/destinations', requireAuth, async (req, res) => {
             });
         }
 
+        const captions = await captionFields(req.body, store, req.user.id);
+        if (captions.error) return res.status(400).json({ error: captions.error });
+
         const typedKey = typeof stream_key === 'string' ? stream_key.trim() : '';
         if (!typedKey) {
             // On OpenRestream a Twitch, Kick or YouTube place may have no key when that account is connected there: its
@@ -409,6 +446,7 @@ router.post('/destinations', requireAuth, async (req, res) => {
             powerchat_relay: (req.body.powerchat_relay === undefined || req.body.powerchat_relay) ? 1 : 0,
             powerchat_count_views: (req.body.powerchat_count_views === undefined || req.body.powerchat_count_views) ? 1 : 0,
             ...parseCustomOverrides(req.body),
+            ...captions.fields,
         });
 
         // Auto-start chat relay if enabled on a live stream
@@ -461,6 +499,9 @@ router.put('/destinations/:id', requireAuth, async (req, res) => {
         }
         // Custom encoding overrides
         Object.assign(updates, parseCustomOverrides(req.body));
+        const captions = await captionFields(req.body, store, req.user.id, dest);
+        if (captions.error) return res.status(400).json({ error: captions.error });
+        Object.assign(updates, captions.fields);
 
         // Channel URL + chat relay
         if (req.body.channel_url !== undefined) updates.channel_url = req.body.channel_url?.trim() || null;

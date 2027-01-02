@@ -4520,3 +4520,16 @@ body.bcs-clean .bc-light-note[data-state="dark"], body.bcs-clean .bc-rec-offer {
 
 /* Restream sheet's account box (Retry, Sign in again, Disconnect): finger-sized on touch. */
 @media (pointer: coarse) { #ws-rs-connect .btn { min-height: 44px; } }
+
+/* Captions on a place (public/js/restream-captions.js, OpenRestream OPENRE_CAPTIONS): the card's line and the form's
+   part. The switch is openvibe-shared's (ov-forms.css, role="switch"); the whole row is its 44 px target. */
+.bc-ws-restream-captions { display: flex; align-items: center; gap: 6px; margin: 6px 0 0; font-size: .78rem; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
+.bc-ws-restream-captions.is-on { color: var(--text-primary, var(--text)); }
+.bc-ws-restream-captions.is-on i { color: var(--accent); }
+.ws-rs-cc-switch { display: flex; align-items: center; gap: 12px; min-height: 44px; cursor: pointer; }
+.ws-rs-cc-switch input[role="switch"] { flex: none; }
+.ws-rs-cc-switch > span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ws-rs-cc-switch small { font-size: .78rem; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
+.ws-rs-captions .form-group { margin: 8px 0 0; }
+.ws-rs-captions small.muted { display: block; font-size: .75rem; margin-top: 4px; overflow-wrap: anywhere; }
+.ws-rs-cc-clear { display: flex; align-items: center; gap: 8px; min-height: 44px; font-size: .78rem; }
