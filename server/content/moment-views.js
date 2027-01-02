@@ -9,6 +9,11 @@ const { videoUrl } = require('../web/video-url');
 const id = n => Number.isSafeInteger(Number(n)) && Number(n) > 0 ? Number(n) : null;
 const publicRow = r => isPublic(r) && !r.is_nsfw && !r.nsfw && !r.adults_only && !r.hidden && !r.is_hidden && !r.deleted_at && !r.locked;
 const fresh = { timeoutMs: 1800, headers: { 'x-ov-fresh-read': '1' } };
+// The hero's stamps are epoch milliseconds (clip-policy); the card only shows an ISO time, so send one or none.
+const iso = v => {
+    const d = !v ? null : v instanceof Date ? v : typeof v === 'number' || /^\d{1,15}$/.test(v) ? new Date(Number(v)) : typeof v === 'string' ? new Date(v) : null;
+    return d && Number.isFinite(d.getTime()) ? d.toISOString() : undefined;
+};
 
 async function source(key, hero) {
     if (key.startsWith('hero:')) {
@@ -91,7 +96,7 @@ async function check(keys) {
     for (const i of eligible) if (i.recap && (await db.get('SELECT json FROM stream_recaps WHERE stream_id = ? AND ai = 1', [i.sid]))?.json !== i.recap) refs.delete(i.name);
     const current = await policy.countedFor(eligible.map(i => i.sid));
     return eligible.filter(i => current.has(i.sid) && (!i.until || Date.now() < i.until) && refs.has(i.name))
-        .map(i => ({ key: i.key, view_ref: 'live:moment:' + refs.get(i.name), counted: true, created_at: i.date || undefined }));
+        .map(i => ({ key: i.key, view_ref: 'live:moment:' + refs.get(i.name), counted: true, created_at: iso(i.date) }));
 }
 
 module.exports = { check };

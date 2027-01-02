@@ -26,7 +26,8 @@ const { videoUrl } = require('../server/web/video-url');
     const vod = { id: 7, stream_id: sid, visibility: 'public' };
     const clip = { id: 1, auto_generated: true, visibility: 'public', vod_id: 7, status: 'ready' };
     const paste = { slug: 'shot', origin: 'ai', visibility: 'public', stream_id: sid, metadata: { vod_id: 7 } };
-    const pick = { owner: uid, vodId: 7, streamId: sid, offset: 25, freshUntil: Date.now() + 60000 };
+    // The hero's stamp as the AI moments job stores it (clip-policy: epoch milliseconds).
+    const pick = { owner: uid, vodId: 7, streamId: sid, offset: 25, freshUntil: Date.now() + 60000, endedAt: 1798797600000 };
     home.heroShownMoments = async () => [pick];
     media.getClip = async () => clip;
     media.getVod = async () => vod;
@@ -40,6 +41,32 @@ const { videoUrl } = require('../server/web/video-url');
     assert.equal(new Set(got.map(i => i.view_ref)).size, 4);
     for (const i of got) assert.match(i.view_ref, /^live:moment:[\w-]{24}$/);
     assert.deepEqual(await ask(keys), got);
+    // hero-stamp: the card shows a time only from an ISO string, so the answer carries the same instant as one.
+    assert.equal(got[3].created_at, '2027-01-01T10:00:00.000Z');
+    for (const i of got.slice(0, 3)) assert.equal(i.created_at, undefined, 'no stamp, no time');
+    {
+        const { parseHTML } = require('linkedom');
+        const read = f => require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'public/js', f), 'utf8');
+        const fn = (src, name) => {
+            const start = src.indexOf('function ' + name + '(');
+            assert.ok(start >= 0, name);
+            for (let i = src.indexOf('{', src.indexOf(')', start)), depth = 0; i < src.length; i++) {
+                if (src[i] === '{') depth++;
+                else if (src[i] === '}' && --depth === 0) return src.slice(start, i + 1);
+            }
+        };
+        const { document } = parseHTML('<html><body></body></html>');
+        const ctx = require('node:vm').createContext({ document, timeAgo: () => 'an hour ago' });
+        require('node:vm').runInContext(fn(read('app.js'), 'ovMomentCountPlace') + fn(read('app-home.js'), 'homeMomentCount'), ctx);
+        const card = document.createElement('a');
+        card.innerHTML = '<div class="moment-overlay"></div>';
+        ctx.homeMomentCount(card, got[3]);
+        assert.equal(card.querySelector('.moment-meta time')?.dateTime, '2027-01-01T10:00:00.000Z', 'the hero card shows its time');
+        assert.equal(card.querySelector('time + [data-ov-view-count]')?.getAttribute('data-ov-view-count'), got[3].view_ref, 'beside its count');
+        ctx.homeMomentCount(card, got[0]);
+        assert.equal(card.querySelector('time'), null);
+        assert.ok(card.querySelector('[data-ov-view-count]'));
+    }
     clip.auto_generated = false; paste.is_nsfw = true; pick.owner = undefined;
     await db.run('UPDATE stream_recaps SET ai = 0 WHERE stream_id = ?', [sid]);
     assert.deepEqual(await ask(keys), [], 'human clip, adult picture, retired recap, grace-only frame');

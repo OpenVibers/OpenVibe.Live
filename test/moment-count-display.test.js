@@ -49,6 +49,14 @@ for (const absent of [{...item,counted:false},{...item,view_ref:null},{...item,v
     assert.equal(slot(ctx.homeMomentCard(absent)),null,'missing or unsuitable display metadata stays absent');
     assert.equal(slot(ctx.meta({...absent,kind:'paste',views:42})),null);
 }
+// hero-stamp: the same instant as ISO shows the time beside the count; no stamp shows the count alone.
+const hero=ctx.homeMomentCard({title:'Frame',href:'/v/7?t=25',image:''});
+ctx.homeMomentCount(hero,{counted:true,view_ref:ref,created_at:new Date(1798797600000).toISOString()});
+assert.equal(hero.querySelector('time')?.dateTime,'2027-01-01T10:00:00.000Z');
+assert.equal(slot(hero)?.previousElementSibling?.tagName,'TIME','the hero time sits beside its count');
+ctx.homeMomentCount(hero,{counted:true,view_ref:ref});
+assert.equal(hero.querySelector('time'),null,'absent stamp: no time');
+assert.equal(slot(hero)?.getAttribute('data-ov-view-count'),ref,'the count stays');
 ctx.S.feed='content';
 assert.equal(slot(ctx.meta({...item,kind:'paste',views:42})),null,'ordinary Content cards keep their existing presentation');
 console.log('moment-count-display: all synthetic display checks passed');
@@ -139,6 +147,8 @@ console.log('moment-count-display: all synthetic display checks passed');
         c.remove();
         return impressions;
     }
+    // Shared after whenOpenVibeViews has stopped looking (12 s): the marker goes; the next sight counts once.
+    assert.equal(await visit(12001), 1, 'Shared after the polling stopped leaves no marker behind');
     for (const late of [0, 300, 800, 5000]) assert.equal(await visit(late), 1, `Shared ${late} ms after the marker: one impression`);
     assert.equal(await visit(800, [[400, false], [1000, true]]), 1, 'out of sight before Shared came: the next sight counts once');
     console.log('moment visibility: Shared loaded after the marker still counts one impression');

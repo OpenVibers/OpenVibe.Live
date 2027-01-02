@@ -1443,8 +1443,13 @@ const ovWatchMoment = (() => {
                     card.setAttribute('data-ov-view', item.view_ref);
                     // Shared counts once after one second in sight. Don't leave a marker on a parked page, but on a cold
                     // visit the navbar only fetches ov-views.js once this marker is there: its second starts then, so ours does too.
+                    // whenOpenVibeViews stops looking after 12 s (80 x 150 ms): a Shared that never came leaves no marker either.
+                    c.timer = setTimeout(() => {
+                        if (cards.get(card) === c && c.arm === arm && !c.live) { c.arm = null; card.removeAttribute('data-ov-view'); }
+                    }, 12050);
                     whenOpenVibeViews(() => {
                         if (cards.get(card) !== c || c.arm !== arm) return;
+                        clearTimeout(c.timer);
                         c.live = Date.now();
                         c.timer = setTimeout(() => {
                             seen.add(card);
