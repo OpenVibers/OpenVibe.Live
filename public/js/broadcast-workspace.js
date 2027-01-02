@@ -4980,6 +4980,7 @@ async function _wsLoadRestreamDests(managedStreamId) {
         _wsShowRestreamPlaces(container, places);
         if (window.ovRestreamWhere) window.ovRestreamWhere.show(container, managedStreamId, { count: _wsRestreamDests.length, limit: places && places.limit, isCurrent: () => _wsState.selectedId === managedStreamId });
         if (window.ovRestreamHold) window.ovRestreamHold.show(container, managedStreamId, { isCurrent: () => _wsState.selectedId === managedStreamId });
+        if (window.ovRestreamAlwaysOn) window.ovRestreamAlwaysOn.show(container, managedStreamId, { isCurrent: () => _wsState.selectedId === managedStreamId });   // Always on (LIVE_RERUNS)
         if (typeof _glOneDraw === 'function') _glOneDraw();   // one chat and your accounts, under the places
     } catch (err) {
         if (_wsState.selectedId !== managedStreamId || !container.isConnected) return;
