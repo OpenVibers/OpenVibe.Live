@@ -5260,7 +5260,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     const selPlatform = existing?.platform || 'twitch';
     const plats = Object.entries(_wsRestreamPlatforms).map(([id, p]) =>
         `<button type="button" class="bc-restream-platform-tile" data-restream-platform="${id}"
-            aria-pressed="${selPlatform === id}" style="--bc-platform-color:${p.color}">
+            aria-pressed="${selPlatform === id}"${isEdit ? ' disabled' : ''} style="--bc-platform-color:${p.color}">
             <i class="${p.icon}" aria-hidden="true"></i><span>${esc(p.name)}</span>
         </button>`
     ).join('');
@@ -5280,6 +5280,7 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
             <fieldset class="bc-restream-choices">
                 <legend>Platform</legend>
                 <div class="bc-restream-platform-tiles">${plats}</div>
+                ${isEdit ? '<small class="muted">Add a new destination to use a different platform.</small>' : ''}
             </fieldset>
             <div id="ws-rs-rtmp-fields">
                 ${recovery ? '' : '<div id="ws-rs-connect" style="display:none"></div>'}
@@ -5431,11 +5432,11 @@ function _wsShowRestreamForm(existing, { recovery = false } = {}) {
     tiles.forEach(tile => tile.addEventListener('click', () => {
         const previous = platformField.value;
         const next = tile.dataset.restreamPlatform;
-        if (previous === next || saving) return;
-        if (isEdit) changed = true;   // in a new destination, looking through the platforms changes nothing yet
+        // PUT edits the existing place, not its platform. Only a new destination can choose one.
+        if (isEdit || previous === next || saving) return;
         const previousPlatform = _wsRestreamPlatforms[previous];
-        if (!isEdit && field('ws-rs-name').value === previousPlatform?.name) field('ws-rs-name').value = '';
-        if (!isEdit && field('ws-rs-server-url').value === previousPlatform?.defaultUrl) field('ws-rs-server-url').value = '';
+        if (field('ws-rs-name').value === previousPlatform?.name) field('ws-rs-name').value = '';
+        if (field('ws-rs-server-url').value === previousPlatform?.defaultUrl) field('ws-rs-server-url').value = '';
         platformField.value = next;
         tiles.forEach(item => item.setAttribute('aria-pressed', String(item === tile)));
         _wsSetRestreamStatus('');

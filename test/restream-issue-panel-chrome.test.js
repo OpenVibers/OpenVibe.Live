@@ -30,7 +30,7 @@ const windows = section(read('js/app.js'), 'function ovTopLayer(', '/**\n * Each
     + section(workspace, 'function _wsShowOverlay(', '/**\n * Keep a quality change made while live');
 const original = { id: 22, managed_stream_id: 2, platform: 'custom', name: 'Go Live destination', enabled: 1,
     server_url: 'rtmps://ingest.example.test/live', stream_key: '****1234', has_key: true };
-const different = { ...original, id: 11, managed_stream_id: 1, name: 'Studio destination' };
+const different = { ...original, id: 11, managed_stream_id: 1, platform: 'twitch', name: 'Studio destination' };
 const durable = { ...original, id: 23, name: 'Paused Go Live destination', cooldown_ms: 30000,
     last_error: 'old raw diagnostic fixture', issue: issues.forStatus(issues.issue('paused', 'custom'), { status: 'cooldown' }) };
 const studioPaused = { ...durable, id: 12, managed_stream_id: 1, name: 'Paused Studio destination' };
@@ -70,7 +70,7 @@ async function api(url, opts) {
         ], 902: [{ destId: 22, status: 'live', attempt: 9 }] } };
     }
     if (url === '/restream/destinations/22' && opts?.method === 'PUT') return { destination: { ...dest, ...opts.body } };
-    if (url === '/restream/destinations/11' && opts?.method === 'PUT') return { destination: { ...studio, ...opts.body, id: 11 } };
+    if (url === '/restream/destinations/11' && opts?.method === 'PUT') return { destination: { ...studio, ...opts.body, id: 11, platform: studio.platform } }; // PUT does not change the platform
     if (url === '/restream/destinations/23/start' && opts?.method === 'POST') return { ok: true };
     if (url === '/restream/destinations/12/start' && opts?.method === 'POST') throw new Error();
     throw new Error('Unexpected fixture request');
@@ -198,6 +198,9 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
                 assert.deepEqual(await fit(), before, 'scrolling the phone sheet leaves the header and Save in place');
             }
             assert.ok(await p.evaluate("document.getElementById('ws-rs-save').disabled"), 'a destination needs its details before Save');
+            // Add is different: a new destination may still choose another platform.
+            await p.evaluate("document.querySelector('[data-restream-platform=youtube]').click()");
+            assert.equal(await p.evaluate("document.getElementById('ws-rs-platform').value"), 'youtube', 'add can choose YouTube');
             const active = () => p.evaluate('document.activeElement.id');
             const escape = () => p.evaluate(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
             await escape();
@@ -227,10 +230,37 @@ const listen = (s) => new Promise(resolve => s.listen(0, '127.0.0.1', resolve));
             await p.evaluate("document.getElementById('bc-ws-confirm-discard').click()");
             await h.eventually(async () => assert.equal(await windowOpen(), false));
             assert.deepEqual(await puts(), [], 'Discard saves nothing');
-            await p.evaluate("document.querySelector(destRow).click(); document.querySelector('[data-restream-platform=twitch]').click(); document.getElementById('ws-rs-close').click()");
-            assert.equal(await question(), true, 'another platform on a saved destination is a change');
-            await p.evaluate("document.getElementById('bc-ws-confirm-discard').click()");
+            // edit-keeps-the-saved-platform: PUT ignores platform, so a Twitch place must not offer YouTube's settings.
+            // A tile click, a keyboard focus attempt and a touch at its centre all leave the original platform selected.
+            await p.evaluate("document.querySelector(destRow).click()");
+            const youtube = q('[data-restream-platform=youtube]');
+            await p.evaluate(`${youtube}.click()`);
+            assert.equal(await p.evaluate("document.getElementById('ws-rs-platform').value"), 'twitch', 'edit keeps the saved Twitch platform');
+            await p.evaluate(`${youtube}.focus()`);
+            assert.equal(await p.evaluate(`${youtube} === document.activeElement`), false, 'the disabled tile is outside keyboard navigation');
+            if (width === 390) {
+                const pt = await p.evaluate(`(() => { const r = ${youtube}.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+                await p.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [pt] });
+                await p.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+            }
+            const platform = await p.evaluate(`({ value: document.getElementById('ws-rs-platform').value,
+                pressed: [...document.querySelectorAll('[data-restream-platform][aria-pressed=true]')].map(e => e.dataset.restreamPlatform),
+                locked: [...document.querySelectorAll('[data-restream-platform]')].every(e => e.disabled),
+                hint: document.querySelector('.bc-restream-choices').textContent })`);
+            assert.deepEqual([platform.value, platform.pressed, platform.locked], ['twitch', ['twitch'], true]);
+            assert.match(platform.hint, /Add a new destination to use a different platform/);
+            if (process.env.OV_SHOTS_DIR) {
+                const shot = await p.send('Page.captureScreenshot', { format: 'png' });
+                fs.writeFileSync(path.join(process.env.OV_SHOTS_DIR, `restream-platform-${width}-${theme}.png`), Buffer.from(shot.data, 'base64'));
+            }
+            await p.evaluate("window.platformPuts = calls.filter(x => x.method === 'PUT').length; document.getElementById('ws-rs-close').click()");
+            assert.deepEqual([await windowOpen(), await question()], [false, false], 'a locked tile is not an unsaved change');
+            // Actual edits can still save against the original platform, without overwriting its stream key.
+            await p.evaluate("document.querySelector(destRow).click(); document.getElementById('ws-rs-name').value = 'Renamed place'; document.getElementById('ws-rs-save').click()");
             await h.eventually(async () => assert.equal(await windowOpen(), false));
+            const updated = await p.evaluate("calls.filter(x => x.method === 'PUT').slice(platformPuts)");
+            assert.equal(updated.length, 1);
+            assert.deepEqual([updated[0].body.platform, updated[0].body.name, 'stream_key' in updated[0].body], ['twitch', 'Renamed place', false]);
             // Something it needs is empty: Save is not offered, for it would do nothing.
             await p.evaluate(`${q(studioEdit)}.click(); document.getElementById('ws-rs-name').value = '';
                 document.getElementById('ws-rs-name').dispatchEvent(new Event('input', { bubbles: true })); document.getElementById('ws-rs-close').click()`);

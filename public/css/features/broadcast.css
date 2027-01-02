@@ -1965,6 +1965,7 @@ body .bc-restream-overlay {
 }
 .bc-restream-platform-tile { justify-content: center; font: inherit; font-size: .875rem; }
 .bc-restream-platform-tile i { color: var(--bc-platform-color); }
+.bc-restream-platform-tile:disabled { cursor: default; }
 .bc-restream-platform-tile[aria-pressed="true"] {
     border-color: var(--accent);
 }
