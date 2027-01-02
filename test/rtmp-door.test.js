@@ -145,7 +145,7 @@ function flvBytes(port, key, ms) {
         const yes = await ask({ key: KEY, address: OBS });
         assert.strictEqual(yes.status, 200, JSON.stringify(yes.body));
         assert.deepStrictEqual({ ...yes.body, live_url: undefined }, { stream_ref: `live:managed_stream:${slotId}`, slot_ref: `live:managed_stream:${slotId}`,
-            user_ref: `live:user:${uid}`, live_url: undefined, hold_s: 120 });
+            user_ref: `live:user:${uid}`, live_url: undefined, hold_s: 120, video: ['avc'] });
         const m = new RegExp(`^rtmp://127\\.0\\.0\\.1:${doorPort}/live/([A-Za-z0-9_-]{32})$`).exec(yes.body.live_url);
         assert.ok(m, yes.body.live_url);
         const NAME = m[1];
