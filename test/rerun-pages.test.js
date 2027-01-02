@@ -85,6 +85,47 @@ function page(html) {
     console.log('  ✓ the home\'s On a loop row stands below real streams and never says LIVE');
 }
 
+// The home's loader: the newest answer wins, an empty one too, even while home-loops.js is still on its way
+// (app-home.js _homeLoops, run as written with a stand-in loader).
+const loaderCheck = (async () => {
+    const home = read('js/app-home.js');
+    const start = home.indexOf('// Always on: channels on a loop');
+    const end = home.indexOf('/** The Agents live row');
+    assert.ok(start >= 0 && end > start, 'the loader is in app-home.js');
+    const { ctx, window, document } = page('<div class="container"><div class="home-agents" id="home-agents" hidden></div></div>');
+    // linkedom's windows share their globals: the row's block above left homeLoops defined, and this page has not loaded it.
+    delete window.homeLoops;
+    assert.strictEqual(typeof window.homeLoops, 'undefined');
+    let done = null;
+    let pending = null;
+    let loads = 0;
+    window.ov = ctx.ov = { load(name) {
+        assert.strictEqual(name, 'homeLoops');
+        loads++;
+        pending = new Promise((resolve) => { done = () => { vm.runInContext(read('js/home-loops.js'), ctx); ctx.homeLoops = window.homeLoops; resolve(); }; });
+        return pending;
+    } };
+    vm.runInContext(`${home.slice(start, end)}\nwindow._homeLoops = _homeLoops;`, ctx);
+    const rewinder = { rerun: true, username: 'rewinder', display_name: 'Rewinder', viewers: 1 };
+    // Last visit's kept answer has the rerun; the fresh one, in before the script, says the channel is live now.
+    window._homeLoops([rewinder]);
+    window._homeLoops([]);
+    done();
+    await pending; // the loader's own .then ran first: it was attached before this await
+    {
+        assert.strictEqual(loads, 1);
+        const row = document.getElementById('home-loops');
+        assert.ok(!row || row.hidden, 'a fresh [] before the script arrives: no loop shown for a live channel');
+        assert.strictEqual(document.querySelectorAll('.home-loop-card').length, 0);
+        // Once loaded, [] hides and a fresh rerun shows one card.
+        window._homeLoops([rewinder]);
+        assert.strictEqual(document.querySelectorAll('.home-loop-card').length, 1, 'a fresh rerun: one card');
+        window._homeLoops([]);
+        assert.ok(document.getElementById('home-loops').hidden, 'already loaded, then []: hidden');
+        console.log('  ✓ a kept loop cleared before the script loads stays hidden (cached-loop-cleared-before-load)');
+    }
+})();
+
 // Wired in: the home draws the row from the stream list on both of its reads, and the channel asks for the player.
 {
     const home = read('js/app-home.js');
@@ -98,4 +139,4 @@ function page(html) {
     console.log('  ✓ the home and the channel page are wired to them');
 }
 
-console.log('rerun pages: all checks passed');
+loaderCheck.then(() => console.log('rerun pages: all checks passed'), (err) => { console.error(err); process.exit(1); });
