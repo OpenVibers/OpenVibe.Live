@@ -491,13 +491,14 @@ OpenRestream's `docs/rtmp-door.md` (`OPENRE_RTMP_DOOR=on` there); Live's half is
 1. Live: `LIVE_RTMP_DOOR=1` in `/etc/openvibe/live.env`, Live restarted. Check the journal line
    `[RTMP] Door open on 127.0.0.1:1937`. OBS still reaches Live's own server on 1935.
 2. OpenRestream: `OPENRE_RTMP_DOOR=on`, a new worker generation (its README).
-3. The ports: Live's server leaves the public port (`RTMP_PORT=1936` in `live.env`, restarted; its HTTP-FLV moves to
-   9936 with it, which only Live itself reads), and OpenRestream takes 1935 (`OPENRE_RTMP_EXTRA_PORTS=1935`, a new
-   generation). OBS keeps `rtmp://<the same host>/live` and its key.
-   node-media-server listens on every interface, so 1936 stays closed to the outside (the firewall), as 9935 is.
+3. The ports: Live's server leaves the public port (`RTMP_PORT=1938` and `RTMP_PUBLIC_PORT=1935` in `live.env`, restarted; its
+   HTTP-FLV moves to 9938 with it, which only Live itself reads; streamers are still told 1935), and OpenRestream takes 1935
+   (`OPENRE_RTMP_EXTRA_PORTS=1935`, a new generation). OBS keeps `rtmp://<the same host>/live` and its key. Not 1936: that is
+   OpenRestream's own public port. node-media-server listens on every interface, so 1938 stays closed to the outside (the
+   firewall), as 9938 is.
 
 **The way back:** OpenRestream lets 1935 go (`OPENRE_RTMP_EXTRA_PORTS=`, a new generation), Live takes it again
-(`RTMP_PORT=1935`, restarted), then `LIVE_RTMP_DOOR=` and `OPENRE_RTMP_DOOR=` off. Each OBS reconnects by itself, to
+(`RTMP_PORT=1935`, `RTMP_PUBLIC_PORT=` empty, restarted), then `LIVE_RTMP_DOOR=` and `OPENRE_RTMP_DOOR=` off. Each OBS reconnects by itself, to
 Live's own server, as after any restart today.
 
 ## What the server needs for each step

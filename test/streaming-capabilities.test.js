@@ -75,6 +75,8 @@ function supports(registry) {
     }
     const behindEdge = capabilities({ ...config, rtmp: { host: 'ingest.example:8443', port: 1936 } }, ready);
     assert.equal(behindEdge.ingest[2].url, 'rtmp://ingest.example:8443/live', 'a configured external port is not appended twice');
+    const atTheDoor = capabilities({ ...config, rtmp: { host: 'ingest.example', port: 1938, publicPort: 1935 } }, ready);
+    assert.equal(atTheDoor.ingest[2].url, 'rtmp://ingest.example/live', 'Live listens elsewhere behind the door: streamers are still told the public port');
     for (const host of ['localhost', 'ingest.example/path', 'ingest.example?mode=lab', 'ingest.example:99999', '10.0.0.1']) {
         assert.deepEqual(capabilities({ ...config, rtmp: { host, port: 1935 } }, ready).ingest.map(x => x.kind),
             ['webrtc', 'whip'], 'no RTMP endpoint from an unsuitable configured authority');

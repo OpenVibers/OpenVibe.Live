@@ -27,10 +27,11 @@ function publicHttpsOrigin(value) {
 }
 
 function publicRtmpUrl(rtmp) {
-    if (!rtmp || !Number.isInteger(rtmp.port) || rtmp.port < 1 || rtmp.port > 65535) return null;
+    const own = rtmp && (rtmp.publicPort === undefined ? rtmp.port : rtmp.publicPort);
+    if (!rtmp || !Number.isInteger(own) || own < 1 || own > 65535) return null;
     const m = /^([a-z0-9.-]+)(?::(\d{1,5}))?$/i.exec(String(rtmp.host || ''));
     if (!m || m[0] !== rtmp.host || !publicHostname(m[1])) return null;
-    const port = m[2] === undefined ? rtmp.port : Number(m[2]);
+    const port = m[2] === undefined ? own : Number(m[2]);
     if (port < 1 || port > 65535) return null;
     return `rtmp://${m[1].toLowerCase()}${port === 1935 ? '' : ':' + port}/live`;
 }
