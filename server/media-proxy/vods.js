@@ -429,6 +429,7 @@ router.get('/', optionalAuth, async (req, res) => {
     try {
         const out = await media.listVods(await usernameToUserId(req.query), { whole: true });
         const vods = (await Promise.all((out?.vods || (Array.isArray(out) ? out : [])).filter(isPublic).filter(v => !isGhostVod(v)).map(withUserFields))).map((v) => takeViews(v));
+        await require('../auth/ai-training-lists').signalMedia(res, [['vod', vods]]);
         res.json({
             vods,
             total: out?.total ?? vods.length,

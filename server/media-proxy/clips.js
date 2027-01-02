@@ -344,6 +344,7 @@ router.get('/', async (req, res) => {
         delete q.spread;
         const out = spread ? await spreadPage((query) => media.listClips(query), q, q.offset, q.limit) : await media.listClips(q);
         const clips = (await Promise.all((out?.clips || (Array.isArray(out) ? out : [])).filter(isPublic).map(withUserFields))).map((c) => takeViews(c));
+        await require('../auth/ai-training-lists').signalMedia(res, [['clip', clips]]);
         res.json({
             clips,
             total: out?.total ?? clips.length,

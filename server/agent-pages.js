@@ -27,15 +27,15 @@ function createAgentPages(parseQuery = require('express')().get('query parser fn
         }
         if (!pages.SEO_ROUTE_RE.test(p) || HANDED_OVER_RE.test(p)) return null;
         const rundown = p === '/rundown' || p.startsWith('/rundown/');
-        const params = rundown ? parseQuery(query?.toString() || '') : { page: query?.get('page') };
+        const params = rundown ? parseQuery(query?.toString() || '') : { page: query?.get('page'), section: query?.get('section') };
         const page = pages._pageParam(p, params);
-        const meta = await pages._pageMeta(p, { page, query: rundown ? params : null });
+        const meta = await pages._pageMeta(p, { page, query: rundown || p.startsWith('/@') ? params : null });
         if (!meta) return null;
         if (meta.unavailable) throw Object.assign(new Error('page read unavailable'), { [UNAVAILABLE]: { meta, path: p } });
         // A channel or stream report whose owner said no to AI training: the twin says ai-train=no (as its page does).
         const train = pages._train(meta);
         const html = pages.render(train === undefined ? meta : { ...meta, train }, p);
-        return html ? { html, title: meta.title, updated: null, ...(train === undefined ? {} : { train, authors: [meta.trainSubject ?? null] }) } : null;
+        return html ? { html, title: meta.title, updated: null, ...(train === undefined ? {} : { train, authors: Array.isArray(meta.trainSubjects) ? meta.trainSubjects : [meta.trainSubject ?? null] }) } : null;
     }
 
     return { renderPublicPage };
@@ -46,6 +46,18 @@ function mount(app) {
     app.use((req, res, next) => {
         if (req.method !== 'GET' && req.method !== 'HEAD') return next();
         const url = new URL(req.url, 'https://agent.invalid');
+        const twin = url.pathname.endsWith('.md') || url.searchParams.get('format') === 'markdown' || req.accepts(['html', 'text/markdown']) === 'text/markdown';
+        const pathname = url.pathname.replace(/\.md$/, '').replace(/\/+$/, '');
+        const listing = /^\/(?:content|moments|vods|clips|pastes)$/.test(pathname)
+            || (/^\/@[A-Za-z0-9_]{3,24}$/.test(pathname) && ['videos', 'clips', 'clips-taken', 'pastes'].includes(url.searchParams.get('section')));
+        if (twin && listing && aiTraining.enabled()) {
+            const writeHead = res.writeHead;
+            res.writeHead = function (...args) {
+                this.setHeader('Cache-Control', 'private, no-store');
+                return writeHead.apply(this, args);
+            };
+            return next();
+        }
         if (!/^\/rundown(?:\.md|\/[^]*)?$/.test(url.pathname)) return next();
         url.searchParams.delete('format');
         const first = /^\/rundown\/*(?:\.md)?$/.test(url.pathname) && pages._pageParam('/rundown', parseQuery(url.searchParams.toString())) === 1;
