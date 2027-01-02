@@ -51,6 +51,10 @@
     const MAX_H = 0.85;           // of the frame's height, whatever the shape
     const BIG_W = 0.5;            // a double tap's large size
     const MIN_PX = 150;           // the smallest 16:9 width on a phone-sized frame
+    // A static box never gets narrower or lower than its controls (pip.css hides every button under a 48 px wide
+    // content box, and under 62 px tall to a finger once it is 141 px wide; both plus the 1 px borders). Where the
+    // source's exact shape would be smaller, the box keeps this room and the video is contained inside it.
+    const CONTROLS_W = 50, CONTROLS_H = 64;
     const TAB_PX = 30;            // what stays on screen of a tucked PIP
     const STALL_MS = 4000;        // no new frame for this long: show the wait
     const RETRY_MS = 15000;       // still nothing: connect again
@@ -143,6 +147,7 @@
             if (o.aspect && Math.abs(o.aspect - a) < 0.01) return;
             o.aspect = a;
             if (o.float) o.float.setAspect(a);
+            else if (host && host.overlays.get(o.pip.source_msid) === o) placeStatic(host);
         };
         videoEl.addEventListener('loadedmetadata', read);
         videoEl.addEventListener('resize', read);
@@ -643,25 +648,33 @@
         }
         const W = h.container.clientWidth, H = h.container.clientHeight;
         if (!W || !H) return;
-        const limit = Math.min(W, H * BASE) / (boxes.length > 1 ? 2 : 1);
+        // Each picture takes its real shape, with the area of the default 16:9 size where it fits.
+        // Half-frame bounds when several are shown keep a corner free for each of them.
+        const multi = boxes.length > 1;
         const placed = [];
         for (const o of boxes) {
             const d = o.geom;
-            const w = Math.min(Math.max(MIN_PX, W * d.w), limit);
-            const height = w / BASE, right = W - w, bottom = H - height;
+            const a = Number.isFinite(o.aspect) && o.aspect > 0 ? o.aspect : BASE;
+            const wMax = W / (multi ? 2 : 1), hMax = H * (multi ? 0.5 : MAX_H);
+            const exact = Math.min(Math.max(MIN_PX, W * d.w) * Math.sqrt(a / BASE), wMax, hMax * a);
+            // A tall 9:20 camera beside others on a phone is about 40 px wide: widen the box (or raise a very wide
+            // one) to the controls' room inside the same bounds, so Mute stays reachable.
+            const w = Math.min(Math.max(exact, CONTROLS_W), wMax), height = Math.min(Math.max(exact / a, CONTROLS_H), hMax);
+            const right = Math.max(0, W - w), bottom = Math.max(0, H - height);
             const x = Math.min(W * d.x, right), y = Math.min(H * d.y, bottom);
             const free = ([l, t]) => placed.every(b => l >= b.x + b.w || l + w <= b.x || t >= b.y + b.h || t + height <= b.y);
             const distance = ([l, t]) => Math.hypot(l - x, t - y);
             const corners = [[0, 0], [right, 0], [0, bottom], [right, bottom]];
             const spot = free([x, y]) ? [x, y] : corners.sort((a, b) => distance(a) - distance(b)).find(free);
-            placed.push({ el: o.el, w, h: height, x: spot?.[0], y: spot?.[1] });
+            placed.push({ el: o.el, a, box: w / height, w, h: height, x: spot?.[0], y: spot?.[1] });
         }
         // A large centred picture can straddle all four corners. Only then move the earlier boxes too.
         const grid = placed.some(b => b.x == null);
         placed.forEach((b, i) => {
             const x = grid ? (i % 2 ? W - b.w : 0) : b.x;
             const y = grid ? (i === 2 ? H - b.h : 0) : b.y;
-            Object.assign(b.el.style, { boxSizing: 'border-box', width: `${b.w}px`, left: `${x}px`, top: `${y}px` });
+            Object.assign(b.el.style, { boxSizing: 'border-box', aspectRatio: String(b.box), width: `${b.w}px`, left: `${x}px`, top: `${y}px` });
+            b.el.classList.toggle('is-portrait', b.a < 1);
         });
     }
 
