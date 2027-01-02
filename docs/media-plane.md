@@ -409,7 +409,8 @@ Neither goes through mediasoup, so the plane does not carry them, with the switc
   capture and RTMP restreams read. OBS reconnects by itself (its "automatically reconnect", on by default) and Live
   carries the stream on as the same stream for 90 s (`RTMP_RESUME_GRACE_MS`): the same row, number and start time.
   What is lost is the picture for the time OBS takes to come back (a few seconds), viewers' players reconnect, the
-  recording has a new part, and every restream from it starts again.
+  recording has a new part, and every restream from it starts again. With the RTMP door (below) OBS itself is never
+  cut.
 - **JSMPEG (FFmpeg over HTTP POST).** The relay (`jsmpeg-relay.js`) runs inside Live. A restart ends the publisher's
   HTTP request and every viewer's WebSocket. FFmpeg exits on the broken request, so the stream comes back only if the
   streamer's script starts it again; the viewers reconnect.
@@ -418,8 +419,49 @@ Neither goes through mediasoup, so the plane does not carry them, with the switc
 not restart, with Live attaching to it after its start, as here. But not inside this plane as it is: RTMP needs its
 own TCP listener and the HTTP-FLV output its readers use, JSMPEG the relay's HTTP and WebSocket ports. Each is a
 process of its own with its own socket and tags, or Live hands its listening socket to systemd (as it does for HTTP)
-and keeps the sessions outside. That is not built; until it is, the 45-minute stopgap stays for RTMP and JSMPEG
-streams.
+and keeps the sessions outside. For RTMP that is the door below; until it is switched over, the 45-minute stopgap
+stays for RTMP, and it stays for JSMPEG.
+
+### The RTMP door (OBS through OpenRestream)
+
+`LIVE_RTMP_DOOR=1` (off by default; off, Live's RTMP server is as before and `POST /internal/openre/rtmp-key` answers
+404). OpenRestream's RTMP ingest holds OBS's connection in a process an update of Live never restarts, and passes the
+stream on, as it is, to Live's RTMP server on a loopback port (`LIVE_RTMP_DOOR_PORT`, 1937). The contract is
+OpenRestream's `docs/rtmp-door.md` (`OPENRE_RTMP_DOOR=on` there); Live's half is `server/streaming/rtmp-door.js`:
+
+- **The key question.** OpenRestream asks `POST /internal/openre/rtmp-key { key, address }` with its service token
+  (`live.openre.feed.write`, `svc:openre` only, loopback only). Live makes the checks a publish gets: the key, a
+  banned person or deleted account, a banned address (OBS's, the one OpenRestream names), a slot OpenRestream ingests
+  itself. A yes is `{ stream_ref, slot_ref, user_ref, live_url, hold_s: 120 }` with `live_url`
+  `rtmp://127.0.0.1:1937/live/<a one-time name>`; a no is 403, a key Live does not know 404.
+- **The one-time name** stands for that key while its stream lasts and 15 minutes after. It is kept in
+  `rtmp_door_names` as a SHA-256, with its slot, a SHA-256 of the key (a renewed key ends it), OBS's address and the
+  stream it carried, so it survives a restart of Live. It works only on the door port and only from 127.0.0.1 (on
+  1935 it is no key), and it is never in a log, an event, a page or an API answer.
+- **The push** is that slot's stream like any OBS: the same checks again at each push, the same FLV path for the
+  player, the thumbnails and the recorder, with OBS's address for bans, not 127.0.0.1. After a restart of Live,
+  OpenRestream pushes again within a second under the same name and it is the same stream going on: the same row and
+  number, the recording's next part, the same viewers (the players get the repeat `stream-live` and come back), no
+  second go-live. The row is kept by the usual 5 minutes of heartbeat after a restart, longer than `hold_s`.
+- **`restart_cuts`** does not count a stream that came through the door.
+
+Not yet: Live's end, kick, ban and key renewal do not yet call OpenRestream's
+`POST /internal/rtmp-door/<stream_ref>/end`, so OBS stays connected to OpenRestream until `hold_s` after Live stops
+taking the push (Live refuses the push of a banned person or a renewed key at once).
+
+**The switch-over** (a person at the server, when nobody streams over RTMP):
+
+1. Live: `LIVE_RTMP_DOOR=1` in `/etc/openvibe/live.env`, Live restarted. Check the journal line
+   `[RTMP] Door open on 127.0.0.1:1937`. OBS still reaches Live's own server on 1935.
+2. OpenRestream: `OPENRE_RTMP_DOOR=on`, a new worker generation (its README).
+3. The ports: Live's server leaves the public port (`RTMP_PORT=1936` in `live.env`, restarted; its HTTP-FLV moves to
+   9936 with it, which only Live itself reads), and OpenRestream takes 1935 (`OPENRE_RTMP_EXTRA_PORTS=1935`, a new
+   generation). OBS keeps `rtmp://<the same host>/live` and its key.
+   node-media-server listens on every interface, so 1936 stays closed to the outside (the firewall), as 9935 is.
+
+**The way back:** OpenRestream lets 1935 go (`OPENRE_RTMP_EXTRA_PORTS=`, a new generation), Live takes it again
+(`RTMP_PORT=1935`, restarted), then `LIVE_RTMP_DOOR=` and `OPENRE_RTMP_DOOR=` off. Each OBS reconnects by itself, to
+Live's own server, as after any restart today.
 
 ## What the server needs for each step
 
@@ -498,7 +540,8 @@ This one restart still cuts, because the in-process worker goes. After it, `/api
   `media plane away (…)` once when it goes, not at each try.
 - **`restart_cuts`** in `/api/ready` and `/api/streams`: how many live streams a restart of Live now would cut, one
   number (`server/streaming/restart-cuts.js`). A stream is carried when its source sends into the attached plane on a
-  transport the next Live takes back (a WHIP ingest, or a browser studio on a plane that says `broadcast`); every other
+  transport the next Live takes back (a WHIP ingest, or a browser studio on a plane that says `broadcast`), and OBS
+  through the RTMP door; every other
   live stream counts (RTMP, JSMPEG, Live's own worker, the switch off or `drain`). `null` when it cannot be read. A
   deploy can restart Live at once while it is 0.
 - **A look at the plane** that does not take it over: `scripts/media-plane-look.js` (above, Upgrading the plane
