@@ -4241,11 +4241,11 @@ function _chatEventOf(m) {
         // The stream it announced (12-23): Live names its first frame first-<stream id>.jpg; a channel's own row also
         // carries the stream, a global one does not. Its card asks whether that broadcast is still on.
         const sid = Number((/\/api\/thumbnails\/first-(\d{1,12})\.jpg$/.exec(thumb || '') || [])[1]) || (!m.is_global && Number(m.stream_id)) || 0;
-        // Older Global history rows may have no stream id or picture. Chat sends their current display state alongside
-        // the announcement, so use that boolean rather than inventing a stream to ask about.
+        // Chat can give the current display state for either copy of the announcement, including older rows without a stream id.
+        // Keep the reported boolean and stamp for drawing; an identified stream can still supply its own richer state.
         const liveCard = m.live_card && typeof m.live_card.live === 'boolean' ? { live: m.live_card.live } : null;
         if (liveCard) liveCard.checked_at = _chatEvCardTime(m.live_card);
-        return { kind: 'live', id: m.id, name, username: streamerUsername, url, subject, at, key, thumb, streamId: Number.isSafeInteger(sid) && sid > 0 ? sid : null, liveCard };
+        return { kind: 'live', id: m.id, name, username: streamerUsername, url, subject, at, key, thumb, streamId: Number.isSafeInteger(sid) && sid > 0 ? sid : null, liveCard, channelCopy: !m.is_global };
     }
     const rd = text.match(_CHAT_EV_RUNDOWN_RE);
     if ((meta && meta.rundown_episode) || rd) {
@@ -4471,8 +4471,18 @@ function _chatEvApply(el, st) {
     const who = el.querySelector('.chat-ev-line b');
     replay.setAttribute('aria-label', who && who.textContent ? `Watch the replay of ${who.textContent}'s stream` : 'Watch the replay');
 }
+function _chatEvHereState(el, ev) {
+    if (!ev.channelCopy) return;
+    const ended = ev.liveCard?.live === false;
+    el.classList.toggle('chat-ev--over', ended);
+    const what = el.querySelector('.chat-ev-what');
+    const mine = _chatEvIsHere(ev)?.mine;
+    if (what) what.textContent = ended ? (mine ? 'Your stream ended' : 'stream ended') : (mine ? 'You went live' : 'went live');
+}
+
 /** Point a card at its stream (or at none) and ask about it. */
-function _chatEvTrack(el, sid, liveCard = null) {
+function _chatEvTrack(el, sid, liveCard = null, channelCopy = false) {
+    el._ovLiveCard = channelCopy ? liveCard : null;
     if (!sid) {
         delete el.dataset.evStream;
         const state = el.matches(_CHAT_EV_GLOBAL_CARD) ? _chatEvCardState(el.dataset.evId, liveCard) : liveCard;
@@ -4481,8 +4491,9 @@ function _chatEvTrack(el, sid, liveCard = null) {
     }
     el.dataset.evStream = String(sid);
     const st = _chatEvStates.get(sid);
-    _chatEvApply(el, st || null);
-    if (!st) el.classList.add('chat-ev--asking');
+    // A channel copy can say the stream ended before the exact-stream status has arrived.
+    _chatEvApply(el, st && !st.unknown ? st : el._ovLiveCard || st || null);
+    if (!st && !el._ovLiveCard) el.classList.add('chat-ev--asking');
     if (!st || !st.settled) _chatEvAsk(250);
 }
 function _chatEvAsk(wait) {
@@ -4521,9 +4532,10 @@ async function _chatEvRead(ids) {
         _chatEvAsking.delete(sid);
         // A stream the site does not know is left as it was, and not asked about again.
         const one = got && got[sid];
-        const st = !got ? null : one ? { live: one.live !== false, vod_id: one.vod_id || null, settled: one.live === false && !!one.settled } : { live: true, vod_id: null, settled: true };
+        const st = !got ? null : one ? { live: one.live !== false, vod_id: one.vod_id || null, settled: one.live === false && !!one.settled } : { live: true, vod_id: null, settled: true, unknown: true };
         if (st) _chatEvStates.set(sid, st);
-        for (const el of document.querySelectorAll(`.chat-ev--live[data-ev-stream="${sid}"]`)) _chatEvApply(el, st || _chatEvStates.get(sid) || null);
+        const known = st || _chatEvStates.get(sid);
+        for (const el of document.querySelectorAll(`.chat-ev--live[data-ev-stream="${sid}"]`)) _chatEvApply(el, known && !known.unknown ? known : el._ovLiveCard || known || null);
     }
 }
 /* A saved broadcast as a picture card (12-15, the owner: "add thumbnails to these and other info maybe", "the design/
@@ -4713,7 +4725,8 @@ function renderChatEventCard(ev, opts = {}) {
             const faceEl = recent.querySelector('.chat-ev-face');
             if (faceEl && ev.username) faceEl.src = ev.subject ? `https://openvibe.network/avatar/u/${ev.subject}?s=64` : `https://openvibe.network/avatar/${encodeURIComponent(ev.username)}?s=64`;
             // The newer announcement's stream is the one the card is about now (an ended first one must not hide Watch).
-            if (!recent.classList.contains('chat-ev--here')) _chatEvTrack(recent, ev.streamId, ev.liveCard);
+            if (!recent.classList.contains('chat-ev--here')) _chatEvTrack(recent, ev.streamId, ev.liveCard, ev.channelCopy);
+            else _chatEvHereState(recent, ev);
             }
             return;
         }
@@ -4834,7 +4847,8 @@ function renderChatEventCard(ev, opts = {}) {
     _chatRowReply(el, _chatEventReplyFor(ev));
     el.classList.add('chat-event-compact');
     _chatAppendEvent(container, el, ev.kind);
-    if (ev.kind === 'live' && !here) _chatEvTrack(el, ev.streamId, ev.liveCard);
+    if (ev.kind === 'live' && !here) _chatEvTrack(el, ev.streamId, ev.liveCard, ev.channelCopy);
+    else if (here) _chatEvHereState(el, ev);
     if (!_loadingHistory) {
         if (typeof _chatTrim === 'function') _chatTrim(container, MAIN_CHAT_MAX_MESSAGES);
         if (typeof queueFullscreenChatEntry === 'function') {
