@@ -2980,6 +2980,8 @@ function _glTestStudio() {
         _glTS[k] = !_glTS[k];
         _glTestHold(_glPv.stream);
         b.classList.toggle('is-off', _glTS[k]);
+        // Mic or Camera changes what the no-camera card says (muted, kept off): say it now, not at the next look.
+        _glTestNoCamera(none, noneTitle, noneWhy);
     };
     const rail = e('div', { class: 'bcs-rail', role: 'toolbar', 'aria-label': 'Test controls', 'aria-orientation': 'vertical' },
         btn('flip', 'fa-camera-rotate', 'Flip', () => _glPreviewControl('flip')),
@@ -2988,7 +2990,13 @@ function _glTestStudio() {
         btn('more', 'fa-sliders', 'Settings', () => _glPreviewControl('more')));
     const note = e('p', { class: 'bcs-test-note', text: 'Change anything here: Go live uses it.' });
     const go = e('button', { type: 'button', class: 'bcs-test-go', onclick: () => _glTestGoLive() }, ic('fa-tower-broadcast'), e('span', { text: 'Go live now' }));
-    const root = e('div', { class: 'bcs bcs-test', id: 'bcs-test', role: 'dialog', 'aria-label': 'Your studio, privately' }, top, rail, e('div', { class: 'bcs-test-foot' }, note, go));
+    // No live camera (none here, a refusal, one that stopped or did not reopen): the test says so over the black picture
+    // rather than seeming to wait for one (12-12 walk at 390: "Turning on the camera…" with nothing turning on).
+    const noneTitle = e('b', { text: 'No camera' });
+    const noneWhy = e('span', { class: 'bcs-test-none-why' });
+    const none = e('div', { class: 'bcs-test-none', role: 'status' }, ic('fa-video-slash'), noneTitle, noneWhy);
+    none.hidden = true;
+    const root = e('div', { class: 'bcs bcs-test', id: 'bcs-test', role: 'dialog', 'aria-label': 'Your studio, privately' }, top, none, rail, e('div', { class: 'bcs-test-foot' }, note, go));
     document.body.append(video, root);
     document.body.classList.add('bc-testing');
     _glTS = { root, video, left: _GL_TEST_SECONDS, timer: 0, meter: null, poll: 0, micOff: false, camOff: false };
@@ -3008,6 +3016,7 @@ function _glTestStudio() {
         let mirror = false;
         try { mirror = localStorage.getItem('ov_bc_mirror_preview') === '1' && facing === 'user'; } catch { /* */ }
         video.classList.toggle('bcs-mirror', mirror);
+        _glTestNoCamera(none, noneTitle, noneWhy);
     };
     follow();
     _glTS.poll = setInterval(follow, 500);
@@ -3017,7 +3026,32 @@ function _glTestStudio() {
         left.textContent = `0:${String(Math.max(0, _glTS.left)).padStart(2, '0')}`;
         if (_glTS.left <= 0) _glTestStudioEnd();
     }, 1000);
-    if (!stream) _glTestLabel('Turning on the camera…');
+}
+
+/** The test's "No camera" state, read from the card's camera each time the picture is followed: hidden while a camera
+ *  is live (turned off with the test's Camera button counts as live) or one is opening (Flip, Settings); otherwise what
+ *  is missing, and the card's own words when the camera failed to open. It says what this preview has, never what
+ *  viewers will get: a camera that ended is not handed to going live (broadcast.js _takeGoLiveHandoff), so Go live now
+ *  opens the camera again and sends its picture, kept off only when Camera was turned off here, with the Mic as set. */
+function _glTestNoCamera(box, title, why) {
+    const s = _glPv.stream;
+    const live = (list) => list.some((t) => t.readyState === 'live');
+    const cam = !!s && live(s.getVideoTracks());
+    box.hidden = cam || !!_glPv.starting;
+    if (box.hidden) return;
+    const micLive = !!s && live(s.getAudioTracks());
+    if (micLive) {
+        const muted = !!(_glTS && _glTS.micOff) || !s.getAudioTracks().some((t) => t.readyState === 'live' && t.enabled !== false);
+        const camOff = !!(_glTS && _glTS.camOff);
+        title.textContent = muted ? 'No camera, microphone muted' : 'No camera, microphone on';
+        why.textContent = camOff ? 'Go live now opens your camera again, kept off as you set it.'
+            : 'Go live now may turn your camera back on.';
+        return;
+    }
+    const note = document.getElementById('gl-pv-note');
+    const said = _glPv.failed && note ? String(note.textContent || '').trim() : '';
+    title.textContent = 'No camera or microphone';
+    why.textContent = said || 'End the test, then turn them on in the card.';
 }
 
 /* Go live from the test (12-11, the owner: "other than just end test, you should be able to just start the official
@@ -5050,6 +5084,7 @@ function _wsRenderRestreamList(container) {
             ${d.page_there && window.ovPageThere && window.ovPageThere.titles[d.platform] ? `<button type="button" class="ovk-btn ovk-btn--quiet bc-ws-page-there" onclick="ovPageThere.openSite(_wsState.selectedId, '${d.platform}')">${esc(window.ovPageThere.titles[d.platform])}</button>` : ''}
         </div>`;
     }).join('');
+    if (window.ovRestreamWhere) window.ovRestreamWhere.mark(container);   // "OpenVibe's server took over", kept on a redraw
 }
 
 /**
@@ -6170,9 +6205,13 @@ function _glOneTitle(t) {
         const ok = p.state === 'set' || p.state === 'unchanged';
         const go = p.connect_url ? _glOneEl('a', { class: 'btn btn-small btn-outline gl-one-said-go', href: _glOneConnectUrl(p),
             text: 'Connect again', 'aria-label': `Connect ${p.name} again`, ...(_glOneLive() ? { target: '_blank', rel: 'noopener', onclick: () => { _glOneAway = true; } } : {}) }) : null;
-        list.append(_glOneEl('li', { class: `gl-one-said-row ${ok ? 'is-ok' : 'is-not'}`, 'data-platform': p.platform },
+        // Unsure of the name: the up to 5 of its own categories it offered, one press each.
+        const pick = Array.isArray(p.choices) && p.choices.length ? _glOneEl('div', { class: 'gl-one-pick', role: 'group', 'aria-label': `${p.name}'s own categories` },
+            ...p.choices.map((c) => _glOneEl('button', { type: 'button', class: 'btn btn-small btn-outline gl-one-pick-btn', text: c.name,
+                'aria-label': `Use ${c.name} on ${p.name}`, onclick: (e) => _glOneTitlePick(p, c, e.currentTarget) }))) : null;
+        list.append(_glOneEl('li', { class: `gl-one-said-row ${ok && !pick ? 'is-ok' : 'is-not'}`, 'data-platform': p.platform },
             _glOneEl('i', { class: `${_GL_ONE_ICONS[p.platform] || 'fa-solid fa-globe'} gl-one-said-mark`, 'aria-hidden': 'true' }),
-            _glOneEl('span', { class: 'gl-one-said-text', text: p.message }), go));
+            _glOneEl('span', { class: 'gl-one-said-text', text: p.message }), go, pick));
     }
     part.append(list);
     return part;
@@ -6221,6 +6260,33 @@ async function _glOneTitleSave(input) {
     _glOneRender();
     const again = document.getElementById('gl-one');
     if (again) { again.open = open; const same = document.getElementById(input.id); if (same) same.focus(); }
+}
+
+/** One of a platform's own categories, picked under its row: it goes to that platform alone, and its row says so. */
+async function _glOneTitlePick(p, c, button) {
+    const group = button.closest('.gl-one-pick');
+    for (const b of group.querySelectorAll('button')) b.disabled = true;
+    const seq = ++_glOneTitleSeq;   // a read begun before this draws nothing
+    _glOneSeq++;                    // nor does a read of the whole part
+    let r = null;
+    try {
+        r = await api('/restream/one-title/category', { method: 'PUT', body: { platform: p.platform, id: c.id } });
+    } catch (e) {
+        toast((e && e.message) || 'Could not save that. Try again.', 'error');
+        // Its choices are gone (a newer change came): what the platforms said now.
+        if (seq === _glOneTitleSeq && e && e.data && e.data.code === 'one_title.no_choice') r = await api('/restream/one-title').catch(() => null);
+    }
+    if (seq !== _glOneTitleSeq) return;
+    if (!r || !r.one_title) { if (group.isConnected) for (const b of group.querySelectorAll('button')) b.disabled = false; return; }
+    _glOne.title = r.one_title;
+    const box = document.getElementById('gl-one');
+    const open = box ? box.open : false;
+    _glOneRender();
+    const again = document.getElementById('gl-one');
+    if (!again) return;
+    again.open = open;
+    const row = again.querySelector(`.gl-one-said-row[data-platform="${p.platform}"]`);
+    if (row) { row.tabIndex = -1; row.focus(); }
 }
 
 /** Back from a platform's sign-in: this tab opened on the part, and one word about how it went. */

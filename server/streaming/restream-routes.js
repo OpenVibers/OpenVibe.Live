@@ -279,7 +279,9 @@ const whereAnswer = async (res, run) => {
         res.status(502).json({ error: 'Could not reach your restream settings right now. Try again soon.' });
     }
 };
-router.get('/where', requireAuth, (req, res) => whereAnswer(res, (w) => w.read(req.user.id, parseInt(req.query.managed_stream_id, 10))));
+// ?sheet=1: the sheet asks, so the person's paired Link machines are read too (with the verified Network session only).
+router.get('/where', requireAuth, (req, res) => whereAnswer(res, (w) => w.read(req.user.id, parseInt(req.query.managed_stream_id, 10),
+    { token: req.authSource === 'network' ? verifiedNetworkToken(req) : null, sheet: req.query.sheet === '1' })));
 router.put('/where', requireAuth, (req, res) => whereAnswer(res, (w) => w.set(req.user.id, parseInt(req.body && req.body.managed_stream_id, 10), String((req.body && req.body.where) || ''))));
 // POST /where/pairing { managed_stream_id } → { command, expires_at, fresh }: the sheet's one command, with a pairing
 // code OpenVibe.Network makes for this person now, asked with the Network session this request was verified with.
@@ -908,6 +910,19 @@ router.put('/one-title', requireAuth, async (req, res) => {
     } catch (err) {
         if (err.code === 'one_title.off' || err.code === 'one_title.away') return res.status(503).json({ error: err.message, code: err.code });
         console.warn(`[OneTitle] not switched for user ${req.user.id}: ${err.message}`);
+        res.status(500).json({ error: 'Could not save that. Try again.' });
+    }
+});
+// PUT /one-title/category { platform, id }: one of the up to 5 categories a platform offered when it was unsure of the
+// name; it goes to that platform alone (OpenRestream's category_ids). Only one it offered the person the last time.
+router.put('/one-title/category', requireAuth, async (req, res) => {
+    if (req.authSource === 'api_token') return res.status(403).json({ error: 'Pick it on the Go live page.' });
+    const b = req.body || {};
+    try {
+        res.json({ one_title: await require('../openre/one-title').pick(req.user.id, b.platform, b.id) });
+    } catch (err) {
+        if (err.code && String(err.code).startsWith('one_title.')) return res.status(err.status || 400).json({ error: err.message, code: err.code });
+        console.warn(`[OneTitle] category not picked for user ${req.user.id}: ${err.message}`);
         res.status(500).json({ error: 'Could not save that. Try again.' });
     }
 });

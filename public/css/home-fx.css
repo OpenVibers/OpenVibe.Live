@@ -47,12 +47,12 @@
 /* Live section header dot + Star section shimmer accent */
 /* 2026-11-28: the glow is a layer of its own that only fades (the compositor draws it). An animated drop-shadow filter
    re-layered the whole home page every frame while it sat still (a tablet at 4x CPU: 2.3 s of every 10 s). */
-#page-home .section-header h2 .live-dot { position: relative; animation: hfxLive 1.4s var(--ov-ease-in-out, ease-in-out) infinite; }
+#page-home .section-header h2 .live-dot { position: relative; animation: hfxLive 1.4s var(--ov-ease-in-out, ease-in-out) 7; }
 /* (The glyph kit turns every icon's ::after off with !important: this one is the glow, so it stays.) */
 #page-home .section-header h2 .live-dot::after {
     content: '' !important; display: block !important; position: absolute; inset: -85%; border-radius: 50%; pointer-events: none; opacity: 0;
     background: radial-gradient(closest-side, rgba(231,76,60,0.5), rgba(231,76,60,0.2) 55%, rgba(231,76,60,0));
-    animation: hfxLiveGlow 1.4s var(--ov-ease-in-out, ease-in-out) infinite;
+    animation: hfxLiveGlow 1.4s var(--ov-ease-in-out, ease-in-out) 7;   /* ten seconds, then the page is at rest (2027-01-01) */
 }
 @keyframes hfxLive { 0%,100% { transform: scale(1); } 50% { transform: scale(1.25); } }
 @keyframes hfxLiveGlow { 0%,100% { opacity: 0; } 50% { opacity: 1; } }
@@ -68,7 +68,6 @@ html[data-ov-motion=off] .hfx-sparks,html[data-ov-motion=off] .hfx-spot{display:
    being motion: blend modes over the aurora, glass blur behind the bar and the scrim, the collage (it has no room),
    and a card's lift under a pointer that is not there. */
 @media (max-width: 820px), (pointer: coarse) {
-    .hero-aurora, .hero-aurora::before, .hero-aurora::after { mix-blend-mode: normal !important; opacity: 0.3; }
     .hero-collage { display: none !important; }
     .hero-scrim { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
     .navbar { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; background: var(--glass-strong); }
@@ -81,12 +80,10 @@ html[data-ov-motion=off] .hfx-sparks,html[data-ov-motion=off] .hfx-spot{display:
 .rs-lite .cta-ambient { transform: none !important; opacity: 0.7; }
 .rs-lite .cta-btn-glow { animation: none !important; box-shadow: none !important; }
 .rs-lite .cta-hero-grad { animation: none !important; }
-.rs-lite .hero-aurora, .rs-lite .hero-aurora::before, .rs-lite .hero-aurora::after { transform: none !important; opacity: 0.22; }
 .rs-lite .hero-bg-layer, .rs-lite .hero-bg-layer.active { transition: opacity var(--ov-dur-3, 0.4s) var(--ov-ease-out, ease); }
 .rs-lite .home-cta-banner::before { animation: none !important; }
 .rs-lite .cta-ambient { animation: none !important; filter: none !important; }
 .rs-lite .cta-embers, .rs-lite .cta-robot-glow, .rs-lite .cta-owner-shine, .rs-lite .hero-collage { display: none !important; }
-.rs-lite .hero-aurora, .rs-lite .hero-aurora::before, .rs-lite .hero-aurora::after { filter: none !important; mix-blend-mode: normal !important; animation: none !important; }
 
 
 /* ── Rendering budget ──────────────────────────────────────────
@@ -143,32 +140,15 @@ html[data-ov-motion=off] .hfx-sparks,html[data-ov-motion=off] .hfx-spot{display:
 .hero-float { transform-style: flat !important; will-change: auto !important; transform: translate3d(0, 12px, 0) scale(var(--depth-scale, 1)); }
 .hero-float-inner { filter: none !important; }
 .hero-float:hover .hero-float-inner { filter: none !important; }
-@keyframes heroFloat3d {
-    0%   { transform: translate3d(-4px, -9px, 0) rotate(var(--rot, -2deg)) scale(var(--depth-scale, 1)); }
-    50%  { transform: translate3d(5px, 3px, 0) rotate(calc(var(--rot, -2deg) * 0.3)) scale(var(--depth-scale, 1)); }
-    100% { transform: translate3d(3px, 9px, 0) rotate(calc(var(--rot, -2deg) * -0.6)) scale(var(--depth-scale, 1)); }
-}
 
 /* Background frames: no filter. The darkening is a gradient layered into each frame's own
    background-image (app.js), so it costs neither a filter pass nor a second full-hero layer. */
 .hero-bg-layer { filter: none !important; will-change: auto !important; }
-.hero-bg-layer.active { will-change: transform !important; }
 
-/* Aurora: the gradients are already soft; the blur and blend were redundant and expensive. */
-.hero-aurora, .hero-aurora::before, .hero-aurora::after {
-    filter: none !important; mix-blend-mode: normal !important; will-change: auto !important;
-}
-.hero-aurora {
-    background:
-        radial-gradient(90% 65% at 50% 125%, color-mix(in srgb, var(--accent) 50%, #ff7a18) 0%, color-mix(in srgb, var(--accent) 18%, transparent) 45%, transparent 78%),
-        radial-gradient(55% 45% at 50% 118%, color-mix(in srgb, var(--accent-light, var(--accent)) 55%, #ffd479) 0%, transparent 75%) !important;
-    opacity: 0.34 !important;
-}
 
 /* Lite: nothing in the hero moves on its own. */
 .rs-lite .hero-float { animation: heroFloatIn var(--ov-dur-4, 0.6s) var(--ov-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)) var(--in-delay, 0s) forwards !important; }
 .rs-lite .hero-bg-layer.active { animation: none !important; transform: scale(1.06) !important; will-change: auto !important; }
-.rs-lite .hero-aurora, .rs-lite .hero-aurora::before, .rs-lite .hero-aurora::after { animation: none !important; }
 .rs-lite .hfx-spot, .rs-lite .hfx-sparks { display: none !important; }
 
 /* Lite: no masked decoration on tall sections. The restream card's dot texture (a radial

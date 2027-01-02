@@ -245,7 +245,8 @@ function _measureHeroCopy(copy, all) {
 }
 
 // The headline and the line under it turn word by word (12-26, the owner: "make this way more animated/effects in a smooth
-// seamless way"): the old words lift and dissolve, the new ones rise into focus, and a glint runs over them. Both are drawn
+// seamless way"): the old words lift and fade, the new ones rise into place (only what the browser moves without painting:
+// 2027-01-01, a blur and a glint on each word kept the page busy). Both are drawn
 // by copies laid over the line; the line itself holds its words, its place and its name for a screen reader all the while.
 // The words change at once; the copies are laid over the line in the Frame's beat, from the box it reads there (12-29:
 // read here, it laid out a page that had just changed). The line keeps its box while its words change (its room is kept
@@ -267,17 +268,16 @@ function _heroGhost(line, at) {
     }
     return { ghost, words };
 }
-function _heroTurn(line, old, at, { rise, blur, step, wait = 230 }) {
+function _heroTurn(line, old, at, { rise, step, wait = 230 }) {
     const was = _heroGhost(old, at), now = _heroGhost(line, at), moves = [], place = line.parentElement;
     place.append(was.ghost, now.ghost);
-    was.words.forEach((w, i) => moves.push(w.animate([{ opacity: 1, transform: 'none', filter: 'blur(0)' }, { opacity: 0, transform: `translateY(-${rise}em)`, filter: `blur(${blur}px)` }],
+    was.words.forEach((w, i) => moves.push(w.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: `translateY(-${rise}em)` }],
         { duration: 280, delay: i * step * .3, easing: 'cubic-bezier(.4,0,.8,.5)', fill: 'both' })));
     now.words.forEach((w, i) => {
-        moves.push(w.animate([{ opacity: 0, transform: `translateY(${rise}em) scale(.97)`, filter: `blur(${blur}px)` }, { opacity: 1, transform: 'none', filter: 'blur(0)' }],
+        moves.push(w.animate([{ opacity: 0, transform: `translateY(${rise}em) scale(.97)` }, { opacity: 1, transform: 'none' }],
             { duration: 640, delay: wait + i * step, easing: 'cubic-bezier(.16,1,.3,1)', fill: 'both' }));
-        moves.push(w.animate([{ backgroundPosition: '100% 0' }, { backgroundPosition: '0% 0' }], { duration: 820, delay: 560 + i * step * 1.3, easing: 'ease-in-out', fill: 'both' }));
     });
-    const all = 560 + now.words.length * step * 1.3 + 820, hold = line.animate([{ opacity: 0 }, { opacity: 0 }], { duration: all });
+    const all = wait + now.words.length * step + 640, hold = line.animate([{ opacity: 0 }, { opacity: 0 }], { duration: all });
     let over = false;
     const end = () => {
         if (over) return;
@@ -307,7 +307,7 @@ function _turnHeroLine(track, timer, line, calm, head) {
         const box = line.getBoundingClientRect();
         const at = box.height && box.bottom >= 0 && box.top <= innerHeight && !line.hidden
             && { left: line.offsetLeft, top: line.offsetTop, width: line.offsetWidth, height: line.offsetHeight };
-        return at && (() => { if (track.timer === timer) track.animation = _heroTurn(line, old, at, track.turn || (head ? { rise: .5, blur: 9, step: 46 } : { rise: .4, blur: 6, step: 26 })); });
+        return at && (() => { if (track.timer === timer) track.animation = _heroTurn(line, old, at, track.turn || (head ? { rise: .5, step: 46 } : { rise: .4, step: 26 })); });
     });
 }
 
@@ -370,7 +370,7 @@ function _mountHeroCopy(view) {
     const way = track('hero-way', 2400), ways = [...view.page.querySelectorAll('.hero-methods a[data-way]')];
     way.values = way.kept = ways.map(a => a.dataset.way);
     way.beat = 'ov-hero-turn-way';
-    way.turn = { rise: .7, blur: 3, step: 40, wait: 90 };   // small words: Go live never stands alone for long
+    way.turn = { rise: .7, step: 40, wait: 90 };   // small words: Go live never stands alone for long
     way.show = words => { way.node.textContent = words; ways.forEach(a => a.classList.toggle('is-way', a.dataset.way === words)); };
     const copy = view.copy = {
         audience, quip, way, tracks: [audience, quip, way], button: find('hero-copy-pause'),
@@ -1030,7 +1030,7 @@ function renderHeroBackground(media, moments) {
     // Unless the server painted this frame (seo/pages.js): set it and restart the Ken Burns drift.
     // A frame already showing drifts anew: it goes for one frame drawn without it, never by a layout forced here (12-29).
     if (!(layers[0].style.backgroundImage || '').includes(frames[0])) {
-        layers[0].style.backgroundImage = `linear-gradient(var(--hero-veil, rgba(0,0,0,0.5)), var(--hero-veil, rgba(0,0,0,0.5))), url("${frames[0]}")`;
+        layers[0].style.backgroundImage = `url("${frames[0]}")`;
         if (layers[0].classList.contains('active')) {
             layers[0].classList.remove('active');
             requestAnimationFrame(() => requestAnimationFrame(() => { if (version === _heroBgVersion && !_heroBgActive) layers[0].classList.add('active'); }));
@@ -1048,9 +1048,8 @@ function renderHeroBackground(media, moments) {
         const pre = new Image();
         pre.onload = () => {
             if (version !== _heroBgVersion) return;
-            // The veil is part of the frame's own background rather than a filter or an overlay element: either of those
-            // becomes a second full-hero layer on top of an animating one. Its colour is the theme's (--hero-veil, style.css).
-            el.style.backgroundImage = `linear-gradient(var(--hero-veil, rgba(0,0,0,0.5)), var(--hero-veil, rgba(0,0,0,0.5))), url("${frames[idx]}")`;
+            // No veil over it: the layer is as faint as the picture should be (home.css), one layer less to draw.
+            el.style.backgroundImage = `url("${frames[idx]}")`;
             el.classList.add('active');   // it has rested since it last showed: its drift starts anew
             layers[_heroBgActive].classList.remove('active');
             _heroBgActive = next;
@@ -2968,6 +2967,20 @@ async function loadHomePastes(opts) {
 
 // Markup for a single stream card (live or recent). Extracted so the home page
 // can reconcile the live grid in place for real-time updates.
+// A live card wears its own frame as a soft backdrop under its words (plan ask 286). The frame is painted once into a
+// picture 48 px wide and shown as large as the card: that is a blur by itself. 2027-01-01: a CSS blur of 30 px over the
+// whole frame was worked out again for every live card on each step of a scroll. Painted whenever a live card's picture
+// arrives or changes; an NSFW card keeps none (data-no-back). A canvas that is only shown needs nobody's permission.
+function _liveBack(img) {
+    const card = img.closest && img.closest('.stream-card.is-live:not([data-no-back])');
+    if (!card || !img.closest('.stream-card-thumb') || !img.naturalWidth) return;
+    let back = card.querySelector(':scope > .live-back');
+    if (!back) { back = document.createElement('canvas'); back.className = 'live-back'; back.width = 48; back.height = 27; back.setAttribute('aria-hidden', 'true'); card.prepend(back); }
+    const small = document.createElement('canvas'); small.width = 12; small.height = 7;
+    for (const [c, from] of [[small, img], [back, small]]) { const x = c.getContext('2d'); if (!x) return; x.imageSmoothingQuality = 'high'; x.drawImage(from, 0, 0, c.width, c.height); }
+}
+document.addEventListener('load', (e) => { if (e.target && e.target.tagName === 'IMG') _liveBack(e.target); }, true);
+
 /**
  * The colour a card's picture sits on until it arrives (plan L52: "a fake thumbnail… so it is not jarring"): the
  * streamer's own profile colour, or one drawn from their name, so a grid fills in colour rather than grey boxes.
@@ -3129,9 +3142,8 @@ function streamCardHTML(s, isLive) {
     const shown = topics.filter((t) => t !== cat).slice(0, 2);
     // 286 ("when they're live … sets the background based on … their thumbnail"): a live card wears its own frame as a
     // soft backdrop (style.css .stream-card.is-live), a LIVE pill, and the live ring on the face.
-    const liveBg = isLive && !s.is_nsfw ? _liveBg(thumb) : '';
     return `
-        <a class="stream-card${isLive ? ' is-live' : ''}"${liveBg ? ` style="--live-bg:${esc(liveBg)}"` : ''}${ovLabelsAttr(s)}${typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : ''}${isLive ? ` data-topics="${esc(topics.join('|'))}" data-user="${esc(String(s.user_id || ''))}"` : ''} data-stream-id="${esc(String(s.id || ''))}"${typeof previewAttrs === 'function' ? previewAttrs(s.is_nsfw ? null : (isLive ? s : { preview_url: s.vod_preview_url, preview_webm_url: s.vod_preview_webm_url })) : ''} href="${esc(navUrl)}" onclick="return handleLinkClick(event, '${esc(navUrl)}')">
+        <a class="stream-card${isLive ? ' is-live' : ''}"${isLive && s.is_nsfw ? ' data-no-back' : ''}${ovLabelsAttr(s)}${typeof ovViewAttr === 'function' ? ovViewAttr('stream', s.id) : ''}${isLive ? ` data-topics="${esc(topics.join('|'))}" data-user="${esc(String(s.user_id || ''))}"` : ''} data-stream-id="${esc(String(s.id || ''))}"${typeof previewAttrs === 'function' ? previewAttrs(s.is_nsfw ? null : (isLive ? s : { preview_url: s.vod_preview_url, preview_webm_url: s.vod_preview_webm_url })) : ''} href="${esc(navUrl)}" onclick="return handleLinkClick(event, '${esc(navUrl)}')">
             <div class="stream-card-thumb" data-ov-preview-box style="--thumb-tint:${esc(_thumbTint(s))}" data-ov-labels-media>
                 ${thumbImg(thumb, 'fa-circle-nodes', s.title, !isLive && s.vod_id ? `/api/thumbnails/generate/vod/${s.vod_id}` : null)}
                 ${isLive && !s.is_nsfw ? _stageLive(s) : ''}
@@ -3200,13 +3212,6 @@ function renderStreamGrid(containerId, streams, isLive) {
     c.innerHTML = streams.map(s => streamCardHTML(s, isLive)).join('');
     if (empty) { empty.style.display = 'none'; c.appendChild(empty); }
     if (isLive) _liveCentreWatch(c);
-}
-
-/** A live card's backdrop: its own frame, only from our own addresses (a CSS url() never carries a stranger's). */
-function _liveBg(u) {
-    const v = String(u || '');
-    if (!/^(\/[^/]|https:\/\/([a-z0-9-]+\.)*openvibe\.(live|media|video)\/)/i.test(v) || /["'()\\\s]/.test(v)) return '';
-    return `url("${v}")`;
 }
 
 /**
@@ -3309,8 +3314,6 @@ function _updateLiveCard(card, s) {
     // Thumbnail: live cards render a placeholder icon (no <img>) until the first frame
     // is captured. Crossfade if an <img> exists, else swap the placeholder for one.
     if (s.thumbnail_url) {
-        const bg = _liveBg(s.thumbnail_url);
-        if (bg && !s.is_nsfw) card.style.setProperty('--live-bg', bg);
         const thumbBox = card.querySelector('.stream-card-thumb');
         const img = thumbBox && thumbBox.querySelector('img');
         if (img) {

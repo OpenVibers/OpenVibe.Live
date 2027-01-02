@@ -20,6 +20,12 @@
  *
  * If the machine goes away, OpenVibe's server takes over (OpenRestream's own_fallback, on by default there): the switch
  * and how many places our server took (GET /api/v1/own-machines `places`) are drawn only when OpenRestream sends them.
+ * Each such place is named by the number the tab knows it by (`took_over_places`: its openre_destination_refs id).
+ *
+ * Paired but not sending yet (`paired`): the person's Link machines on OpenVibe.Network (GET /api/v1/machines, asked with
+ * the same verified session as the pairing, only for the sheet or while My machine is chosen) that are on and not among
+ * OpenRestream's machines. That match needs OpenRestream to say which Link each machine is (`link_id`, the Link's
+ * Network id lnk_…, which Network calls principal_id): while any machine of theirs there does not, nothing is drawn.
  */
 const db = require('../db/database');
 const client = require('./openre-client');
@@ -37,6 +43,8 @@ const INSTALLER = /^curl -fsSL https:\/\/openvibe\.link\/install \| sh(?: -s --(
 const RESTREAM_FLAG = '--restream';
 const FALLBACK_COMMAND = `${GET_LINK.command} -s -- ${RESTREAM_FLAG}`;
 const PAIR_TIMEOUT_MS = 8000;
+const PAIRED_TIMEOUT_MS = 4000;
+const LINK_ID = /^lnk_[0-9A-HJKMNP-TV-Z]{26}$/;
 
 const switchedOn = () => /^(1|true|on|yes)$/i.test(String(process.env.LIVE_OWN_MACHINES || '').trim()) && client.enabled();
 
@@ -69,22 +77,67 @@ async function ownOf(subject) {
             if (Number.isInteger(m.fits) && m.fits >= 0) out.fits = m.fits;
             return out;
         });
-    return { machines, places: Array.isArray(r && r.places) ? r.places : null };
+    // The Links OpenRestream has a machine of (any it lists: starting, ready or draining), or null while one does not say.
+    const all = (Array.isArray(r && r.machines) ? r.machines : []).filter(Boolean);
+    const links = all.every((m) => typeof m.link_id === 'string' && LINK_ID.test(m.link_id)) ? new Set(all.map((m) => m.link_id)) : null;
+    return { machines, links, places: Array.isArray(r && r.places) ? r.places : null };
 }
 
-function answer(stream, { machines, places }) {
+/** This stream's places OpenVibe's server took over, as the tab's place numbers (only places the tab has a row for). */
+async function tookOver(ctx, places) {
+    const ids = new Set(places.filter((p) => p && p.stream_id === ctx.stream.id && p.taken_over === true && p.runs_on === 'server'
+        && typeof p.destination_id === 'string').map((p) => p.destination_id));
+    if (!ids.size) return [];
+    const refs = await db.all('SELECT id, openre_id FROM openre_destination_refs WHERE user_id = ? AND managed_stream_id = ?', [ctx.slot.user_id, ctx.slot.id]);
+    return refs.filter((r) => ids.has(r.openre_id)).map((r) => Number(r.id)).sort((a, b) => a - b);
+}
+
+/**
+ * The person's Link machines Network lists as on that OpenRestream has none of: [{ name }], or null when that cannot be
+ * known (no session to ask with, OpenRestream does not say which Link, Network did not answer). Logs the status only.
+ */
+async function pairedOf(token, links, { fetchImpl = (...a) => globalThis.fetch(...a), networkUrl = require('../config').openvibeToolsInternalUrl } = {}) {
+    if (!token || !links) return null;
+    let r;
+    try {
+        r = await fetchImpl(`${String(networkUrl || '').replace(/\/+$/, '')}/api/v1/machines`, {
+            signal: AbortSignal.timeout(PAIRED_TIMEOUT_MS), headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+        });
+    } catch {
+        console.warn('[Restream] paired machines not read: OpenVibe.Network did not answer');
+        return null;
+    }
+    const out = r.ok ? await r.json().catch(() => null) : null;
+    if (!out || !Array.isArray(out.machines)) {
+        console.warn(`[Restream] paired machines not read: OpenVibe.Network answered ${r.status}`);
+        return null;
+    }
+    return out.machines.filter((m) => m && m.online === true && typeof m.principal_id === 'string' && LINK_ID.test(m.principal_id) && !links.has(m.principal_id))
+        .slice(0, 10).map((m) => ({ name: String(m.name || '').slice(0, 80) || 'Your machine' }));
+}
+
+function answer(stream, { machines, places }, { took = null, paired = null } = {}) {
     const out = { available: true, where: stream.where === 'own' ? 'own' : 'server', machines, get_link: GET_LINK };
     if (typeof stream.own_fallback === 'boolean') out.own_fallback = stream.own_fallback;
     if (places) out.taken_over = places.filter((p) => p && p.stream_id === stream.id && p.taken_over === true && p.runs_on === 'server').length;
+    if (took) out.took_over_places = took;
+    if (paired && paired.length) out.paired = paired;
     return out;
 }
 
-/** GET: { available: false } or { available, where, machines, get_link }. OpenRestream with own machines off = not available. */
-async function read(userId, managedStreamId) {
+/**
+ * GET: { available: false } or { available, where, machines, get_link, … }. OpenRestream with own machines off = not
+ * available. token: the verified Network session of this request; sheet: the sheet asks (the paired list is read then,
+ * or while My machine is chosen).
+ */
+async function read(userId, managedStreamId, { token = null, sheet = false, ...net } = {}) {
     const ctx = await contextOf(userId, managedStreamId);
     if (!ctx) return { available: false };
     try {
-        return answer(ctx.stream, await ownOf(ctx.subject));
+        const own = await ownOf(ctx.subject);
+        const [took, paired] = await Promise.all([own.places ? tookOver(ctx, own.places) : null,
+            sheet || ctx.stream.where === 'own' ? pairedOf(token, own.links, net) : null]);
+        return answer(ctx.stream, own, { took, paired });
     } catch (err) {
         if (err.status === 404 && err.code === 'openre.own_machines_off') return { available: false };
         throw err;
@@ -133,7 +186,8 @@ async function setFallback(userId, managedStreamId, on) {
     const ctx = await contextOf(userId, managedStreamId);
     if (!ctx || typeof ctx.stream.own_fallback !== 'boolean') throw new WhereError(409, 'OpenVibe\'s server cannot take over from your machine yet');
     const updated = await client.updateStream(ctx.stream.id, { own_fallback: on }, { subject: ctx.subject });
-    return answer(updated || { ...ctx.stream, own_fallback: on }, await ownOf(ctx.subject));
+    const own = await ownOf(ctx.subject);
+    return answer(updated || { ...ctx.stream, own_fallback: on }, own, { took: own.places ? await tookOver(ctx, own.places) : null });
 }
 
 /**

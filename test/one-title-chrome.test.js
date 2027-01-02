@@ -3,7 +3,8 @@
 // /api/restream routes (OpenRestream faked: its accounts, its switch, its channel-info answer). Off there: no switch.
 // On: the switch beside the accounts, off to begin with; switched on, it says "One title on" in the closed line, and
 // what each platform said about the last title: set, or "Connect again" with the link that asks for the channel right
-// and comes back to this tab. At 390 and 1280 px, light and dark, no sideways scroll, 44 px rows and links.
+// and comes back to this tab. Unsure of a category: that platform's own 5 under its row, and the one pressed goes
+// there alone (category_ids). At 390 and 1280 px, light and dark, no sideways scroll, 44 px rows, links and choices.
 // OV_SHOTS=<dir> keeps the pictures. No request leaves this machine.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -191,6 +192,41 @@ window.drawn = (async () => { await _wsLoadRestreamDests(${slotId}); await windo
                 assert.equal(link.searchParams.get('next'), `${origin}/broadcast?restreams=accounts`, 'comes back to this tab');
             });
         }
+
+        // ── Unsure of the category: that platform's own 5 under its row, 44 px each; one press sends it there alone ──
+        const kickWas = answer.platforms[1];
+        answer.platforms = [
+            { platform: 'twitch', name: 'Twitch', state: 'unsure', message: 'Twitch has no category called "Mincraft". Pick one of its own; nothing changed there.',
+                unsure: { asked: 'Mincraft', choices: [{ id: '27471', name: 'Minecraft' }, { id: '1', name: 'Minecraft Dungeons: a very long name that has to wrap on a phone' },
+                    { id: '2', name: 'Minecraft Legends' }, { id: '3', name: 'Minecraft Story Mode' }, { id: '4', name: 'Mine' }] } },
+            kickWas,
+        ];
+        await oneTitle.send(slot, { category: 'Mincraft' }, { by: 901 });
+        assert.deepEqual(puts[1], { category: 'Mincraft' });
+        for (const [width, theme] of views) {
+            await visit(width, theme, async (p, pic) => {
+                await p.evaluate('document.getElementById("gl-one").open = true');
+                const shown = await pic('unsure');
+                assert.equal(shown.sideways, false, `${width} px, ${theme}: no sideways scroll`);
+                const picks = await p.evaluate(`[...document.querySelectorAll('.gl-one-said-row[data-platform="twitch"] .gl-one-pick-btn')].map((n) => {
+                    const r = n.getBoundingClientRect(); return [n.textContent, Math.round(r.height), r.left >= 0 && r.right <= innerWidth]; })`);
+                assert.deepEqual(picks.map((x) => x[0]), answer.platforms[0].unsure.choices.map((c) => c.name), 'its own five, in its order');
+                for (const [what, tall, inside] of picks) assert.ok(tall >= 44 && inside, `${width} px: "${what}" is ${tall} px and on screen`);
+                assert.equal(await p.evaluate('document.querySelectorAll(\'.gl-one-said-row[data-platform="kick"] .gl-one-pick-btn\').length'), 0, 'none where it was not unsure');
+            });
+        }
+        answer.platforms = [{ platform: 'twitch', name: 'Twitch', state: 'set', message: 'Twitch has the new category.' },
+            { platform: 'kick', name: 'Kick', state: 'unchanged', message: 'Nothing to change on Kick.' }];
+        await visit(390, 'paper', async (p, pic) => {
+            await p.evaluate('document.getElementById("gl-one").open = true; document.querySelector(\'[aria-label="Use Minecraft on Twitch"]\').click()');
+            await h.eventually(async () => assert.equal(await p.evaluate('document.querySelectorAll(".gl-one-pick-btn").length'), 0));
+            const shown = await pic('picked');
+            assert.ok(shown.words.includes('Twitch has the category Minecraft.'), 'its row says what it has now');
+            assert.ok(shown.words.includes(kickWas.message), 'Kick\'s row as it was');
+            assert.equal(await p.evaluate('document.activeElement && document.activeElement.dataset.platform'), 'twitch', 'focus on its row');
+        });
+        assert.deepEqual(puts[2], { category_ids: { twitch: '27471' } }, 'the picked id, for Twitch alone');
+        answer.platforms = [answer.platforms[0], kickWas];
 
         // Switched off again from the page: no answers shown, the closed line says nothing of it. held-title-save: the save
         // is held before it is sent and the whole part is read again meanwhile (as a failed One chat save or coming back to

@@ -8,6 +8,9 @@
 // The sheet's one command: a pairing code from a stand-in Network (POST /api/v1/machines/pairings) asked with the
 // person's own session and nothing else, with --restream; the code never in a log; today's command with --restream when
 // no code can be had. own_fallback and the places our server took over are passed on only when OpenRestream sends them.
+// Paired but not sending: the person's Link machines from a stand-in Network (GET /api/v1/machines, their session only)
+// that are on and not among OpenRestream's, only once every OpenRestream machine names its Link; each place our server
+// took, by the tab's own place number (openre_destination_refs), only this stream's.
 const assert = require('assert');
 const http = require('http');
 
@@ -25,6 +28,8 @@ let places = { std_w1: 3 };
 let duringMachines = null;
 let ownPlaces = null;
 let pairingAnswer = null;
+let networkMachines = null;   // GET /api/v1/machines: null answers 503
+const LINK_A = 'lnk_01J00000000000000000000A01', LINK_B = 'lnk_01J00000000000000000000B01', LINK_C = 'lnk_01J00000000000000000000C01';
 const PAIR_CODE = 'PAIRCODE-7Q2X';
 const calls = [];
 const view = (d) => ({ id: d.id, owner: { type: 'user', id: d.owner }, where: d.where, protocols: ['rtmp'], external_refs: [],
@@ -38,7 +43,11 @@ const stub = http.createServer((req, res) => {
         const send = (status, obj) => { res.statusCode = status; res.end(JSON.stringify(obj)); };
         if (req.url === '/oauth/token') return send(200, { access_token: 'svc-live', token_type: 'Bearer', expires_in: 300 });
         calls.push({ method: req.method, url: req.url, subject: req.headers['x-ov-subject'] || null, body: body ? JSON.parse(body) : null,
-            ...(req.url === '/api/v1/machines/pairings' ? { auth: req.headers.authorization || null } : {}) });
+            ...(req.url.startsWith('/api/v1/machines') ? { auth: req.headers.authorization || null } : {}) });
+        if (req.method === 'GET' && req.url === '/api/v1/machines') {
+            if (req.headers.authorization !== 'Bearer person-session-wanda') return send(401, { error: 'Authentication required' });
+            return networkMachines ? send(200, { machines: networkMachines }) : send(503, { code: 'registry.bot_unavailable' });
+        }
         if (req.method === 'POST' && req.url === '/api/v1/machines/pairings') {
             if (req.headers.authorization !== 'Bearer person-session-wanda') return send(401, { error: 'Authentication required' });
             return send(...(pairingAnswer || [201, { pairing: { code: PAIR_CODE, pairing_id: 'pair_1', expires_at: '2027-01-01T12:10:00.000Z',
@@ -227,6 +236,62 @@ let url = '';
     ownPlaces = null;
     assert.ok(!('taken_over' in (await where.read(801, 901))), 'no places from OpenRestream, nothing drawn');
 
+    // Paired but not sending. Only for the sheet or under My machine, and only with the person's session.
+    const networkAsked = () => calls.filter((c) => c.url === '/api/v1/machines');
+    networkMachines = [{ id: 'dev_1', name: 'Wanda PC', online: true, principal_id: LINK_A }, { id: 'dev_2', name: 'Attic box', online: true, principal_id: LINK_B },
+        { id: 'dev_3', name: 'Old laptop', online: false, principal_id: LINK_C }, { id: 'dev_4', name: 'Phone', online: true }];
+    calls.length = 0;
+    assert.ok(!('paired' in (await where.read(801, 901, { token: 'person-session-wanda' }))), 'OpenVibe\'s server, no sheet: not asked');
+    assert.strictEqual(networkAsked().length, 0, 'Network not asked for the row on OpenVibe\'s server');
+    // OpenRestream does not say which Link its machine is (as on its main today): nothing drawn, Network not asked.
+    assert.ok(!('paired' in (await where.read(801, 901, { token: 'person-session-wanda', sheet: true }))), 'no link_id from OpenRestream: nothing drawn');
+    assert.strictEqual(networkAsked().length, 0, 'no link_id: Network not asked');
+    // It does: the Link machine that is on and not there is listed; the one sending, an offline one and a non-Link are not.
+    machines = [{ id: 'wrk_pc', name: 'Wanda PC', state: 'ready', carries: 0, link_id: LINK_A, owner: SUBJECT }];
+    const said2 = [];
+    const keep2 = console.warn;
+    console.warn = (...a) => said2.push(a.join(' '));
+    let sheetRead;
+    try { sheetRead = await where.read(801, 901, { token: 'person-session-wanda', sheet: true }); } finally { console.warn = keep2; }
+    assert.deepStrictEqual(sheetRead.paired, [{ name: 'Attic box' }], 'paired but not sending');
+    assert.deepStrictEqual(networkAsked().map((c) => [c.method, c.auth, c.subject]), [['GET', 'Bearer person-session-wanda', null]], 'asked with the person\'s session only');
+    // No OpenRestream machine at all: every Link that is on is not sending.
+    machines = [];
+    assert.deepStrictEqual((await where.read(801, 901, { token: 'person-session-wanda', sheet: true })).paired, [{ name: 'Wanda PC' }, { name: 'Attic box' }]);
+    machines = [{ id: 'wrk_pc', name: 'Wanda PC', state: 'ready', carries: 0, link_id: LINK_A, owner: SUBJECT }];
+    // No session (a Live API token): nothing; Network down: nothing, and only its status is logged.
+    calls.length = 0;
+    assert.ok(!('paired' in (await where.read(801, 901, { sheet: true }))) && networkAsked().length === 0, 'no session: not asked');
+    networkMachines = null;
+    console.warn = (...a) => said2.push(a.join(' '));
+    try { assert.ok(!('paired' in (await where.read(801, 901, { token: 'person-session-wanda', sheet: true }))), 'Network down: nothing drawn'); } finally { console.warn = keep2; }
+    assert.ok(said2.some((l) => /answered 503$/.test(l)) && !said2.some((l) => l.includes('person-session-wanda')), 'the status only, never the session');
+    // Under My machine the row asks by itself.
+    networkMachines = [{ id: 'dev_2', name: 'Attic box', online: true, principal_id: LINK_B }];
+    defs.std_w1.where = 'own';
+    assert.deepStrictEqual((await where.read(801, 901, { token: 'person-session-wanda' })).paired, [{ name: 'Attic box' }], 'under My machine');
+    // Nobody paired and not sending: an empty list is not drawn.
+    networkMachines = [{ id: 'dev_1', name: 'Wanda PC', online: true, principal_id: LINK_A }];
+    assert.ok(!('paired' in (await where.read(801, 901, { token: 'person-session-wanda' }))), 'all sending: nothing drawn');
+
+    // Each place our server took over, by the tab's place number: only this stream's, only taken over to the server.
+    await d.prepare(`INSERT INTO openre_destination_refs (id, openre_id, user_id, managed_stream_id) VALUES
+        (5001, 'dst_a', 801, 901), (5002, 'dst_b', 801, 901), (5003, 'dst_c', 801, 904), (5004, 'dst_d', 801, 901)`).run();
+    ownPlaces = [{ stream_id: 'std_w1', destination_id: 'dst_b', runs_on: 'server', taken_over: true },
+        { stream_id: 'std_w1', destination_id: 'dst_a', runs_on: 'own', taken_over: false },
+        { stream_id: 'std_w1', destination_id: 'dst_d', runs_on: 'server', taken_over: false },
+        { stream_id: 'std_w4', destination_id: 'dst_c', runs_on: 'server', taken_over: true },
+        { stream_id: 'std_w1', destination_id: 'dst_gone', runs_on: 'server', taken_over: true }];
+    const placesNow = await where.read(801, 901);
+    assert.deepStrictEqual(placesNow.took_over_places, [5002], 'the place our server took, as the tab names it');
+    assert.strictEqual(placesNow.taken_over, 2);
+    assert.deepStrictEqual((await where.setFallback(801, 901, true)).took_over_places, [5002], 'kept after the switch');
+    ownPlaces = [{ stream_id: 'std_w1', runs_on: 'server', taken_over: true }];
+    assert.deepStrictEqual((await where.read(801, 901)).took_over_places, [], 'no destination_id: no row labelled');
+    ownPlaces = null;
+    assert.ok(!('took_over_places' in (await where.read(801, 901))), 'no places from OpenRestream, nothing drawn');
+
+    console.log('restream-where: paired but not sending only once OpenRestream names each Link, asked with the session only; took-over places by the tab\'s numbers');
     console.log('restream-where: one command with a code asked as the person, never logged; own_fallback and takeovers only when sent;');
     console.log('restream-where: off by default, owner only, own needs a ready machine of theirs, nothing moves while live, back above 10 refused in plain words');
     stub.close();

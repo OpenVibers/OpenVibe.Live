@@ -34,11 +34,14 @@
      */
     function sparkLoop(ctx, o, raf, caf) {
         let w = o.w, h = o.h, id = 0, running = false, last = 0;
+        // Drawn at half the hero's size and shown at its full one: soft embers look the same, a quarter of the pixels move.
+        const fit = () => { ctx.canvas.width = Math.ceil(w / 2); ctx.canvas.height = Math.ceil(h / 2); ctx.setTransform(.5, 0, 0, .5, 0, 0); };
+        fit();
         const parts = [];
         const COLORS = o.colors;
         function spawn() {
             const c = COLORS[(Math.random() * COLORS.length) | 0];
-            return { x: Math.random() * w, y: h + 10 + Math.random() * 40, r: 1 + Math.random() * 2.4, vy: 12 + Math.random() * 26, vx: (Math.random() - 0.5) * 10, sw: Math.random() * Math.PI * 2, fill: `rgb(${c})`, glow: `rgba(${c},0.8)`, a: 0.25 + Math.random() * 0.5 };
+            return { x: Math.random() * w, y: h + 10 + Math.random() * 40, r: 1 + Math.random() * 2.4, vy: 12 + Math.random() * 26, vx: (Math.random() - 0.5) * 10, sw: Math.random() * Math.PI * 2, fill: `rgb(${c})`, a: 0.25 + Math.random() * 0.5 };
         }
         // A phone's hero is narrow: fewer sparks (o.n, the page's count), and no glow around each (the blur is the costly part of a frame).
         const N = o.n || Math.min(70, Math.max(16, Math.round(w / 18)));
@@ -51,7 +54,6 @@
             if (last && now - last < 28) { id = raf(tick); return; }
             const dt = Math.min(0.05, (now - (last || now)) / 1000); last = now;
             ctx.clearRect(0, 0, w, h);
-            ctx.shadowBlur = o.glow;
             for (let i = 0; i < parts.length; i++) {
                 const p = parts[i];
                 p.sw += dt * 1.2; p.x += (p.vx + Math.sin(p.sw) * 8) * dt; p.y -= p.vy * dt;
@@ -61,16 +63,16 @@
                 ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
                 ctx.globalAlpha = p.a * fade;
                 ctx.fillStyle = p.fill;
-                if (o.glow) ctx.shadowColor = p.glow;
                 ctx.fill();
+                // The glow is a wider, fainter spark round it: a shadow's blur was the costly part of a frame (2027-01-01).
+                if (o.glow) { ctx.globalAlpha *= .22; ctx.beginPath(); ctx.arc(p.x, p.y, p.r * 2.6, 0, Math.PI * 2); ctx.fill(); }
             }
             ctx.globalAlpha = 1;
-            ctx.shadowBlur = 0;
             id = raf(tick);
         }
         return {
             run(on) { if (on && !running) { running = true; last = 0; id = raf(tick); } else if (!on && running) { running = false; caf(id); } },
-            size(nw, nh) { w = nw; h = nh; ctx.canvas.width = w; ctx.canvas.height = h; },
+            size(nw, nh) { w = nw; h = nh; fit(); },
             stop() { running = false; caf(id); },
         };
     }
@@ -82,7 +84,7 @@ const raf = self.requestAnimationFrame ? (f) => self.requestAnimationFrame(f) : 
 const caf = self.cancelAnimationFrame ? (i) => self.cancelAnimationFrame(i) : (i) => clearTimeout(i);
 self.onmessage = (e) => {
     const d = e.data || {};
-    if (d.type === 'init') { d.canvas.width = d.w; d.canvas.height = d.h; loop = sparkLoop(d.canvas.getContext('2d'), d, raf, caf); self.postMessage('ready'); }
+    if (d.type === 'init') { loop = sparkLoop(d.canvas.getContext('2d'), d, raf, caf); self.postMessage('ready'); }
     else if (loop && d.type === 'run') loop.run(!!d.on);
     else if (loop && d.type === 'size') loop.size(d.w, d.h);
     else if (loop && d.type === 'stop') { loop.stop(); self.close(); }
@@ -119,14 +121,16 @@ self.onmessage = (e) => {
                 } catch (e) { control = null; }
             }
             if (!control) {
-                canvas.width = opts.w; canvas.height = opts.h;
                 control = sparkLoop(canvas.getContext('2d'), opts, (f) => requestAnimationFrame(f), (i) => cancelAnimationFrame(i));
             }
         }
         // Drawn only while the tab is visible, the hero is on screen and someone is there (home-rest.js): scrolled past, it
         // kept drawing every frame. Resting, the sparks hold their last frame.
-        let heroOnScreen = true, was = '';
-        const sync = () => control && control.run(!document.hidden && heroOnScreen && !hero.hasAttribute('data-fx-rest'));
+        let heroOnScreen = true, was = '', scrolling = 0;
+        const sync = () => control && control.run(!document.hidden && heroOnScreen && !scrolling && !hero.hasAttribute('data-fx-rest'));
+        // While the page scrolls they hold: nobody follows a spark then, and the frames belong to the scroll.
+        const onScroll = () => { const first = !scrolling; clearTimeout(scrolling); scrolling = setTimeout(() => { scrolling = 0; sync(); }, 180); if (first) sync(); };
+        window.addEventListener('scroll', onScroll, { passive: true });
         // The hero's size comes from a ResizeObserver, after the browser's own layout, and again whenever it changes: read
         // right after the canvas went in, it made the browser restyle and lay out the whole page then and there (410 ms at
         // 390 px with the processor slowed 4x, 12-29).
@@ -158,7 +162,7 @@ self.onmessage = (e) => {
         if (heroIo) heroIo.observe(hero);
         document.addEventListener('visibilitychange', sync);
         hero.addEventListener('hfx-rest', sync);
-        sparksStop = () => { stopSize(); if (control) control.stop(); if (heroIo) heroIo.disconnect(); document.removeEventListener('visibilitychange', sync); hero.removeEventListener('hfx-rest', sync); canvas.remove(); sparksStop = null; };
+        sparksStop = () => { stopSize(); window.removeEventListener('scroll', onScroll); clearTimeout(scrolling); if (control) control.stop(); if (heroIo) heroIo.disconnect(); document.removeEventListener('visibilitychange', sync); hero.removeEventListener('hfx-rest', sync); canvas.remove(); sparksStop = null; };
     }
 
     // ── Cursor spotlight + magnetic buttons ─────────────────────

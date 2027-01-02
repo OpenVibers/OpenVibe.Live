@@ -3771,6 +3771,10 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .rs-where-fallback { flex: 1 1 100%; display: flex; align-items: flex-start; gap: 8px; min-width: 0; color: var(--text-primary); cursor: pointer; }
 .rs-where-fallback span { min-width: 0; overflow-wrap: anywhere; }
 .rs-where-switch { flex: 0 0 auto; width: 18px; height: 18px; margin: 1px 0 0; accent-color: var(--accent); cursor: pointer; }
+.rs-where-paired { flex: 1 1 100%; margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; min-width: 0; }
+.rs-where-paired li { overflow-wrap: anywhere; color: var(--text-primary); }
+.rs-where-paired code { overflow-wrap: anywhere; font-size: .8rem; padding: 1px 4px; border-radius: 4px; background: var(--bg-input, var(--bg-secondary)); }
+.rs-where-took { margin: 4px 0 0; font-size: .78rem; font-weight: 600; color: var(--text-primary); }
 .rs-where-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (pointer: coarse) { .rs-where-opt, .rs-where .btn, .rs-where-sheet .btn, .rs-where-sheet a, .rs-where-fallback { min-height: 44px; } .rs-where-fallback { align-items: center; } .rs-where-sheet a { display: inline-flex; align-items: center; } .rs-where .btn, .rs-where-sheet .btn { min-width: 44px; } }
 /* The stream that never drops (public/js/restream-hold.js): one line while the places show "Back in a moment". */
@@ -3820,6 +3824,8 @@ body.bc-golive-dock-on #bc-perm-btn { display: none; }
 .gl-one-said-mark { color: var(--text-muted); }
 .gl-one-said-text { flex: 1 1 12em; min-width: 0; color: var(--text-primary); overflow-wrap: anywhere; }
 .gl-one-said-go { text-decoration: none; min-height: 44px; display: inline-flex; align-items: center; }
+.gl-one-pick { flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; padding-bottom: 4px; }
+.gl-one-pick-btn { max-width: 100%; min-height: 44px; overflow-wrap: anywhere; white-space: normal; text-align: start; }
 .ws-rs-key-by { margin: 4px 0 0; font-size: .78rem; color: var(--text-secondary, var(--text-muted)); overflow-wrap: anywhere; }
 .gl-post-place > .ovk-set-row, .gl-post-place > .form-input, .gl-post-field, .gl-post-connect { flex: 1 1 100%; min-width: 0; }
 .gl-post-field { font-size: .78rem; color: var(--text-muted); }
@@ -4116,6 +4122,15 @@ body.bc-studio-on .gl-go-bar { display: none !important; }
     display: flex; flex-direction: column; align-items: flex-start; gap: 10px; pointer-events: none; }
 .bcs-test-foot .bcs-test-go { pointer-events: auto; }
 .bcs-test-note { margin: 0; padding: 8px 14px; width: fit-content; max-width: 100%; border-radius: 14px; background: rgba(8, 12, 20, .72); color: #fff; font-size: .86rem; font-weight: 650; pointer-events: none; }
+/* No live camera in the test: a card over the black picture, in the theme's colours. */
+.bcs-test-none { position: fixed; left: 50%; top: 42%; transform: translate(-50%, -50%); z-index: 1221; box-sizing: border-box; width: min(320px, calc(100vw - 132px));
+    display: grid; justify-items: center; gap: 6px; padding: 16px 18px; border: 1px solid var(--border); border-radius: var(--radius, 14px);
+    background: var(--bg-card); color: var(--text-primary); text-align: center; pointer-events: none; }
+.bcs-test-none[hidden] { display: none; }
+.bcs-test-none i { font-size: 1.5rem; color: var(--text-muted); }
+.bcs-test-none b { font-size: 1rem; font-weight: 800; }
+.bcs-test-none-why { font-size: .88rem; color: var(--text-secondary); overflow-wrap: anywhere; }
+.bcs-test.is-going .bcs-test-none { display: none; }
 .bcs-test-go { display: inline-flex; align-items: center; gap: 10px; min-height: 52px; padding: 0 22px; border: 0; border-radius: 999px; cursor: pointer;
     font: inherit; font-size: 1rem; font-weight: 800; color: #fff; background: var(--live-red-fill, #dc2626);
     box-shadow: 0 10px 28px -10px rgba(220, 38, 38, .8), inset 0 1px 0 rgba(255, 255, 255, .18);

@@ -476,9 +476,8 @@ async function renderChannelVodsSection(username, liveStreams, vods, meta = {}) 
                     // Ask 355: a recording in progress shows the stream's own picture (the recording has none until it
                     // ends), refreshed while it is on screen; its clock runs from the stream's start (_chRecWatch).
                     const pic = ls.thumbnail_url || v.thumbnail_url;
-                    const bg = typeof _liveBg === 'function' ? _liveBg(pic) : '';
                     liveVodHtml += `
-                        <a class="stream-card ch-rec-card is-live" data-stream-id="${esc(String(ls.id))}"${ovViewAttr('vod', v.id)}${typeof previewAttrs === 'function' ? previewAttrs(ls) : ''}${bg ? ` style="--live-bg:${esc(bg)}"` : ''} href="${videoHref('vod', v.id)}" onclick="return handleLinkClick(event, '${videoHref('vod', v.id)}')">
+                        <a class="stream-card ch-rec-card is-live" data-stream-id="${esc(String(ls.id))}"${ovViewAttr('vod', v.id)}${typeof previewAttrs === 'function' ? previewAttrs(ls) : ''} href="${videoHref('vod', v.id)}" onclick="return handleLinkClick(event, '${videoHref('vod', v.id)}')">
                             <div class="stream-card-thumb" data-ov-preview-box>
                                 ${thumbImg(pic, 'fa-video', v.title, ls.thumbnail_url ? null : `/api/thumbnails/generate/vod/${v.id}`)}
                                 ${audioChip(v)}

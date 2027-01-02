@@ -11,6 +11,11 @@
  *                          that the test is in Link's panel); the switch "If it goes away, OpenVibe's server takes
  *                          over", and how many places it took. Each is drawn only when the server sends it.
  *   OpenVibe's server at its 10 places → one line: the own machine has no such number, with the button.
+ *   Paired, not sending  → a Link machine of theirs that is on but sends nothing yet, with the one thing to do (in the
+ *                          row under My machine and in the sheet); drawn only when the server can tell (`paired`).
+ *   Each place           → "OpenVibe's server took over" on its row while it does (`took_over_places`, the tab's place
+ *                          numbers), kept when the list redraws (mark()). Under My machine the row is asked again every
+ *                          30 s while it is on screen, so a takeover during the stream shows.
  * Built with DOM nodes only (names come from the person's own machines).
  */
 (function () {
@@ -30,19 +35,74 @@
     const places = (n) => `${n} ${n === 1 ? 'place' : 'places'}`;
     const clock = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     // A code is asked again at most this often, whatever its expiry says (a clock that is off must not loop).
-    const opts = { renewMinMs: 15000 };
+    const opts = { renewMinMs: 15000, refreshMs: 30000 };   // tests shorten these
+    const latest = new WeakMap();   // container → the answer it drew last: mark() labels its places again after a redraw
+    const asked = new WeakMap();    // container → the number of its latest read: an older answer draws nothing
+    const timers = new WeakMap();   // container → its next look (My machine only)
+    const shown = new WeakMap();    // container → isCurrent of its latest show
+
+    /** A read or change starts: any read still on its way draws nothing, and no look is pending. Its number. */
+    function settle(container) {
+        clearTimeout(timers.get(container));
+        const n = (asked.get(container) || 0) + 1;
+        asked.set(container, n);
+        return n;
+    }
 
     async function show(container, slotId, { count = 0, limit = 0, isCurrent = () => true } = {}) {
         if (!container || !container.parentElement) return;
+        shown.set(container, isCurrent);
+        const mine = settle(container);
         let w = null;
         try { w = await api(`/restream/where?managed_stream_id=${encodeURIComponent(slotId)}`); } catch { w = null; }
-        if (isCurrent()) draw(container, slotId, w, { count, limit });
+        if (asked.get(container) !== mine || !isCurrent()) return;
+        draw(container, slotId, w, { count, limit });
+    }
+
+    /** Under My machine a place can be taken over during the stream: asked again while the panel is on screen. */
+    function later(container, slotId, w, lim) {
+        clearTimeout(timers.get(container));
+        if (!w || !w.available || w.where !== 'own') return;
+        const mine = asked.get(container);
+        const isCurrent = shown.get(container) || (() => true);
+        const look = () => {
+            if (!container.isConnected || !isCurrent() || asked.get(container) !== mine) return;
+            const fold = container.closest('details');
+            if (document.hidden || (fold && !fold.open)) timers.set(container, setTimeout(look, opts.refreshMs));
+            else show(container, slotId, { ...lim, isCurrent });
+        };
+        timers.set(container, setTimeout(look, opts.refreshMs));
+    }
+
+    /** "OpenVibe's server took over" on each place row it took, from the answer drawn last. */
+    function mark(container) {
+        if (!container) return;
+        for (const n of container.querySelectorAll('.rs-where-took')) n.remove();
+        const w = latest.get(container);
+        if (!w || !w.available || w.where !== 'own') return;
+        for (const id of w.took_over_places || []) {
+            const card = container.querySelector(`.bc-ws-restream-card[data-restreamid="${Number(id)}"]`);
+            const hd = card && card.querySelector(':scope > .bc-ws-restream-card-hd');
+            if (hd) hd.after(el('p', { class: 'rs-where-took', text: 'OpenVibe\'s server took over' }));
+        }
+    }
+
+    /** The person's Link machines that are on but send nothing yet, each with the one thing to do; null when none. */
+    function pairedList(w) {
+        const list = (w && Array.isArray(w.paired)) ? w.paired : [];
+        if (!list.length) return null;
+        return el('ul', { class: 'rs-where-paired' }, ...list.map((m) => el('li', {},
+            el('span', { text: `${m.name} is paired but not sending yet. Turn on Send my streams in Link on this machine, or run ` }),
+            el('code', { text: 'openvibe-link restream on' }))));
     }
 
     function draw(container, slotId, w, lim) {
         const parent = container.parentElement;
         if (!parent || !container.isConnected) return;
         const old = parent.querySelector(':scope > .rs-where');
+        latest.set(container, w);
+        mark(container);
+        later(container, slotId, w, lim);
         if (!w || !w.available) { if (old) old.remove(); return; }
         const mine = w.where === 'own';
         const choose = (where) => () => {
@@ -62,6 +122,7 @@
                 : (took ? `Your machine is away.${took}` : w.own_fallback === true ? 'Your machine is away. While it is, OpenVibe\'s server takes your first 10 places.'
                     : 'Your machine is away. Your places wait for it to come back.') }));
             if (ms.length && !ms.some((m) => Number.isInteger(m.fits))) row.append(el('p', { class: 'rs-where-note', text: 'How many places it can carry: run the upload test in Link\'s panel on that machine.' }));
+            row.append(pairedList(w) || '');
             if (typeof w.own_fallback === 'boolean') row.append(fallbackSwitch(container, slotId, w, lim));
         } else if (lim.limit > 0 && lim.count >= lim.limit) {
             row.append(el('p', { class: 'rs-where-note rs-where-more' },
@@ -78,11 +139,13 @@
         box.addEventListener('change', async () => {
             const on = box.checked;
             box.disabled = true;
+            settle(container);
             try {
                 draw(container, slotId, await api('/restream/where/fallback', { method: 'PUT', body: { managed_stream_id: slotId, on } }), lim);
             } catch (e) {
                 box.checked = !on;
                 box.disabled = false;
+                later(container, slotId, latest.get(container), lim);
                 say((e && e.message) || 'Could not change this', 'error');
             }
         });
@@ -90,12 +153,14 @@
     }
 
     async function put(container, slotId, where, lim) {
+        settle(container);
         try {
             const w = await api('/restream/where', { method: 'PUT', body: { managed_stream_id: slotId, where } });
             draw(container, slotId, w, lim);
             say(where === 'own' ? 'Your restreams now run on your machine.' : 'Your restreams now run on OpenVibe\'s server.', 'success');
             return w;
         } catch (e) {
+            later(container, slotId, latest.get(container), lim);
             say((e && e.message) || 'Could not change where it runs', 'error');
             return null;
         }
@@ -103,7 +168,7 @@
 
     function openSheet(container, slotId, w, lim) {
         const get = w.get_link || {};
-        const status = el('p', { class: 'rs-where-wait', role: 'status', text: 'Waiting for your machine…' });
+        const status = el('div', { class: 'rs-where-wait', role: 'status', text: 'Waiting for your machine…' });
         let command = '';
         const code = el('code', { text: 'Making your command…' });
         const valid = el('p', { class: 'rs-where-valid', 'aria-live': 'polite' });
@@ -148,15 +213,17 @@
         const look = async () => {
             timer = null;
             let now = null;
-            try { now = await api(`/restream/where?managed_stream_id=${encodeURIComponent(slotId)}`); } catch { now = null; }
+            try { now = await api(`/restream/where?managed_stream_id=${encodeURIComponent(slotId)}&sheet=1`); } catch { now = null; }
             if (!dlg.open) return;
             const m = now && now.available && (now.machines || [])[0];
             if (m) return found(m);
+            const paired = pairedList(now);
+            if (paired) status.replaceChildren(paired); else status.replaceChildren('Waiting for your machine…');
             timer = setTimeout(look, POLL_MS);
         };
         document.body.append(dlg);
         if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open', '');
-        timer = setTimeout(look, POLL_MS);
+        look();
         pair();
         return dlg;
     }
@@ -166,5 +233,5 @@
         if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => say('Command copied', 'success'), () => {});
     }
 
-    window.ovRestreamWhere = { show, POLL_MS, opts };
+    window.ovRestreamWhere = { show, mark, POLL_MS, opts };
 })();
