@@ -2969,7 +2969,7 @@ function _applyChatEdited(evt) {
         text.removeAttribute('data-chat-terms');
         _chatLinkTerms(text);
         _chatEditedMark(el, m.edited_at);
-        if (el._ovPaid && window.OVRelayLines) OVRelayLines.decorate(el, text, el._ovPaid[0], el._ovPaid[1]);   // its chip stays
+        if (el._ovPaid && window.OVRelayLines) _relayDecorate(el, text, el._ovPaid[0], el._ovPaid[1]);   // its chip stays
         el._ovRaw = raw;
         if (el._ovMsg) el._ovMsg.message = chatReplySnippet(raw);
         if (el._ovReply) el._ovReply.message = chatReplySnippet(raw);
@@ -3640,11 +3640,36 @@ function _relayPersonWire(scope) {
     const rows = scope.matches && scope.matches('.chat-msg') ? [scope] : scope.querySelectorAll('.chat-msg');
     rows.forEach(_relayNameKeep);
 }
+// What was paid, in the amount its writer meant. OpenRestream (server/chat/paid.js minorDigits) writes amount_minor in
+// Intl's minor-unit digits ('en'), as the contract tells the sender, and OpenVibe.Chat (public/web/paid-lines.js) reads it
+// so; ov-relay-lines (v4.604.0) reads ISO 4217's, which differ for a few currencies (IDR, HUF, COP, PKR, IQD …): a Super
+// Chat of 50,000 IDR, written 50000, would show as IDR 500.00. Until the contract settles one scale for every side, the
+// chip says the writer's reading, the same as Chat's; bits and the rest stay ov-relay-lines' own.
+function _relayMoney(metadata) {
+    let meta = metadata;
+    if (typeof meta === 'string') { try { meta = JSON.parse(meta); } catch { return ''; } }
+    const shaped = window.OVRelayLines.shape(meta), p = shaped && shaped.paid;
+    if (!p || p.kind === 'bits') return '';
+    try {
+        const money = new Intl.NumberFormat('en', { style: 'currency', currency: p.currency });
+        const digits = money.resolvedOptions().maximumFractionDigits;
+        let s = String(p.amount_minor);
+        if (digits > 0) { s = s.padStart(digits + 1, '0'); s = `${s.slice(0, -digits)}.${s.slice(-digits)}`; }
+        return money.format(s);   // a decimal string: a large amount stays exact
+    } catch { return ''; }
+}
+function _relayDecorate(row, text, metadata, colour) {
+    const p = window.OVRelayLines.decorate(row, text, metadata, colour);
+    const chip = p && p.chip && text.querySelector(':scope > .ovln-chip');
+    const shown = chip ? _relayMoney(metadata) : '';
+    if (shown) { chip.textContent = shown; p.chip = shown; }
+    return p;
+}
 function _chatRelayLine(el, msg) {
     const R = window.OVRelayLines;
     if (!R || el.dataset.isRelay !== '1') return;
     el._ovPaid = [msg.metadata, relayColorFor(msg) || ''];
-    R.decorate(el, el.querySelector('.chat-text'), el._ovPaid[0], el._ovPaid[1]);
+    _relayDecorate(el, el.querySelector('.chat-text'), el._ovPaid[0], el._ovPaid[1]);
     el._ovName = el.querySelector(_RELAY_NAME);
     const lp = msg.line_person;
     if (lp && typeof lp === 'object' && R.person(el, lp.person, lp.as, _RELAY_ROWS)) _relayPersonWire(el);
@@ -3663,7 +3688,7 @@ function _fsRelayLine(el, entry) {
     const r = entry && entry.relay;
     if (!window.OVRelayLines || !r) return;
     if (isRelayPlatform(r.platform)) el.dataset.sourcePlatform = r.platform;
-    window.OVRelayLines.decorate(el, el.querySelector('.fullscreen-chat-text'), r.metadata, r.colour);
+    _relayDecorate(el, el.querySelector('.fullscreen-chat-text'), r.metadata, r.colour);
     el._ovName = el.querySelector(_FS_RELAY_ROWS.name);
     if (r.line) _fsRelayPerson(el, r);
 }
@@ -7645,6 +7670,8 @@ function _handleGlobalFeedMessage(msg) {
     if (msg.type === 'delete-messages') { removeMessagesFromDom(msg.ids, 'global'); return; }
     if (msg.type === 'purge') { _chatApplyPurgeRange(msg, 'global'); return; }
     if (msg.type === 'clear') { _chatApplyClear('global'); return; }
+    // Who wrote a relayed line, for every row of it here: another stream's, shown by Show All Streams, included.
+    if (msg.type === 'line-person') { _applyLinePerson(msg); return; }
     if (_chatLineExpired(msg)) return;   // Global's copy of a line already past its expiry
     _chatNoteSocketRow(msg);
     if (_chatMessageGone(msg)) { _chatObserveRemoved([msg], 'global'); return; }

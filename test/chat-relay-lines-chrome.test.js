@@ -3,7 +3,9 @@
 // draws it: what was paid stands out (the exact amount, a gifted sub, a membership's months), and a linked person shows as
 // themselves (Chat's `line-person` frame and a history row's `line_person`); a rename reaches their older rows, an unlink
 // gives the platform's name back. The chat over a fullscreen picture draws the same, drawn again from what it keeps. A staff
-// member sees a line held because its linked writer is banned here. Real Chromium runs Live's chat.js on the channel page at
+// member sees a line held because its linked writer is banned here. An amount reads as its writer meant it (OpenRestream's
+// and OpenVibe.Chat's Intl minor units: 50,000 IDR is IDR 50,000), and Show All Streams' rows of another stream become the
+// person as the room's own do. Real Chromium runs Live's chat.js on the channel page at
 // 390 and 1280 px, with fake frames from a fake Chat, and the pinned openvibe-shared's own ov-relay-lines (v4.604.0 on).
 //   node test/chat-relay-lines-chrome.test.js
 const assert = require('assert');
@@ -42,7 +44,7 @@ const asset = (src) => src.endsWith('.css') ? `<link rel="stylesheet" href="${sr
 const NOW = Date.now();
 const iso = (ms) => new Date(ms).toISOString();
 const KAY = 'usr_0123456789ABCDEFGHJKMNPQRS', KIM = 'usr_0123456789ABCDEFGHJKMNPQRT';
-const ACCOUNT = '0123456789abcdef0123';
+const ACCOUNT = '0123456789abcdef0123', OTHER_ACCOUNT = 'fedcba9876543210fedc';
 const relay = (id, platform, name, message, extra) => ({ type: 'chat', id, stream_id: 9, channel_user_id: 7, username: `[${platform[0].toUpperCase()}${platform.slice(1)}] ${name}`,
     message, message_type: 'chat', source_platform: platform, role: 'external', timestamp: iso(NOW), ...extra });
 
@@ -90,13 +92,15 @@ const server = http.createServer((req, res) => {
     if (p === '/api/chat/global/history') return json(res, { messages: [] });
     return json(res, {});
 });
-let room = null;   // the stream room's socket: the test sends its frames one step at a time
+let room = null, global = null;   // the stream room's socket and the cross-feed's (Global): the test sends their frames one step at a time
 const socket = new WebSocketServer({ server, path: '/ws/chat' });
 socket.on('connection', (ws) => ws.on('message', (raw) => {
     const join = JSON.parse(String(raw));
     if (join.type === 'join' && Number(join.streamId) === 9) room = ws;
+    else if (join.type === 'join' && join.streamId == null) global = ws;
 }));
 const send = (frame) => room.send(JSON.stringify(frame));
+const sendGlobal = (frame) => global.send(JSON.stringify(frame));
 
 async function waitFor(p, expr, what) {
     for (let i = 0; i < 100; i++) {
@@ -133,7 +137,7 @@ let browser;
     try {
         browser = await h.launch({ tmpDir, args: ['--disable-dev-shm-usage', '--disable-background-networking'] });
         for (const [width, height, theme] of [[390, 880, 'dark'], [1280, 900, 'light']]) {
-            room = null;
+            room = null; global = null;
             const context = await browser.newContext();
             const p = await h.openPage(browser, context, { width, height });
             await p.goto(`http://127.0.0.1:${server.address().port}/@fixtures?theme=${theme}`, { maxMs: 5000 });
@@ -220,6 +224,7 @@ let browser;
             fsRows = await p.evaluate(fsRead);
             assert.deepStrictEqual([fsRows[507].paid, fsRows[507].chip, fsRows[507].kind, fsRows[507].person, fsRows[507].tab], [true, '€5.00', 'Tip', 'Kay Renamed', '_blank'], `${at}: a fullscreen tip from a linked person`);
 
+
             // The person unlinks: every line of theirs has the platform's name (and picture) back, and its own menu.
             send({ type: 'line-person', ids: [504], account: ACCOUNT, every: true, person: null, as: null });
             await waitFor(p, `!${row(503)}.querySelector('a.ovln-person') && !${row(504)}.querySelector('a.ovln-person')`, `${at}: the unlink`);
@@ -233,12 +238,50 @@ let browser;
             assert.deepStrictEqual([r.name, r.nameIsLink, r.username, r.pic, r.marks], ['kay', false, '[Kick] kay', 'https://kick.example/k.png', 1], `${at}: the platform's name is back`);
             assert.ok(await p.evaluate(`${row(503)}.querySelector('.chat-user').getAttribute('onclick') === 'showChatContextMenu(event)'`), `${at}: with its own menu`);
 
+            // producer-units: an amount as its writer wrote it. OpenRestream (server/chat/paid.js fromMicros) writes a YouTube
+            // Super Chat of 50,000 IDR (50000000000 micros) as 50000, in Intl's minor units, as OpenVibe.Chat reads it
+            // (IDR 50,000), not ISO 4217's (IDR 500.00); USD keeps its cents. On the room's row and over the picture (drawn from
+            // what it kept) alike.
+            send(relay(508, 'youtube', 'rupiah', 'from jakarta', { metadata: { paid: { kind: 'super_chat', amount_minor: 50000, currency: 'IDR' } } }));
+            send(relay(509, 'youtube', 'dollar', 'from ohio', { metadata: { paid: { kind: 'super_chat', amount_minor: 500, currency: 'USD' } } }));
+            await waitFor(p, `!!${row(509)}`, `${at}: the Super Chats`);
+            await p.evaluate('renderFullscreenChatRecent(), true');
+            fsRows = await p.evaluate(fsRead);
+            const units = [];
+            for (const id of [508, 509]) { r = await p.evaluate(rowRead(id)); units.push([r.chip, fsRows[id].chip]); }
+            assert.deepStrictEqual(units, [['IDR\u00a050,000', 'IDR\u00a050,000'], ['$5.00', '$5.00']], `${at}: each amount in its writer's units`);
+            send({ type: 'chat_edited', id: 508, message: { message: 'from jakarta, edited', edited_at: iso(Date.now()) } });
+            await waitFor(p, `${row(508)}.querySelector('.chat-text').textContent.includes('edited')`, `${at}: the Super Chat's edit`);
+            assert.strictEqual((await p.evaluate(rowRead(508))).chip, 'IDR\u00a050,000', `${at}: an edit keeps the writer's units`);
+
             // Held because its linked writer is banned here: quietly, for staff, as the other reasons.
             send({ ...relay(506, 'twitch', 'kim_tv', 'held line'), held: { why: 'banned' } });
             await waitFor(p, `!!${row(506)}`, `${at}: the held line`);
             r = await p.evaluate(rowRead(506));
             assert.strictEqual(r.held, 'Hidden from viewers: banned or timed out here', `${at}: the held reason`);
             assert.strictEqual(await p.evaluate("document.querySelectorAll('#chat-messages .chat-held-bar').length"), 1, `${at}: only the held line carries it`);
+
+            // other-stream-link: Show All Streams draws another stream's Kick line beside this room's; Chat's line-person for
+            // it comes on the cross-feed's socket (chat-server.js forwardToGlobal) and the row becomes the person, then the
+            // platform's name again on an unlink.
+            await p.evaluate('chatSettings.showAllStreamsInStream = true; _syncGlobalFeed(), true');
+            for (let i = 0; i < 100 && !global; i++) await new Promise((r) => setTimeout(r, 40));
+            assert.ok(global, `${at}: the cross-feed joined`);
+            const other = (frame) => ({ ...frame, stream_id: 12, stream_channel: 'elsewhere', stream_channel_name: 'Elsewhere', channel_user_id: 8, source_stream_id: 12, source_is_live: 1 });
+            sendGlobal(other(relay(560, 'kick', 'kay', 'from another stream')));
+            const cf = `document.querySelector('#chat-messages .chat-msg-crossfeed[data-msg-id="560"]')`;
+            const cfRead = `(() => { const el = ${cf}, link = el.querySelector('a.ovln-person'), name = el.querySelector('.chat-name');
+                return { person: link && link.querySelector('.ovln-name').textContent, href: link && link.getAttribute('href'), writesAs: link && link.dataset.writesAs,
+                    name: name && name.textContent.trim(), username: name && name.dataset.username, marks: el.querySelectorAll('.chat-relay-badge').length }; })()`;
+            await waitFor(p, `!!${cf}`, `${at}: the other stream's line`);
+            sendGlobal(other({ type: 'line-person', ids: [560], account: OTHER_ACCOUNT, person: { subject: KIM, username: 'kay2', display_name: 'Kay Elsewhere', avatar_url: null }, as: { platform: 'kick', name: 'kay' } }));
+            await waitFor(p, `!!${cf}.querySelector('a.ovln-person')`, `${at}: the person reaches the other stream's line`);
+            r = await p.evaluate(cfRead);
+            assert.deepStrictEqual([r.person, r.href, r.writesAs, r.username, r.marks], ['Kay Elsewhere', 'https://openvibe.network/@kay2', 'Writes on Kick as kay', '[Kick] kay', 1], `${at}: another stream's line as its person`);
+            sendGlobal(other({ type: 'line-person', ids: [560], account: OTHER_ACCOUNT, every: true, person: null, as: null }));
+            await waitFor(p, `!${cf}.querySelector('a.ovln-person')`, `${at}: the unlink on the other stream's line`);
+            r = await p.evaluate(cfRead);
+            assert.deepStrictEqual([r.person, r.name, r.username], [null, 'kay', '[Kick] kay'], `${at}: the other stream's line has the platform's name back`);
 
             const wide = await p.evaluate(`(() => { const list = document.getElementById('chat-messages'), lb = list.getBoundingClientRect();
                 return { page: document.documentElement.scrollWidth > innerWidth, rows: [...list.querySelectorAll('.chat-msg')].filter((el) => el.getBoundingClientRect().right > lb.right + 1).length }; })()`);
@@ -248,7 +291,7 @@ let browser;
             assert.deepStrictEqual(errors, [], `${at}: no page errors`);
             await p.close();
         }
-        console.log('chat-relay-lines-chrome: at 390 dark and 1280 light, paid relay lines (history Super Chat, bits, edited) stand out, a gifted sub is a note, a linked person shows as themselves (history and frame), a rename reaches older rows, an unlink gives the platform name back, a banned writer\'s held line says so to staff');
+        console.log('chat-relay-lines-chrome: at 390 dark and 1280 light, paid relay lines (history Super Chat, bits, edited) stand out, a gifted sub is a note, a linked person shows as themselves (history and frame), a rename reaches older rows, an unlink gives the platform name back, a banned writer\'s held line says so to staff, an amount reads in its writer\'s units (IDR 50,000, $5.00), another stream\'s line (Show All Streams) becomes its person and back');
     } finally {
         try { await browser?.close(); } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
     }
