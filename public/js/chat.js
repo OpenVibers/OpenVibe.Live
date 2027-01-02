@@ -9339,9 +9339,9 @@ function _fcwAddMessage(msg) {
 /** Dragging support for the floating widget header */
 function fcwStartDrag(e) {
     if (e.button !== 0 || e.target.closest('button')) return;
-    _fcwDragging = true;
     const widget = document.getElementById('floating-chat-widget');
-    if (!widget) return;
+    if (!widget || !_fcwHeaderCanDrag(widget)) return;
+    _fcwDragging = true;
     widget.classList.add('is-moving');
     const rect = widget.getBoundingClientRect();
     _fcwDragOffset.x = e.clientX - rect.left;
@@ -9351,10 +9351,16 @@ function fcwStartDrag(e) {
     e.preventDefault();
 }
 
+// The stylesheet owns whether the header is a grip or part of a pinned panel.
+function _fcwHeaderCanDrag(widget) {
+    const header = widget.querySelector('.fcw-header');
+    return !!header && getComputedStyle(header).cursor === 'move';
+}
+
 function _fcwDrag(e) {
     if (!_fcwDragging) return;
     const widget = document.getElementById('floating-chat-widget');
-    if (!widget) return;
+    if (!widget || !_fcwHeaderCanDrag(widget)) { _fcwStopDrag(); return; }
     const x = Math.max(0, Math.min(window.innerWidth - 100, e.clientX - _fcwDragOffset.x));
     const y = Math.max(0, Math.min(window.innerHeight - 80, e.clientY - _fcwDragOffset.y));
     widget.style.left = x + 'px';
