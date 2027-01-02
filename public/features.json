@@ -137,6 +137,7 @@
         "/js/clip-editor.js",
         "/js/dvr-markers.js",
         "/shared/ov-float.js",
+        "/js/ov-webrtc-viewer.js",
         "/js/stream-pip.js"
       ]
     },
