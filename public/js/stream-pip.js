@@ -665,7 +665,8 @@
         placed.forEach((b, i) => {
             const x = grid ? (i % 2 ? W - b.w : 0) : b.x;
             const y = grid ? (i === 2 ? H - b.h : 0) : b.y;
-            Object.assign(b.el.style, { boxSizing: 'border-box', width: `${b.w}px`, left: `${x}px`, top: `${y}px` });
+            // build() painted the lower corner first (right/bottom); this place replaces it, not over-constrains it.
+            Object.assign(b.el.style, { boxSizing: 'border-box', width: `${b.w}px`, left: `${x}px`, top: `${y}px`, right: 'auto', bottom: 'auto' });
         });
     }
 
