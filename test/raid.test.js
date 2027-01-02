@@ -71,7 +71,7 @@ let server;
     const start = (to, opts = {}) => call('POST', `/raid/stream/${opts.stream || alexStream}`, { user: 901, body: { to }, ...opts });
 
     // ── Off: every route is 404, Go live does not offer it, the channel poll carries nothing ───────
-    for (const [m, p] of [['GET', '/raid/targets'], ['GET', `/raid/stream/${alexStream}`], ['POST', `/raid/stream/${alexStream}`], ['DELETE', `/raid/stream/${alexStream}`]]) {
+    for (const [m, p] of [['GET', '/raid/targets'], ['GET', '/raid/incoming'], ['GET', `/raid/stream/${alexStream}`], ['POST', `/raid/stream/${alexStream}`], ['DELETE', `/raid/stream/${alexStream}`]]) {
         assert.strictEqual((await call(m, p, { user: 901, body: { to: 'bea' } })).status, 404, `${m} ${p}: off`);
     }
     assert.strictEqual((await call('GET', '/streams/managed', { user: 901 })).body.raid_offered, false, 'not offered while off');
@@ -146,6 +146,55 @@ let server;
     assert.strictEqual(sent[sent.length - 1].event_type, 'live.raid.stopped');
     assert.strictEqual(sent[sent.length - 1].payload.state, 'gone');
 
+    // ── The target has a say (channels.raids_from): everyone, people they follow, or nobody ───────
+    const lines = [];
+    require('../server/chat/chat-delivery').message = async (b) => { lines.push(b); return 1; };
+    const bea2 = await live(902, (await db.get('SELECT id FROM managed_streams WHERE user_id = 902')).id, 5);
+    const choose = (raidsFrom) => call('PUT', '/streams/channel', { user: 902, body: { raids_from: raidsFrom } });
+    const offered = async () => (await call('GET', '/raid/targets', { user: 901 })).body.live.some((p) => p.username === 'bea');
+    assert.strictEqual((await db.getChannelByUserId(902)).raids_from, 'everyone', 'everyone by default');
+    assert.strictEqual((await choose('friends')).status, 400, 'only the three choices');
+    assert.strictEqual((await choose('nobody')).status, 200);
+    assert.strictEqual((await db.getChannelByUserId(902)).raids_from, 'nobody');
+    assert.ok(!('raids_from' in require('../server/web/serializers').publicChannel(await db.getChannelByUserId(902))), 'nobody else sees the setting');
+    assert.strictEqual(await offered(), false, 'nobody: not in the sheet');
+    let no = await start('bea');
+    assert.strictEqual(no.status, 403);
+    assert.strictEqual(no.body.error, 'Bea does not take raids.');
+    assert.strictEqual((await choose('follows')).status, 200);
+    assert.strictEqual(await offered(), false, 'people she follows: Alex is not one');
+    no = await start('bea');
+    assert.strictEqual(no.status, 403);
+    assert.strictEqual(no.body.error, 'Bea takes raids only from people they follow.');
+    await db.run('INSERT INTO follows (follower_id, streamer_id) VALUES (902, 901)');
+    assert.strictEqual(await offered(), true, 'she follows Alex: in the sheet');
+
+    // ── The target sees who comes, and their chat is told when the raid goes ─────────────────────
+    const s3 = await start('bea');
+    assert.strictEqual(s3.status, 201, JSON.stringify(s3.body));
+    const inc = (await call('GET', '/raid/incoming', { user: 902 })).body.incoming;
+    assert.strictEqual(inc.length, 1);
+    assert.deepStrictEqual([inc[0].id, inc[0].state, inc[0].from.display_name, inc[0].viewers], [s3.body.raid.id, 'counting', 'Alex', 12], 'Alex is coming with 12 people');
+    assert.ok(inc[0].left_ms > 0);
+    assert.deepStrictEqual((await call('GET', '/raid/incoming', { user: 906 })).body.incoming, [], 'only the target sees it');
+    assert.strictEqual((await call('GET', '/raid/incoming', { user: 902, token: true })).status, 403, 'not through an API token');
+    assert.strictEqual(lines.length, 0, 'no chat line while it counts');
+    await end();
+    assert.strictEqual((await call('GET', `/raid/stream/${alexStream}`)).body.raid.state, 'go');
+    assert.strictEqual(lines.length, 1);
+    assert.deepStrictEqual([lines[0].stream_id, lines[0].channel_user_id, lines[0].user_id, lines[0].message_type, lines[0].key, lines[0].message],
+        [bea2, 902, null, 'system', `raid:${s3.body.raid.id}`, 'Alex is raiding with 12 people. Say hello!'], 'one line in the target\'s chat');
+    assert.strictEqual((await call('GET', '/raid/incoming', { user: 902 })).body.incoming[0].state, 'go', 'the panel says they came');
+
+    // ── She switches raids off during a countdown: it stops, nobody moves, no line ───────────────
+    assert.strictEqual((await start('bea')).status, 201);
+    assert.strictEqual((await choose('nobody')).status, 200);
+    await end();
+    assert.strictEqual((await call('GET', `/raid/stream/${alexStream}`)).body.raid.state, 'stopped');
+    assert.strictEqual(sent[sent.length - 1].event_type, 'live.raid.stopped');
+    assert.strictEqual(lines.length, 1, 'no second line');
+    assert.deepStrictEqual((await call('GET', '/raid/incoming', { user: 902 })).body.incoming, [], 'nothing comes now');
+
     // ── Who may read a raid is who may see the stream ────────────────────────────────────────────
     const hidStream = (await db.get('SELECT id FROM streams WHERE user_id = 904')).id;
     assert.strictEqual((await call('GET', `/raid/stream/${hidStream}`)).status, 404, 'an unlisted stream by its number opens nothing');
@@ -153,6 +202,6 @@ let server;
 
     raid._reset();
     server.close();
-    console.info('raid: off, targets, guards, start, stop, go and gone passed');
+    console.info('raid: off, targets, guards, start, stop, go, gone and the target\'s say passed');
     process.exit(0);
 })().catch((err) => { console.info(err); process.exit(1); });

@@ -1029,6 +1029,12 @@ router.put('/channel', requireAuth, async (req, res) => {
         if (hasOwn(req.body, 'ai_derivation_enabled')) {
             fields.ai_derivation_enabled = cleanBooleanFlag(req.body.ai_derivation_enabled) ? 1 : 0;
         }
+        // Who may raid this channel (server/raid/routes.js): everyone, people it follows, or nobody.
+        if (hasOwn(req.body, 'raids_from')) {
+            const r = String(req.body.raids_from || '');
+            if (!['everyone', 'follows', 'nobody'].includes(r)) return res.status(400).json({ error: 'Invalid channel settings' });
+            fields.raids_from = r;
+        }
         // Chat/stream language: 'auto' (detect from bio) or an ISO code from i18n.LANG_NAMES.
         if (hasOwn(req.body, 'chat_language')) {
             const l = String(req.body.chat_language || 'auto').trim().toLowerCase();

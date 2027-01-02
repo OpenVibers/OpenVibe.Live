@@ -396,6 +396,8 @@ function _wsRenderPanel() {
                     <span class="bc-ws-stat-label">Bitrate</span>
                 </div>
             </div>
+            <!-- Raid (LIVE_RAID): "Alex is coming with 12 people", filled by raidIncoming() in public/js/raid.js -->
+            <div class="raid-in" id="gl-raid-in" role="status" aria-live="polite" hidden></div>
         </div>
 
         <div class="gl">
@@ -588,6 +590,12 @@ function _wsRenderPanel() {
                         <span class="ovk-set-text"><b>AI Moments from your streams</b><small>Highlights the AI finds and posts; off leaves it to your own clips</small></span>
                         <input type="checkbox" class="ovk-switch" id="gl-ai-moments" data-gl-flag="ai_moments" role="switch" ${_glChannelFlag('ai_moments') ? 'checked' : ''} onchange="_glSetChannelFlag('ai_moments', this)">
                     </label>
+                    ${_wsState.raidOffered && _wsState.channelKnown ? `<label class="ovk-set-row">
+                        <span class="ovk-set-text"><b>Who may raid you</b><small>A raid brings another streamer's viewers to you</small></span>
+                        <select class="form-input form-input-sm" id="gl-raids-from" style="width:auto;min-height:44px" onchange="_glSetRaidsFrom(this)">
+                            ${[['everyone', 'Everyone'], ['follows', 'People I follow'], ['nobody', 'Nobody']].map(([v, t]) => `<option value="${v}"${(_wsState.channel?.raids_from || 'everyone') === v ? ' selected' : ''}>${t}</option>`).join('')}
+                        </select>
+                    </label>` : ''}
                 </div>
                 </div>
             </details>
@@ -2016,6 +2024,20 @@ async function _glSetChannelFlag(kind, input) {
     } finally { input.disabled = false; }
 }
 
+/* Who may raid this channel (LIVE_RAID; channels.raids_from): saved at once, through PUT /api/streams/channel. */
+async function _glSetRaidsFrom(select) {
+    const was = _wsState.channel?.raids_from || 'everyone', to = select.value;
+    select.disabled = true;
+    try {
+        await api('/streams/channel', { method: 'PUT', body: { raids_from: to } });
+        (_wsState.channel = _wsState.channel || {}).raids_from = to;
+        toast(to === 'nobody' ? 'Nobody can raid you now' : to === 'follows' ? 'Only people you follow can raid you' : 'Everyone can raid you', 'success');
+    } catch (err) {
+        select.value = was;
+        toast((err && err.message) || 'Could not save that', 'error');
+    } finally { select.disabled = false; }
+}
+
 /* The AI card (the owner, change list 11): someone who has never streamed sees what the AI does for them before the Go
    live button, never over it, each row with the switch that already stores it (Details: AI Moments and the AI summary;
    Recording: Record VODs; the AI viewers fold: /api/ai-viewers/config). Gone after the first stream or one press on Got
@@ -3442,7 +3464,10 @@ function _wsStartLiveStatsTimer(liveSessionId, liveSessionData) {
     };
 
     update();
-    _wsState._liveStatsTimer = setInterval(() => { update(); _glAutoTitleMaybePoll(); }, 1000);
+    let ticks = 0;
+    const raids = () => { if (_wsState.raidOffered && typeof raidIncoming === 'function') raidIncoming(); };   // who raids you (LIVE_RAID)
+    raids();
+    _wsState._liveStatsTimer = setInterval(() => { update(); _glAutoTitleMaybePoll(); if (++ticks % 10 === 0) raids(); }, 1000);
 }
 
 /* ── End stream (remote kill) ────────────────────────────────── */

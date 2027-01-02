@@ -10,10 +10,14 @@
  *                                       { id, state: counting | stopped | go | gone, to, left_ms }
  *   POST   /api/raid/stream/:id         the streamer, while live: { to: <username> } → 201 { raid }
  *   DELETE /api/raid/stream/:id         the streamer stops it during the countdown: nobody goes
+ *   GET    /api/raid/incoming           the target, in Go live: raids coming to them, or gone there up to a minute ago:
+ *                                       { incoming: [{ id, state: counting | go, from, viewers, left_ms }] }
  *
- * A target somebody cannot raid: not live, an agent or unlisted stream, themselves, or one who blocked them (Chat's
- * block state, either way) or banned them here. When Chat cannot say, nobody raids (the block is a safety rule).
- * At the end the target is checked again: one that ended is "gone" and nobody moves.
+ * A target somebody cannot raid: not live, an agent or unlisted stream, themselves, one who blocked them (Chat's
+ * block state, either way) or banned them here, or one whose channel takes raids from nobody, or only from the people
+ * it follows (channels.raids_from). When Chat cannot say, nobody raids (the block is a safety rule). At the end the
+ * target is checked again: one that ended is "gone", one that no longer takes this raid stops it, and nobody moves;
+ * one that goes says so in the target's chat ("Alex is raiding with 12 people").
  *
  * live.raid.counting / stopped / go on OpenVibe.Events through Live's outbox (server/events/stream-events.js); a
  * countdown whose event could not be queued does not start. The countdown lives in this process, as OpenRestream's
@@ -47,6 +51,17 @@ function raidsOf(streams) {
     return Object.keys(out).length ? { raids: out } : {};
 }
 
+/** Of these raiders, the ones the target's channel takes raids from (channels.raids_from); .nobody when it takes none. */
+async function takesFrom(targetId, raiderIds) {
+    const ch = await db.get('SELECT raids_from FROM channels WHERE user_id = ?', [targetId]);
+    const from = (ch && ch.raids_from) || 'everyone';
+    const ids = raiderIds.map(Number);
+    if (from === 'everyone') return new Set(ids);
+    if (from === 'nobody' || !ids.length) return Object.assign(new Set(), { nobody: from === 'nobody' });
+    const rows = await db.all(`SELECT streamer_id FROM follows WHERE follower_id = ? AND streamer_id IN (${ids.map(() => '?').join(',')})`, [targetId, ...ids]);
+    return new Set(rows.map((f) => Number(f.streamer_id)));
+}
+
 /** The target's listed live stream, or a RaidError in plain words. */
 async function targetOf(raider, name) {
     const u = typeof name === 'string' && name.trim() ? await db.getUserByUsername(name.trim().replace(/^@/, '').slice(0, 40)) : null;
@@ -57,6 +72,8 @@ async function targetOf(raider, name) {
     const blocked = await require('../chat/chat-reads').dmBlocked(raider.id, u.id);
     if (blocked == null) throw new RaidError(503, 'Raids cannot be checked right now. Try again in a moment.');
     if (blocked || await db.isUserBanned(raider.id, live[0].id)) throw new RaidError(403, `${u.display_name || u.username} does not take raids from you.`);
+    const from = await takesFrom(u.id, [raider.id]);
+    if (!from.has(Number(raider.id))) throw new RaidError(403, `${u.display_name || u.username} ${from.nobody ? 'does not take raids' : 'takes raids only from people they follow'}.`);
     return { user: u, stream: live[0] };
 }
 
@@ -72,10 +89,18 @@ async function tell(kind, r, by) {
 
 async function go(r) {
     if (r.state !== 'counting') return;
-    const still = (await db.getLiveStreamsByUserId(r.to_user_id).catch(() => [])).filter((s) => !s.unlisted);
-    r.state = still.length ? 'go' : 'gone';
+    let t = null, why = 'stopped';
+    try { t = await targetOf({ id: r.from_user_id }, r.to.username); } catch (e) { if (e && e.status === 409) why = 'gone'; }
+    if (r.state !== 'counting') return;   // stopped while it was checked
+    r.state = t ? 'go' : why;
     r.ended_at = settings.now();
-    await tell(r.state === 'go' ? 'go' : 'stopped', r, null).catch((e) => console.warn('[Raid] event not queued:', e && e.message));
+    await tell(t ? 'go' : 'stopped', r, null).catch((e) => console.warn('[Raid] event not queued:', e && e.message));
+    if (!t) return;
+    const n = r.viewers;
+    await require('../chat/chat-delivery').message({ user_id: null, username: 'OpenVibe.Live', message_type: 'system', stream_id: Number(t.stream.id),
+        channel_user_id: Number(t.user.id), key: `raid:${r.id}`,
+        message: `${r.from.display_name} is raiding${n > 0 ? ` with ${n} ${n === 1 ? 'person' : 'people'}` : ''}. Say hello!` })
+        .catch((e) => console.warn('[Raid] chat line not sent:', e && e.message));
 }
 
 async function myStream(req) {
@@ -97,7 +122,14 @@ router.get('/targets', requireAuth, async (req, res) => {
     try {
         const follows = new Set((await db.all('SELECT streamer_id FROM follows WHERE follower_id = ?', [req.user.id])).map((f) => Number(f.streamer_id)));
         const seen = new Set();
-        const live = (await db.getListedStreams()).filter((s) => Number(s.user_id) !== Number(req.user.id) && !seen.has(s.user_id) && seen.add(s.user_id))
+        const listed = (await db.getListedStreams()).filter((s) => Number(s.user_id) !== Number(req.user.id) && !seen.has(s.user_id) && seen.add(s.user_id));
+        // Nobody whose channel does not take raids from this streamer (channels.raids_from): one read for them all.
+        const closed = new Set();
+        for (const c of listed.length ? await db.all(`SELECT c.user_id, c.raids_from, EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = c.user_id AND f.streamer_id = ?) AS follows_me
+            FROM channels c WHERE c.raids_from <> 'everyone' AND c.user_id IN (${listed.map(() => '?').join(',')})`, [req.user.id, ...listed.map((s) => s.user_id)]) : []) {
+            if (c.raids_from === 'nobody' || !c.follows_me) closed.add(Number(c.user_id));
+        }
+        const live = listed.filter((s) => !closed.has(Number(s.user_id)))
             .map((s) => ({ ...named(s), avatar_url: s.avatar_url || null, title: s.title || '', started_at: s.started_at, viewers: Number(s.viewer_count) || 0, followed: follows.has(Number(s.user_id)) }))
             .sort((a, b) => (b.followed - a.followed) || (a.viewers - b.viewers));
         res.set('Cache-Control', 'no-store');
@@ -128,7 +160,7 @@ router.post('/stream/:id', requireAuth, async (req, res) => {
             const live = await db.get('SELECT viewer_count FROM streams WHERE id = ?', [s.id]);
             const at = settings.now();
             const r = { id: `raid_${s.id}_${at.toString(36)}`, stream_id: Number(s.id), state: 'counting', from: named(req.user), to: { ...named(t.user), stream_id: Number(t.stream.id) },
-                to_user_id: t.user.id, viewers: Number(live && live.viewer_count) || 0, go_at: at + settings.countdownMs, ended_at: null };
+                from_user_id: Number(req.user.id), to_user_id: t.user.id, viewers: Number(live && live.viewer_count) || 0, go_at: at + settings.countdownMs, ended_at: null };
             const subject = await require('../auth/identity-sync').subjectOf(req.user.id);
             await tell('counting', r, subject).catch(() => { throw new RaidError(503, 'The raid could not start. Try again in a moment.'); });
             raids.set(r.stream_id, r);
@@ -138,6 +170,17 @@ router.post('/stream/:id', requireAuth, async (req, res) => {
             return res.status(201).json({ raid: shown(r) });
         } finally { if (raids.get(Number(s.id)).starting) raids.delete(Number(s.id)); }
     } catch (err) { return send(res, err); }
+});
+
+router.get('/incoming', requireAuth, async (req, res) => {
+    if (req.authSource === 'api_token') return res.status(403).json({ error: 'Sign in to see raids.' });
+    const incoming = [];
+    for (const r of raids.values()) {
+        const v = Number(r.to_user_id) === Number(req.user.id) && (r.state === 'counting' || r.state === 'go') && shown(r);
+        if (v) incoming.push({ id: v.id, state: v.state, from: v.from, viewers: r.viewers, left_ms: v.left_ms });
+    }
+    res.set('Cache-Control', 'no-store');
+    return res.json({ incoming });
 });
 
 router.delete('/stream/:id', requireAuth, async (req, res) => {

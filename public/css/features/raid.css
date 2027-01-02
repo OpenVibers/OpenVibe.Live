@@ -30,3 +30,7 @@
 .raid-bar-line i { display: block; height: 100%; background: var(--accent); transform-origin: left; transition: transform 1s linear; }
 @media (prefers-reduced-motion: reduce) { .raid-bar-line i { transition: none; } }
 [data-ov-motion="off"] .raid-bar-line i { transition: none; }
+.raid-in { margin: 8px 0 0; padding: 8px 12px; display: grid; gap: 4px; background: var(--bg-card); color: var(--text-primary); border: 1px solid var(--accent); border-radius: var(--radius, 10px); }
+.raid-in[hidden] { display: none; }
+.raid-in-row { margin: 0; overflow-wrap: anywhere; }
+.raid-in-row i { margin-right: 8px; color: var(--accent); }

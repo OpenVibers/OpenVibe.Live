@@ -20,15 +20,16 @@ const page = (theme) => `<!doctype html><html data-theme="${theme}"><head><meta 
   --bg-tertiary: ${theme === 'light' ? '#dfe3ea' : '#2a3245'}; --bg-input: var(--bg-secondary); --text-primary: ${theme === 'light' ? '#182033' : '#edf0f6'};
   --text-secondary: ${theme === 'light' ? '#4d566b' : '#b2bdd1'}; --border: ${theme === 'light' ? '#cbd2df' : '#394253'}; --accent: #0282bd; --on-accent: #fff; --navbar-h: 56px; color-scheme: ${theme}; }
 body { margin: 0; background: var(--bg-primary); color: var(--text-primary); font: 16px system-ui; } .video { aspect-ratio: 16/9; background: #203753; }
-</style></head><body><div class="video"></div><script>
+</style></head><body><div class="video"></div><div class="raid-in" id="gl-raid-in" role="status" aria-live="polite" hidden></div><script>
 let currentChannelUsername = 'alex';
-const state = { raid: null, after: 'go', calls: [] };
+const state = { raid: null, after: 'go', calls: [], incoming: [] };
 window.navigated = [];
 window.navigate = (u) => navigated.push(u);
 const bea = { username: 'bea', display_name: 'Bea' };
 window.api = async (p, opts = {}) => {
     const m = opts.method || 'GET';
     state.calls.push(m + ' ' + p);
+    if (p === '/raid/incoming') { if (state.incomingSlow) await new Promise((r) => setTimeout(r, state.incomingSlow)); return { incoming: state.incoming }; }
     if (p === '/raid/targets') return { live: [
         { username: 'cam', display_name: 'Cam', title: 'Painting a very long mural of the whole harbour at night', started_at: new Date(Date.now() - 95 * 60000).toISOString(), viewers: 90, followed: true, avatar_url: null },
         { username: 'nope', display_name: 'Nope', title: 'Quiet coding', started_at: new Date(Date.now() - 5 * 60000).toISOString(), viewers: 3, followed: false, avatar_url: null },
@@ -135,7 +136,19 @@ const until = (p, fn, test, timeout = 8000) => h.eventually(async () => { const 
             b = await until(p, barFacts, (f) => f && !f.stay);
             assert.equal(b.text, 'The raid went to Bea.');
             assert.deepEqual(b.navigated, ['/@bea'], 'nobody is moved twice in 60 s');
-            console.log(`raid-chrome ${at}: sheet, blocked, stop, Stay here, stopped, gone, other id, move, no second move, reduced motion passed`);
+            // ── The target's notice in Go live: who comes, with how many; a late answer never wins ──
+            const inFacts = () => js(p, `const b=document.getElementById('gl-raid-in');const r=b.getBoundingClientRect();return {hidden:b.hidden,shown:b.getClientRects().length>0,text:b.textContent,inside:r.left>=0&&r.right<=innerWidth+0.5,scroll:document.documentElement.scrollWidth,border:getComputedStyle(b).borderTopColor}`);
+            await js(p, `state.incoming=[{id:'raid_in',state:'counting',from:{username:'alexandra',display_name:'Alexandra With A Very Long Display Name Indeed'},viewers:12,left_ms:20000}];await raidIncoming()`);
+            let n = await inFacts();
+            assert.equal(n.text, 'Alexandra With A Very Long Display Name Indeed is coming with 12 people.');
+            assert.ok(!n.hidden && n.shown && n.inside && n.scroll <= width, `${at} notice fits: ${JSON.stringify(n)}`);
+            assert.equal(n.border, 'rgb(2, 130, 189)', 'theme tokens');
+            await js(p, `state.incoming=[{id:'raid_in',state:'go',from:{username:'sam',display_name:'Sam'},viewers:1,left_ms:0}];await raidIncoming()`);
+            assert.equal((await inFacts()).text, 'Sam came with 1 person. Say hello!');
+            await js(p, `state.incomingSlow=300;const late=raidIncoming();state.incomingSlow=0;state.incoming=[];await raidIncoming();state.incoming=[{id:'old',state:'counting',from:{display_name:'Old'},viewers:2}];await late`);
+            n = await inFacts();
+            assert.ok(n.hidden && !n.shown && n.text === '', `${at} nothing comes: hidden, and the slower older answer is not drawn: ${JSON.stringify(n)}`);
+            console.log(`raid-chrome ${at}: sheet, blocked, stop, Stay here, stopped, gone, other id, move, no second move, reduced motion, the target's notice passed`);
             await context.dispose();
         }
     } finally { await browser.close(); server.close(); fs.rmSync(tmp, { recursive: true, force: true }); }

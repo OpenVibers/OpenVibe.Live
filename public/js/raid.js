@@ -1,6 +1,7 @@
 /* Raid (server/raid/routes.js, LIVE_RAID): the streamer's sheet (openRaidSheet, from Go live beside End stream) and
    the viewers' bar on the channel page (raidWatch, from the channel's poll when a raid counts there). A viewer moves
-   only for a raid whose countdown this page showed, never after "Stay here", and never twice in a minute. */
+   only for a raid whose countdown this page showed, never after "Stay here", and never twice in a minute. The target's
+   notice (raidIncoming) says in their Go live panel who is coming to them. */
 (function () {
     'use strict';
     const MOVED_KEY = 'ov-raid-moved-at';
@@ -145,7 +146,22 @@
         tick(); w.timer = setInterval(tick, 1000);
     }
 
+    /* ── The target's notice in Go live (#gl-raid-in, asked every 10 s while live): who comes, with how many ── */
+    let asked = 0;
+    async function raidIncoming() {
+        const mine = ++asked;
+        let list;
+        try { list = (await api('/raid/incoming')).incoming || []; } catch { return; }
+        const box = document.getElementById('gl-raid-in');
+        if (!box || mine !== asked) return;   // a later answer is on its way, or drawn already
+        const many = (n) => (n > 0 ? ` with ${n} ${n === 1 ? 'person' : 'people'}` : '');
+        box.replaceChildren(...list.map((r) => el('p', { class: 'raid-in-row' }, el('i', { class: 'fa-solid fa-people-arrows', 'aria-hidden': 'true' }), el('b', { text: name(r.from) }),
+            r.state === 'go' ? ` came${many(r.viewers)}. Say hello!` : ` is coming${many(r.viewers)}.`)));
+        box.hidden = !list.length;
+    }
+
     window.openRaidSheet = openRaidSheet;
+    window.raidIncoming = raidIncoming;
     window.closeRaidSheet = closeRaidSheet;
     window.raidWatch = raidWatch;
 })();
