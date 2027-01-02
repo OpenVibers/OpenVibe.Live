@@ -1027,8 +1027,8 @@ body.theme-light .stream-card.is-live::before { opacity: .35; }
     position: absolute; display: block; width: var(--w, 120px); aspect-ratio: 16 / 10;
     pointer-events: auto; text-decoration: none; transform-style: preserve-3d; transform-origin: center;
     opacity: 0; transform: translate3d(0, 12px, var(--z, 0px));
-    animation: heroFloatIn 0.9s var(--ov-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)) var(--in-delay, 0s) forwards,
-               heroFloat3d var(--dur, 14s) var(--ov-ease-in-out, ease-in-out) var(--delay, 0s) infinite alternate;
+    /* They come in and stay (2027-01-01): nine cards drifting without end under a mask were drawn again on every frame. */
+    animation: heroFloatIn 0.9s var(--ov-ease-out, cubic-bezier(0.2, 0.8, 0.2, 1)) var(--in-delay, 0s) forwards;
     transition: opacity var(--ov-dur-4, 0.6s) var(--ov-ease-out, ease);
     will-change: transform, opacity;
 }

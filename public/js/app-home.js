@@ -245,7 +245,8 @@ function _measureHeroCopy(copy, all) {
 }
 
 // The headline and the line under it turn word by word (12-26, the owner: "make this way more animated/effects in a smooth
-// seamless way"): the old words lift and dissolve, the new ones rise into focus, and a glint runs over them. Both are drawn
+// seamless way"): the old words lift and fade, the new ones rise into place (only what the browser moves without painting:
+// 2027-01-01, a blur and a glint on each word kept the page busy). Both are drawn
 // by copies laid over the line; the line itself holds its words, its place and its name for a screen reader all the while.
 // The words change at once; the copies are laid over the line in the Frame's beat, from the box it reads there (12-29:
 // read here, it laid out a page that had just changed). The line keeps its box while its words change (its room is kept
@@ -267,17 +268,16 @@ function _heroGhost(line, at) {
     }
     return { ghost, words };
 }
-function _heroTurn(line, old, at, { rise, blur, step, wait = 230 }) {
+function _heroTurn(line, old, at, { rise, step, wait = 230 }) {
     const was = _heroGhost(old, at), now = _heroGhost(line, at), moves = [], place = line.parentElement;
     place.append(was.ghost, now.ghost);
-    was.words.forEach((w, i) => moves.push(w.animate([{ opacity: 1, transform: 'none', filter: 'blur(0)' }, { opacity: 0, transform: `translateY(-${rise}em)`, filter: `blur(${blur}px)` }],
+    was.words.forEach((w, i) => moves.push(w.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: `translateY(-${rise}em)` }],
         { duration: 280, delay: i * step * .3, easing: 'cubic-bezier(.4,0,.8,.5)', fill: 'both' })));
     now.words.forEach((w, i) => {
-        moves.push(w.animate([{ opacity: 0, transform: `translateY(${rise}em) scale(.97)`, filter: `blur(${blur}px)` }, { opacity: 1, transform: 'none', filter: 'blur(0)' }],
+        moves.push(w.animate([{ opacity: 0, transform: `translateY(${rise}em) scale(.97)` }, { opacity: 1, transform: 'none' }],
             { duration: 640, delay: wait + i * step, easing: 'cubic-bezier(.16,1,.3,1)', fill: 'both' }));
-        moves.push(w.animate([{ backgroundPosition: '100% 0' }, { backgroundPosition: '0% 0' }], { duration: 820, delay: 560 + i * step * 1.3, easing: 'ease-in-out', fill: 'both' }));
     });
-    const all = 560 + now.words.length * step * 1.3 + 820, hold = line.animate([{ opacity: 0 }, { opacity: 0 }], { duration: all });
+    const all = wait + now.words.length * step + 640, hold = line.animate([{ opacity: 0 }, { opacity: 0 }], { duration: all });
     let over = false;
     const end = () => {
         if (over) return;
@@ -307,7 +307,7 @@ function _turnHeroLine(track, timer, line, calm, head) {
         const box = line.getBoundingClientRect();
         const at = box.height && box.bottom >= 0 && box.top <= innerHeight && !line.hidden
             && { left: line.offsetLeft, top: line.offsetTop, width: line.offsetWidth, height: line.offsetHeight };
-        return at && (() => { if (track.timer === timer) track.animation = _heroTurn(line, old, at, track.turn || (head ? { rise: .5, blur: 9, step: 46 } : { rise: .4, blur: 6, step: 26 })); });
+        return at && (() => { if (track.timer === timer) track.animation = _heroTurn(line, old, at, track.turn || (head ? { rise: .5, step: 46 } : { rise: .4, step: 26 })); });
     });
 }
 
@@ -370,7 +370,7 @@ function _mountHeroCopy(view) {
     const way = track('hero-way', 2400), ways = [...view.page.querySelectorAll('.hero-methods a[data-way]')];
     way.values = way.kept = ways.map(a => a.dataset.way);
     way.beat = 'ov-hero-turn-way';
-    way.turn = { rise: .7, blur: 3, step: 40, wait: 90 };   // small words: Go live never stands alone for long
+    way.turn = { rise: .7, step: 40, wait: 90 };   // small words: Go live never stands alone for long
     way.show = words => { way.node.textContent = words; ways.forEach(a => a.classList.toggle('is-way', a.dataset.way === words)); };
     const copy = view.copy = {
         audience, quip, way, tracks: [audience, quip, way], button: find('hero-copy-pause'),

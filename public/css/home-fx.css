@@ -152,7 +152,6 @@ html[data-ov-motion=off] .hfx-sparks,html[data-ov-motion=off] .hfx-spot{display:
 /* Background frames: no filter. The darkening is a gradient layered into each frame's own
    background-image (app.js), so it costs neither a filter pass nor a second full-hero layer. */
 .hero-bg-layer { filter: none !important; will-change: auto !important; }
-.hero-bg-layer.active { will-change: transform !important; }
 
 /* Aurora: the gradients are already soft; the blur and blend were redundant and expensive. */
 .hero-aurora, .hero-aurora::before, .hero-aurora::after {

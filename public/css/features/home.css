@@ -143,7 +143,7 @@
 .recent-stream-thumb img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 a.recent-stream-row:hover .recent-stream-thumb { transform: translateY(-2px); box-shadow: 0 8px 18px -10px rgba(0, 0, 0, .6); }
 .recent-stream-row.is-live .recent-stream-thumb { box-shadow: 0 0 0 2px var(--live, #ef4444); }
-.recent-stream-tag { position: absolute; left: 6px; bottom: 6px; padding: 2px 7px; border-radius: 6px; font-size: .75rem; font-weight: 700; color: #fff; background: rgba(0, 0, 0, .66); -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
+.recent-stream-tag { position: absolute; left: 6px; bottom: 6px; padding: 2px 7px; border-radius: 6px; font-size: .75rem; font-weight: 700; color: #fff; background: rgba(0, 0, 0, .66); }
 /* A dark replay still has its own link and duration. Keep the words in flow so a long, wrapped duration cannot cover them. */
 .recent-stream-thumb.is-dark { aspect-ratio: auto; grid-template-columns: minmax(0, 1fr); place-items: stretch; }
 .recent-stream-thumb.is-dark::before { content: ''; grid-area: 1 / 1; padding-top: 56.25%; }
@@ -183,7 +183,7 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
 .hero-float-badge {
     align-self: flex-start; font-size: .75rem; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase;
     padding: 2px 6px; border-radius: 999px; color: #fff; margin-bottom: 2px;
-    background: rgba(0, 0, 0, 0.55); border: 1px solid rgba(255, 255, 255, 0.18); backdrop-filter: blur(4px);
+    background: rgba(0, 0, 0, 0.55); border: 1px solid rgba(255, 255, 255, 0.18);
 }
 .hero-float.swapping .hero-float-inner { opacity: 0.08; transform: scale(0.78); }
 .hero-float:hover { z-index: 6; }
@@ -211,7 +211,7 @@ a.recent-stream-row:hover .recent-stream-title { color: var(--accent); }
     display: inline-flex; align-items: center; gap: 7px; margin-top: 14px;
     padding: 6px 14px; border-radius: 999px; font-size: 0.78rem; text-decoration: none;
     color: var(--text-secondary); background: color-mix(in srgb, var(--bg-secondary) 70%, transparent);
-    border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent); backdrop-filter: blur(6px);
+    border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
     max-width: min(640px, 90vw); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .hero-latest:hover { border-color: var(--accent); color: var(--text-primary); }
@@ -633,7 +633,7 @@ html[data-ov-motion=off] .cta-hero-grad{-webkit-text-fill-color: var(--accent);c
     color: var(--text-primary);
     /* The same card as the chips above, so it belongs to the row instead of underlining a panel. */
     background: color-mix(in srgb, var(--bg-secondary) 78%, transparent);
-    border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent); backdrop-filter: blur(8px);
+    border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
     box-shadow: 0 6px 20px -12px rgba(0, 0, 0, 0.7);
     transition: color var(--ov-dur-2, 0.2s), background var(--ov-dur-2, 0.2s), border-color var(--ov-dur-2, 0.2s), transform var(--ov-dur-2, 0.2s);
 }
@@ -2069,11 +2069,7 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
     position: absolute; inset: 0 0 auto; display: block; height: 0; margin: 0; overflow: hidden;
     visibility: hidden; pointer-events: none; contain: layout paint;
 }
-.hero-w {
-    display: inline-block; padding: 0 .04em .16em; margin: 0 -.04em -.16em; will-change: transform, opacity, filter;
-    color: transparent; -webkit-background-clip: text; background-clip: text; background-repeat: no-repeat;
-    background-image: linear-gradient(100deg, var(--hw) 42%, color-mix(in oklab, var(--accent-light) 45%, #fff) 50%, var(--hw) 58%); background-size: 300% 100%; background-position: 100% 0;
-}
+.hero-w { display: inline-block; padding: 0 .04em .16em; margin: 0 -.04em -.16em; color: var(--hw); }
 .hero-say {
     display: grid; grid-template-rows: minmax(2.6em, auto) 24px; align-items: center;
     font-size: .9375rem; margin: 0 auto 16px; max-width: 56ch;
@@ -2122,7 +2118,6 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
 .hero-way::after { content: attr(data-room); height: 0; overflow: hidden; visibility: hidden; }
 .hero .hb-stream .hero-ghost { display: block; text-align: start; white-space: nowrap; --hw: oklch(from var(--live-red) .19 .04 h); }
 .hero-way.hero-ghost::after { content: none; }
-.hb-stream .hero-w { background-image: linear-gradient(100deg, var(--hw) 42%, color-mix(in oklab, var(--hw) 35%, #fff) 50%, var(--hw) 58%); }
 .hb-stream:hover { filter: brightness(1.06); }
 /* Five across at the default text size, down to a 360 px phone (3.5rem: five 56 px columns and their gaps fit 336 px);
    larger text (Display text size) wraps the row instead of cutting a name.
@@ -2168,8 +2163,10 @@ body.ov-nav-overlay > #navbar-mount { height: var(--navbar-h); margin-bottom: ca
     #page-home { --live-home-glass-edge: var(--ov-glass-line, color-mix(in srgb, var(--text-primary, CanvasText) 10%, transparent)); }
     @supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
         #page-home {
-            --live-home-glass-fill: var(--ov-glass-surface, var(--ov-glass-bg, color-mix(in srgb, var(--live-home-glass-base) 60%, transparent)));
-            --live-home-glass-filter: var(--ov-glass-backdrop, blur(clamp(0px, var(--ov-glass-blur, 14px), 14px)) saturate(1.4));
+            /* These lie in the page, so they have no blur of their own (2027-01-01, measured with the processor slowed 4x: the
+               blur of every tile and post over the hero's picture was worked out again on each frame). The fill is denser
+               instead, so the words stand as clear; what floats over the page for a moment (menus, sheets) keeps the glass. */
+            --live-home-glass-fill: color-mix(in srgb, var(--live-home-glass-base) 88%, transparent);
             --live-home-glass-sheen: var(--ov-glass-sheen, linear-gradient(180deg, rgb(255 255 255 / .07), transparent 65%));
         }
     }
@@ -2233,10 +2230,9 @@ html[data-ov-contrast=more] #page-home {
    top", "improve font size, uses full width"): the moment frame becomes a calm, centred backdrop (less of it, a slow zoom
    in place, no sideways drift, a vignette that settles into the page), and the network chips an even grid across the
    hero's full width with bigger type, 44 px targets and more air above. */
-.hero .hero-bg-layer.active { opacity: .42; animation-name: heroBgCalm; }
+/* The picture stands still (2027-01-01): its slow zoom moved a layer as large as the screen under everything else, without end. */
+.hero .hero-bg-layer.active { opacity: .42; animation: none; transform: scale(1.06); }
 html[data-theme-mode="light"] .hero .hero-bg-layer.active { opacity: .3; }
-@keyframes heroBgCalm { from { transform: scale(1.04); } to { transform: scale(1.1); } }
-html[data-ov-motion=off] .hero .hero-bg-layer.active { animation: none; transform: scale(1.06); }
 .hero .hero-bg::after {
     content: ""; position: absolute; inset: 0; pointer-events: none;
     background: radial-gradient(125% 75% at 50% 32%, transparent 0%, color-mix(in srgb, var(--bg-primary) 50%, transparent) 62%, var(--bg-primary) 100%);
@@ -2275,8 +2271,7 @@ html[data-ov-motion=off] .hero .hero-bg-layer.active { animation: none; transfor
 }
 #hero-stats .hsd-now, #hero-stats .hsd-grid {
     border: 1px solid color-mix(in srgb, var(--text-primary, #fff) 9%, transparent); border-radius: 18px;
-    background: color-mix(in srgb, var(--bg-secondary) 84%, transparent);
-    -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+    background: color-mix(in srgb, var(--bg-secondary) 92%, transparent);
 }
 #hero-stats .hsd-now { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px 10px; min-width: 0; }
 #hero-stats .hsd-now h3 {
