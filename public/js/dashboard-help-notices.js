@@ -65,7 +65,10 @@
             if (typeof callState !== 'undefined' && callState.screenTrack && callState.screenTrack.readyState === 'live') return true;
             for (const ss of broadcastState.streams.values()) {
                 const shown = [...(ss._screenStream ? ss._screenStream.getVideoTracks() : []), ...(ss.localStream ? ss.localStream.getVideoTracks() : [])];
-                if (shown.some((t) => t.readyState === 'live' && (ss._screenStream?.getVideoTracks().includes(t) || !!(t.getSettings && t.getSettings().displaySurface)))) return true;
+                if (shown.some((t) => {
+                    try { return t.readyState === 'live' && (ss._screenStream?.getVideoTracks().includes(t) || !!(t.getSettings && t.getSettings().displaySurface)); }
+                    catch { return false; } // one unreadable track must not hide another track's settings
+                })) return true;
             }
         } catch { /* no studio state yet */ }
         return false;

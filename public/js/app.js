@@ -1499,6 +1499,18 @@ function handleLinkClick(event, urlPath, replace = false) {
     return false;
 }
 
+// Shared rows can appear on any page, before or after its feature loads. Let their
+// own drag handler cancel a click first; normal same-site links use Live's router.
+function appRowLinkClick(e) {
+    if (e.defaultPrevented) return;
+    const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!a || !a.closest('.ov-app-row') || (a.target && a.target !== '_self') || a.hasAttribute('download')) return;
+    const href = a.getAttribute('href');
+    if (!/^\/(?![/\\])/.test(href)) return;
+    handleLinkClick(e, href);
+}
+document.addEventListener('click', appRowLinkClick);
+
 // Go Live nav button — always visible. Logged in → the broadcast workspace;
 // logged out → prompt to sign up ("begin your streaming journey").
 function goLiveNav(event) {

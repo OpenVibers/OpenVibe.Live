@@ -190,7 +190,7 @@ let _chatEditing = null; // { id, muted, draft }: your own message, being change
 // Relay username colors, keyed by source_platform. Used for BOTH live and history
 // so external (Twitch/Kick/YouTube) names keep a consistent color — history rows
 // don't persist a color, so without this they'd fall back to grey.
-const PLATFORM_NAME_COLORS = { twitch: '#9146ff', kick: '#53fc18', youtube: '#ff0000', yt: '#ff0000' };
+const PLATFORM_NAME_COLORS = { twitch: '#9146ff', kick: '#53fc18', youtube: '#ff0000', yt: '#ff0000', discord: '#5865f2', telegram: '#26a5e4' };
 function relayColorFor(msg) {
     let sp = msg && msg.source_platform ? String(msg.source_platform).toLowerCase() : '';
     // Global-forwarded relay history messages can arrive without source_platform — fall back
@@ -208,6 +208,9 @@ const RELAY_BADGE = {
     kick:          { icon: 'fa-solid fa-bolt',     color: '#53fc18', label: 'Kick' },
     youtube:       { icon: 'fa-brands fa-youtube', color: '#ff0000', label: 'YouTube' },
     yt:            { icon: 'fa-brands fa-youtube', color: '#ff0000', label: 'YouTube' },
+    // The chat places (Go live's "Also in"): the colours of OpenVibe.Chat's list of platforms (public/web/relay-platforms.js).
+    discord:       { icon: 'fa-brands fa-discord',  color: '#5865f2', label: 'Discord' },
+    telegram:      { icon: 'fa-brands fa-telegram', color: '#26a5e4', label: 'Telegram' },
 };
 // The badge says where the line comes from: its hover tip and its name for a screen reader are "from <site>".
 function relayBadgeHTML(platform) {
@@ -6553,7 +6556,7 @@ function ctxDeleteRelayMessages(relayUsername) {
 // signal for BOTH cases.
 function isRelayPlatform(p) {
     p = (p || '').toLowerCase();
-    return p === 'twitch' || p === 'kick' || p === 'youtube';
+    return p === 'twitch' || p === 'kick' || p === 'youtube' || p === 'discord' || p === 'telegram';
 }
 
 function parseRelayUsername(prefixedUsername) {
@@ -9106,7 +9109,7 @@ function _fcwAddMessage(msg) {
 
 /** Dragging support for the floating widget header */
 function fcwStartDrag(e) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || e.target.closest('button')) return;
     _fcwDragging = true;
     const widget = document.getElementById('floating-chat-widget');
     if (!widget) return;

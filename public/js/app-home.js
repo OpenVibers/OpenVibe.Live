@@ -1915,27 +1915,9 @@ function initHomeNetwork() {
     } catch { /* the built list stands */ }
 }
 
-// The row's links to this site (Build & Mod → /documentation) change page inside it, like every other link on Live; the
-// other apps' links leave as links. One listener on the place, so the server's row, a fetched one and the shared row's
-// copies of its first and last apps are all covered. A drag of the row is not a click: ov-app-row.js stops that click
-// before it gets here (and says so with preventDefault).
-function _heroAppsLinks(place) {
-    if (place._ovSameSite) return;
-    place._ovSameSite = true;
-    place.addEventListener('click', (e) => {
-        if (e.defaultPrevented) return;
-        const a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
-        if (!a || !place.contains(a) || (a.target && a.target !== '_self') || a.hasAttribute('download')) return;
-        const href = a.getAttribute('href');
-        if (!/^\/(?![/\\])/.test(href)) return;   // another site, or one written as //host or /\host
-        handleLinkClick(e, href);
-    });
-}
-
 // The apps row: in the page when the server drew "/"; fetched once for someone who came from another page of the site.
 async function _heroAppsRow() {
     const place = document.getElementById('hero-apps');
-    if (place) _heroAppsLinks(place);
     if (!place || place.dataset.filled != null) return;
     place.dataset.filled = '';
     try {
@@ -2055,7 +2037,7 @@ function loadHomeFeedGlimpse() {
     state.scope = scope;
     let near = false, serial = 0, ownComments = null;
     // As many cards as fill whole rows of home.css's grid: 1 column (3), 2 or 3 columns (6), 4 columns from 1500 px (8).
-    const wide = window.matchMedia('(min-width: 700px)'), widest = window.matchMedia('(min-width: 1500px)');
+    const wide = window.matchMedia('(min-width: 700px)'), middle = window.matchMedia('(min-width: 1100px)'), widest = window.matchMedia('(min-width: 1500px)');
     const live = () => !scope.disposed && list.isConnected && _homeIsActive();
     const wait = () => {
         section.hidden = false; list.classList.remove('is-ready');
@@ -2064,6 +2046,7 @@ function loadHomeFeedGlimpse() {
     const mount = async () => {
         if (!near || !live()) return;
         const id = ++serial, glimpse = widest.matches ? 8 : wide.matches ? 6 : 3, viewerKey = _homeFeedViewerKey();
+        const columns = widest.matches ? 4 : middle.matches ? 3 : wide.matches ? 2 : 1;
         let entry = state.sizes.get(glimpse);
         if (!(entry && entry.viewerKey === viewerKey && Date.now() < entry.until)) entry = null;
         if (!entry || list.firstElementChild !== entry.el) wait();
@@ -2083,6 +2066,7 @@ function loadHomeFeedGlimpse() {
             const ready = await entry.ready;
             if (!live() || id !== serial) return;
             if (!ready) { section.hidden = true; list.replaceChildren(); return; }
+            _homeFeedTrimPartial(entry, columns);
             list.classList.add('is-ready');
             if (list.firstElementChild !== entry.el) list.replaceChildren(entry.el);
         } catch { if (live() && id === serial) { section.hidden = true; list.replaceChildren(); } }
@@ -2105,6 +2089,7 @@ function loadHomeFeedGlimpse() {
         list.replaceChildren();
     });
     scope.listen(wide, 'change', mount);
+    scope.listen(middle, 'change', mount);
     scope.listen(widest, 'change', mount);
     scope.listen(window, 'openvibe-auth-changed', () => { closeComments(); void mount(); });
     const start = () => { if (!near && live()) { near = true; void mount(); } };

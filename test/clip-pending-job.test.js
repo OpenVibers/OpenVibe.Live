@@ -84,7 +84,7 @@ async function check(name, fn) {
     const app = express();
     app.use(express.json());
     app.use('/api/vods', require('../server/media-proxy/vods'));
-    const server = http.createServer(app).listen(0);
+    const server = http.createServer(app).listen(0, '127.0.0.1');
     if (!server.listening) await new Promise((r) => server.once('listening', r));
     let who = 20, ip = 0;
     async function clip(body) {
@@ -125,6 +125,20 @@ async function check(name, fn) {
         assert.deepStrictEqual([r.status, r.body], [201, { clip: { id: 72, status: 'ready', duration_seconds: 30 } }]);
         answer = { id: 72, status: 'ready', deduplicated: true };
         assert.strictEqual((await clip({ vod_id: 600, start_time: 10, end_time: 40 })).status, 201, 'a repeat of a made clip too');
+    });
+
+    await check('across two parts: a queued cut and a completed cut keep the full recording window', async () => {
+        const cutJob = 'mjob_01JOINCUTAAAAAAAAAAAAAAAA';
+        const windowOf = body => [body.vod_id, body.start_s, body.end_s, body.recording_time];
+        const expected = [600, 590, 620, 1]; // 600s joins the two parts in the fixture above
+        answer = { id: 73, status: 'processing', job_id: cutJob };
+        const queued = await clip(vodWindow);
+        assert.deepStrictEqual([queued.status, queued.body.job_id, queued.body.pending, queued.body.clip.status], [202, cutJob, false, 'processing']);
+        assert.deepStrictEqual(windowOf(asked.at(-1)), expected, 'queued window stays on the whole recording');
+        answer = { id: 74, status: 'ready', duration_seconds: 30 };
+        const finished = await clip(vodWindow);
+        assert.deepStrictEqual([finished.status, finished.body.clip], [201, answer]);
+        assert.deepStrictEqual(windowOf(asked.at(-1)), expected, 'completed window stays on the whole recording');
     });
 
     await check('Media refusing (a part with no verified copy) or gone is an error, never a made clip', async () => {
