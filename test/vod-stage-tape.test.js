@@ -82,7 +82,7 @@ async function check(name, fn) {
 
     await check('the VOD answer carries it, after the recording is presented (a joined video needs its parts)', () => {
         const src = fs.readFileSync(path.join(__dirname, '..', 'server', 'media-proxy', 'vods.js'), 'utf8');
-        const rec = src.indexOf('await presentRecording(vod)');
+        const rec = src.indexOf('await presentRecording(vod, { join })');
         const tape = src.indexOf("require('./stage-tape').stageTape(vod, stream)");
         assert.ok(rec > 0 && tape > rec, 'stage_tape is worked out from the presented recording');
         assert.match(src, /if \(tape\) vod\.stage_tape = tape;/);

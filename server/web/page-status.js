@@ -130,7 +130,9 @@ async function mediaItemStatus(req, kind, id) {
         : await media.getClip(id, { timeoutMs: 10_000 })), req.ovLookupDeadlineAt || null);
     if (row === UNKNOWN) return OK;
     if (row === MISSING) return NOT_FOUND;
-    return await access.canView(await visitor(req), row) ? OK : NOT_FOUND;
+    // A recording also opens to the people its private agent stream is shared with (access.canWatchVod); a clip does not.
+    const viewer = await visitor(req);
+    return await (kind === 'vod' ? access.canWatchVod(viewer, row) : access.canView(viewer, row)) ? OK : NOT_FOUND;
 }
 
 /** A Rundown episode (one stream written up): anyone's, else the signed-in visitor's own (a private one); else 404. */
