@@ -1,5 +1,5 @@
 'use strict';
-// Actual offline channel markup, styles, picture renderer and local chat toggle,
+// Actual offline channel markup, styles, picture/deck renderers and local chat toggle,
 // with invented content. No app boot, chat connection, requests or real channel.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -18,6 +18,14 @@ function extract(src, name) {
     return src.slice(start, src.indexOf('\n}\n', start) + 2);
 }
 const fragment = read('fragments/channel.html'), channel = read('js/app-channel.js'), chat = read('js/chat.js');
+const deckSource = read('js/viewer-deck.js');
+function deckFunction(name) {
+    const start = deckSource.indexOf('    function ' + name + '(');
+    assert.ok(start >= 0, name);
+    const end = deckSource.indexOf('\n    }\n', start);
+    assert.ok(end > start, name);
+    return deckSource.slice(start, end + 6);
+}
 const sampleImage = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360" fill="#467"/></svg>');
 const renderCode = [
     "const esc = String; let _mobileChatOpen = false, _mobileChatUnread = 0;",
@@ -25,12 +33,16 @@ const renderCode = [
     "function _fillOfflineExplore(){document.getElementById('ch-offline-explore').innerHTML='<div class=\"off-cyc\"><div class=\"off-cyc-head\"><span class=\"off-cyc-title\">Most watched</span></div><div class=\"off-cyc-body\"><div>Sample recording</div><div>Sample clip</div></div></div>';}",
     extract(channel, '_lastLive'), extract(channel, '_renderOfflineScreen'), extract(channel, 'toggleChannelChat'),
     extract(chat, 'toggleMobileChat'), extract(chat, 'setUnreadBadge'),
+    // Only the passive deck renderer, with an offline fixture (all buttons disabled).
+    "const state = { cooldowns: {}, inflight: {} }; function press(){throw new Error('offline sample buttons must not act');}",
+    ...['node','points','mmss','stateText','itemView','push'].map(deckFunction),
     "const t = document.getElementById('t').content, p = document.getElementById('page-channel');",
     "p.append(t.querySelector('#ch-live-area'), t.querySelector('#ch-chat-reopen'), t.querySelector('#mobile-chat-toggle'), t.querySelector('#ch-offline-area'));",
     "document.getElementById('ch-live-area').replaceChildren();",
     "document.getElementById('offline-chat-messages').textContent = 'Sample message';",
     "const picture = " + JSON.stringify(sampleImage) + ";",
     "function draw(type) { _renderOfflineScreen({ display_name: 'Sample channel', offline_screen_type: type, offline_screen_url: type === 'image' ? picture : null }, {}); }",
+    "function drawDeck(){push(document.getElementById('ch-deck-offline'),'Deck',{enabled:true,live:false,channel:{display_name:'Sample channel'},viewer:{signed_in:false},elements:['North','East','South','West'].map((name,id)=>({id,name}))});}",
     "draw('image');"
 ].join('\n');
 function page(theme) {
@@ -49,6 +61,7 @@ const state = `(() => {
         main:r('#ch-offline-area .stream-main'), head:r('#ch-offline-header'), screen:r('#ch-offline-screen'), picture:r('#ch-offline-screen .ch-offline-media'),
         overlay: q('.ch-offline-overlay') ? getComputedStyle(q('.ch-offline-overlay')).position : null, defaultCard:r('.ch-offline-default'), chat:r('#offline-global-chat'),
         close:r('#offline-global-chat .mobile-chat-close'), fab:r('#mobile-chat-toggle'), active:document.activeElement.id,
+        deck:r('#ch-deck-offline'), deckButtons:[...document.querySelectorAll('#ch-deck-offline .ch-deck-btn')].map(e=>({box:(()=>{const b=e.getBoundingClientRect();return {l:b.left,r:b.right,h:b.height};})(),disabled:e.disabled})),
         overflow:document.documentElement.scrollWidth-document.documentElement.clientWidth }; })()`;
 const near = (a,b) => Math.abs(a-b) <= 1.1;
 function column(v, where) {
@@ -83,8 +96,8 @@ async function settled(p) { await p.evaluate("new Promise(r=>requestAnimationFra
     try {
         // The declared media-query boundary, common sideways phones, upright and desktop opposites.
         for (const theme of ['paper','vibe']) for (const [w,height,touch,side] of [
-            [878,321,true,true],[740,300,true,true],[844,390,true,true],[1180,540,true,true],
-            [1181,540,true,false],[878,541,true,false],[878,321,false,null],[390,844,true,false],[1280,800,false,false]]) {
+            [878,321,true,true],[740,300,true,true],[844,390,true,true],[1179,540,true,true],[1180,540,true,true],
+            [1181,540,true,false],[878,539,true,true],[878,540,true,true],[878,541,true,false],[878,321,false,null],[390,844,true,false],[1280,800,false,false]]) {
             const where = w + '×' + height + ' ' + theme + (touch?' touch':' mouse/keyboard');
             const context = await browser.newContext(), p = await h.openPage(browser,context,{width:w,height,block:['http://*','https://*']});
             try {
@@ -130,6 +143,30 @@ async function settled(p) { await p.evaluate("new Promise(r=>requestAnimationFra
                     assert.ok(!opened.collapsed && near(opened.main.r,opened.chat.l) && near(opened.main.w,before.main.w),where+' desktop restores same column');
                     column(opened,where+' desktop reopened');
                     console.log(where+': desktop normal '+before.main.w+' → '+closed.main.w+' → '+opened.main.w);
+                }
+                // The offline deck is a sibling of stream-main, not inside it. Its disabled buttons must
+                // remain wholly in the visible column, including when the stored chat width changes.
+                await p.evaluate("document.getElementById('page-channel').style.removeProperty('--chat-ow');drawDeck()");
+                const deckClosed = await settled(p);
+                assert.equal(deckClosed.deckButtons.length,4,where+' actual offline renderer');
+                assert.ok(deckClosed.deckButtons.every(b=>b.disabled&&b.box.h>=44),where+' all offline buttons stay disabled and at least 44px high');
+                if(w<=1180){
+                    assert.ok(near(deckClosed.deck.w,deckClosed.vw),where+' closed deck full width');
+                    await press(p,'#mobile-chat-toggle',touch);
+                    let d=await settled(p);
+                    if(besideChat){
+                        assert.ok(near(d.deck.r,d.chat.l)&&near(d.deck.w,d.main.w),where+' open deck must end where chat begins: '+JSON.stringify({deck:d.deck,main:d.main,chat:d.chat}));
+                        assert.ok(d.deckButtons.every(b=>b.box.r<=d.chat.l+1&&b.box.l>=d.deck.l-1),where+' every offline button clear of chat');
+                        await p.evaluate("document.getElementById('page-channel').style.setProperty('--chat-ow','300px')");
+                        d=await settled(p);
+                        assert.ok(near(d.deck.r,d.chat.l)&&near(d.deck.w,d.main.w)&&d.deckButtons.every(b=>b.box.r<=d.chat.l+1),where+' resized deck clear of chat');
+                    }else assert.ok(near(d.deck.w,deckClosed.deck.w),where+' outside sideways query deck unchanged');
+                    await press(p,'#offline-global-chat .mobile-chat-close',touch,besideChat);
+                    const d2=await settled(p);
+                    assert.ok(!d2.open&&near(d2.deck.w,deckClosed.deck.w),where+' closed deck restores width');
+                    console.log(where+': deck '+deckClosed.deck.w+' → '+d.deck.w+' → '+d2.deck.w+', chat left '+d.chat.l);
+                }else{
+                    assert.ok(near(deckClosed.main.r,deckClosed.deck.l)&&near(deckClosed.deck.r,deckClosed.chat.l)&&near(deckClosed.deck.w,300),where+' desktop retains the separate 300px deck');
                 }
             } finally {await p.close();await context.dispose();}
         }

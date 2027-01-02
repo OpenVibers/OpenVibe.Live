@@ -462,7 +462,7 @@ class ChatRelayService {
         // A log code typed by the room's owner, as the platform says it (extras.owner: { badge, login }; room-owner.js).
         const ownsChannel = roomOwner.relayOwnsRoom(bridge.platform, bridge.channelName, extras.owner, String(message || ''));
         logRelay({ platform: bridge.platform, channel: bridge.channelName || null, channelName: bridge.channelName || null,
-            username, message, avatarUrl: extras.avatar || extras.avatar_url || null, streamId: bridge.streamId, hidden, ownsChannel });
+            username, message, avatarUrl: extras.avatar || extras.avatar_url || null, streamId: bridge.streamId, hidden, ownsChannel, platformMessageId: extras.platformMessageId });
         if (hidden) return; // Silently drop messages from hidden relay users
 
         // Chat persists, broadcasts, records the first chat and reads it aloud in one call.
@@ -648,15 +648,17 @@ class ChatRelayService {
                     // Parse display-name from tags if available
                     let displayName = username;
                     let broadcaster = false;
+                    let platformMessageId;
                     if (tagsStr) {
                         const dnMatch = tagsStr.match(/display-name=([^;]*)/);
                         if (dnMatch && dnMatch[1]) displayName = dnMatch[1];
+                        platformMessageId = /(?:^|;)id=([^;]+)/.exec(tagsStr)?.[1];
                         const badges = /(?:^|;)badges=([^;]*)/.exec(tagsStr);
                         broadcaster = !!badges && badges[1].split(',').some((b) => b.startsWith('broadcaster/'));
                     }
 
                     // The login (IRC prefix) and Twitch's broadcaster badge say who owns the room; the display name never does.
-                    this._broadcastMessage(bridge, displayName, message, { owner: { badge: broadcaster, login: username } }).catch(e => console.warn('[ChatRelay] Twitch message:', e.message));
+                    this._broadcastMessage(bridge, displayName, message, { owner: { badge: broadcaster, login: username }, platformMessageId }).catch(e => console.warn('[ChatRelay] Twitch message:', e.message));
                 }
             }
         });
@@ -780,7 +782,7 @@ class ChatRelayService {
 
                     const badges = Array.isArray(payload.sender.identity?.badges) ? payload.sender.identity.badges : [];
                     const owner = { badge: badges.some((b) => b && b.type === 'broadcaster'), login: typeof payload.sender.slug === 'string' ? payload.sender.slug : null };
-                    this._broadcastMessage(bridge, payload.sender.username, payload.content, { owner }).catch(e => console.warn('[ChatRelay] Kick message:', e.message));
+                    this._broadcastMessage(bridge, payload.sender.username, payload.content, { owner, platformMessageId: payload.id }).catch(e => console.warn('[ChatRelay] Kick message:', e.message));
                     break;
                 }
 
@@ -1049,7 +1051,7 @@ class ChatRelayService {
                         const name = it.authorDetails && it.authorDetails.displayName;
                         const sn = it.snippet || {};
                         const text = sn.displayMessage || (sn.textMessageDetails && sn.textMessageDetails.messageText);
-                        if (name && text) await this._broadcastMessage(bridge, name, text, { owner: { badge: it.authorDetails.isChatOwner === true } });
+                        if (name && text) await this._broadcastMessage(bridge, name, text, { owner: { badge: it.authorDetails.isChatOwner === true }, platformMessageId: it.id });
                     }
                 }
                 bridge._ytFirstPoll = false;
@@ -1180,7 +1182,7 @@ class ChatRelayService {
                 const messageParts = renderer.message?.runs?.map(r => r.text || '').join('') || '';
                 if (messageParts) {
                     const owner = Array.isArray(renderer.authorBadges) && renderer.authorBadges.some((b) => b?.liveChatAuthorBadgeRenderer?.icon?.iconType === 'OWNER');
-                    await this._broadcastMessage(bridge, username, messageParts, { owner: { badge: owner } });
+                    await this._broadcastMessage(bridge, username, messageParts, { owner: { badge: owner }, platformMessageId: renderer.id });
                 }
             }
 

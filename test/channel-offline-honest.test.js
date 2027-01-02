@@ -16,6 +16,7 @@ const fnText = (name) => {
 };
 const host = { innerHTML: '', appendChild() {} };
 const ctx = {
+    window: {}, // no rerun player here: the ordinary offline screen
     document: { getElementById: () => host, createElement: () => ({ setAttribute() {} }) },
     esc: (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])),
     timeAgo: () => '4d ago', formatDuration: (s) => `0:${String(s).padStart(2, '0')}`, videoHref: (k, id) => `https://openvibe.video/watch?v=${id}`,

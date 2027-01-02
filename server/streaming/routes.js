@@ -1497,7 +1497,10 @@ router.get('/', optionalAuth, async (req, res) => {
         } catch { agents = []; }
         // For an operator (docs/media-plane.md): how many live streams a restart of Live now would cut; null unread.
         const restartCuts = await require('./restart-cuts').restartCuts().catch(() => null);
-        res.json({ streams: enriched, agents, restart_cuts: restartCuts });
+        // Always on (LIVE_RERUNS): channels playing their recordings again, a list of their own and never in `streams`.
+        const reruns = require('../openre/reruns');
+        const loops = reruns.on() ? { on_a_loop: await reruns.onALoop() } : {};
+        res.json({ streams: enriched, agents, restart_cuts: restartCuts, ...loops });
     } catch (err) {
         console.error('[Streams] List error:', err.message);
         res.status(500).json({ error: 'Failed to list streams' });
@@ -3638,6 +3641,9 @@ router.get('/rtmp-proxy/:streamId.flv', optionalAuth, async (req, res) => {
         if (!res.headersSent) res.status(500).end();
     }
 });
+
+// Always on (LIVE_RERUNS): the rerun OpenRestream plays on the channel now, only while the channel answer says `rerun`.
+router.get('/channel/:username/rerun.flv', (req, res) => require('../openre/rerun-player').route(req, res));
 
 router._attachBroadcastDevice = attachBroadcastDevice;
 

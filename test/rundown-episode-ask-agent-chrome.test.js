@@ -84,8 +84,8 @@ function snapshot() {
     const rect = b && b.getBoundingClientRect();
     return { n: all.length, title: root.querySelector('.rd-h1')?.textContent, markup: root.querySelectorAll('.rd-h1 b').length,
         ask: b && b.getAttribute('data-ov-ask'), label: b && b.textContent.trim(), type: b && b.type,
-        kit: !!b?.classList.contains('ovk-ask'), inRow: !!b?.closest('.rd-ep-head .rd-actions'),
-        watch: root.querySelectorAll('.rd-ep-head a.rd-watch').length,
+        kit: !!b?.classList.contains('ovk-ask'), inRow: !!b?.closest('.rd-page .rd-actions'),
+        watch: root.querySelectorAll('.rd-page .rd-actions a.rd-watch').length,
         width: rect?.width, height: rect?.height, left: rect?.left, right: rect?.right,
         overflow: document.documentElement.scrollWidth > innerWidth + 1,
         hit: rect && document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)?.closest('[data-ov-ask]') === b };
@@ -118,9 +118,9 @@ function snapshot() {
             };
             const first = await check(41, TITLE, 1);
             // Keyboard navigation from the existing Watch link reaches the chip; do not activate it.
-            await p.evaluate("document.querySelector('.rd-ep-head a.rd-watch').focus()");
+            await p.evaluate("document.querySelector('.rd-page .rd-actions a.rd-watch').focus()");
             for (const type of ['keyDown', 'keyUp']) await p.send('Input.dispatchKeyEvent', { type, key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
-            assert.ok(await p.evaluate("document.activeElement.matches('.rd-ep-head .ovk-ask')"), label + ': Tab reaches the chip');
+            assert.ok(await p.evaluate("document.activeElement.matches('.rd-page .rd-actions .ovk-ask')"), label + ': Tab reaches the chip');
             await p.evaluate("loadRundownPage(['rundown','e','41'])");
             await check(41, TITLE, 1); // same page redraw: still exactly one
             await p.evaluate("loadRundownPage(['rundown','e','42'])");

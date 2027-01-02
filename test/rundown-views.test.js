@@ -345,7 +345,7 @@ function page() {
     const root = { innerHTML: '' };
     ui.api = async () => ep;
     await ui._rdEpisode(root, String(pub));
-    assert.ok(root.innerHTML.startsWith(`<article class="rd-page" data-ov-view-open="${epRef}">`), 'the episode page says it is open');
+    assert.ok(root.innerHTML.startsWith(`<article class="rd-page rd-ep-page" data-ov-view-open="${epRef}">`), 'the episode page says it is open');
     assert.ok(root.innerHTML.includes(`data-ov-view-count="${epRef}"`), 'and says its number by its author and date');
     ui.api = async () => priv;
     await ui._rdEpisode(root, String(ids.vodprivate));

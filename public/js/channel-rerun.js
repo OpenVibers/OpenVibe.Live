@@ -1,0 +1,95 @@
+/*
+ * OpenVibe.Live — a channel on a loop (Always on, LIVE_RERUNS). While the streamer is not live and the channel answer
+ * carries `rerun`, the offline screen plays the recording OpenRestream plays again (GET
+ * /api/streams/channel/:username/rerun.flv) with a plain "Rerun" chip, the day it was recorded and the rerun's own
+ * viewers. Never "LIVE": a rerun is not a live stream. When the feed ends (the rerun ended, or the streamer went live)
+ * the page loads the channel again; a feed that fails is not tried again for a minute, the offline screen shows instead.
+ */
+(function () {
+    'use strict';
+    const RETRY_MS = 60 * 1000;
+    const failedAt = new Map(); // username → when its feed last failed
+    let now = null; // { username, player, video, box }
+
+    /** "Recorded 20 December 2026" in the viewer's own words for a date, or '' when the day is not known. */
+    function recordedLine(at) {
+        const d = at ? new Date(at) : null;
+        if (!d || Number.isNaN(d.getTime())) return '';
+        return `Recorded ${d.toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' })}`;
+    }
+    const watchingLine = (n) => (n > 0 ? `${n} watching the rerun` : '');
+
+    function stop() {
+        const p = now;
+        now = null;
+        if (!p) return;
+        try { p.player.pause(); p.player.unload(); p.player.detachMediaElement(); p.player.destroy(); } catch { /* */ }
+        try { p.video.removeAttribute('src'); p.video.load(); } catch { /* */ }
+        if (p.box && p.box.parentNode) p.box.remove();
+    }
+
+    /**
+     * Play the rerun in `host` (the offline screen). → true when it plays; false when it may not now (no flv.js, or
+     * its feed failed a moment ago), and the caller draws the ordinary offline screen. onGone() once its feed ends.
+     */
+    function show(host, ch, rerun, onGone) {
+        stop();
+        const username = ch && ch.username;
+        if (!host || !username || !rerun || rerun.rerun !== true) return false;
+        if (Date.now() - (failedAt.get(username) || 0) < RETRY_MS) return false;
+        const box = document.createElement('div');
+        box.className = 'ch-rerun';
+        const video = document.createElement('video');
+        video.className = 'ch-rerun-video';
+        video.muted = true; video.autoplay = true; video.controls = true; video.playsInline = true;
+        video.setAttribute('aria-label', `Rerun of ${ch.display_name || username}'s stream`);
+        const tags = document.createElement('div');
+        tags.className = 'ch-rerun-tags';
+        const chip = document.createElement('span');
+        chip.className = 'ch-rerun-chip';
+        chip.textContent = 'Rerun';
+        tags.append(chip);
+        for (const line of [recordedLine(rerun.recorded_at), watchingLine(Number(rerun.viewers) || 0)]) {
+            if (!line) continue;
+            const s = document.createElement('span');
+            s.className = 'ch-rerun-line';
+            s.textContent = line;
+            tags.append(s);
+        }
+        box.append(video, tags);
+        host.replaceChildren(box);
+        const mine = { username, player: null, video, box };
+        now = mine;
+        let gone = false;
+        const began = Date.now();
+        const end = (failed) => {
+            if (gone || now !== mine) return;
+            gone = true;
+            // A feed that ends at once is taken as failed too, so the page never loads itself in a loop.
+            if (failed || Date.now() - began < 10000) failedAt.set(username, Date.now());
+            stop();
+            if (typeof onGone === 'function') onGone();
+        };
+        const start = () => {
+            if (now !== mine) return;
+            if (typeof flvjs === 'undefined' || !flvjs.isSupported()) return end(true);
+            const player = flvjs.createPlayer({ type: 'flv', isLive: true, url: `/api/streams/channel/${encodeURIComponent(username)}/rerun.flv` },
+                { enableStashBuffer: false, lazyLoad: false, autoCleanupSourceBuffer: true });
+            mine.player = player;
+            player.attachMediaElement(video);
+            player.on(flvjs.Events.ERROR, () => end(true));
+            player.on(flvjs.Events.LOADING_COMPLETE, () => end(false));
+            player.load();
+            Promise.resolve(player.play()).catch(() => { /* muted autoplay refused: the controls start it */ });
+        };
+        if (typeof flvjs !== 'undefined') start();
+        else if (typeof loadExternalScriptOnce === 'function') loadExternalScriptOnce('/js/vendor/flv-1.6.2.min.js').then(start).catch(() => end(true));
+        else end(true);
+        return true;
+    }
+
+    // Leaving the channel page stops the picture and its sound.
+    document.addEventListener('ov:page', (e) => { if (!e.detail || e.detail.page !== 'channel') stop(); });
+
+    window.ChannelRerun = { show, stop, recordedLine };
+})();

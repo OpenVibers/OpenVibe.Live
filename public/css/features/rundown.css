@@ -202,6 +202,26 @@ a.rd-use:hover b { color: var(--accent); }
 .rd-ep-who { display: flex; align-items: center; gap: 12px; margin-bottom: 4px; }
 .rd-ep-who .rd-by { margin: 2px 0 0; }
 .rd-ep-react { border-top: 0; padding-top: 0; }
+/* The compact page is the same document: the actual controls and cards move across at 1080px. */
+.rd-ep-layout, .rd-ep-main, .rd-ep-takes, .rd-ep-more { display: contents; }
+.rd-ep-page [hidden].rd-ep-side, .rd-ep-page [hidden].rd-ep-takes, .rd-ep-page [hidden].rd-ep-best, .rd-ep-page [hidden].rd-ep-minute { display: none; }
+@media (min-width: 1080px) {
+  .rd-ep-page.rd-ep-wide { max-width: none; }
+  .rd-ep-wide .rd-ep-layout { display: grid; grid-template-columns: minmax(0, 820px) minmax(290px, 1fr); gap: 28px; align-items: start; }
+  .rd-ep-wide .rd-ep-main, .rd-ep-wide .rd-ep-takes, .rd-ep-wide .rd-ep-more { display: block; min-width: 0; }
+  .rd-ep-wide .rd-ep-main .rd-recap, .rd-ep-wide .rd-ep-main .rd-deck, .rd-ep-wide .rd-ep-main .rd-take-text { max-width: 70ch; }
+  .rd-ep-wide .rd-ep-side { min-width: 0; top: var(--rd-ep-stick-top, calc(var(--navbar-h) + 16px)); margin-top: 8px; overflow-wrap: anywhere; }
+  .rd-ep-side-sticky { position: sticky; }
+  .rd-ep-side .rd-actions { margin: 0; gap: 8px; }
+  .rd-ep-side .rd-watch, .rd-ep-side .rd-chip, .rd-ep-side .rd-read { min-height: 44px; align-items: center; }
+  .rd-ep-side .rd-read { display: inline-flex; }
+  .rd-ep-side :is(.rd-speak, .rd-react-add, .rd-react-btn, .rd-react-choice) { min-width: 44px; min-height: 44px; }
+  .rd-ep-wide .rd-ep-takes .rd-card-top .rd-chip, .rd-ep-wide .rd-ep-best .rd-card-top .rd-chip { display: none; }
+  .rd-ep-best .rd-take > .rd-card-foot .rd-watch .rd-stamp { display: none; } /* the same minute is already at the top of its card */
+  .rd-ep-side .rd-card-top { flex-wrap: wrap; }
+  .rd-ep-side .rd-when { flex-wrap: wrap; white-space: normal; }
+}
+
 .rd-streamer-head { display: flex; align-items: center; gap: 16px; }
 .rd-streamer-head .rd-h1 { margin: 0 0 4px; }
 .rd-lines { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); gap: 12px; }
