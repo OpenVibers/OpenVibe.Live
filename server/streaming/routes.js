@@ -3553,8 +3553,8 @@ async function toggleFollow(req, res, streamerId) {
         // Award OpenCoins for following
         try {
             const openvibeCoins = require('../monetization/opencoins');
-            openvibeCoins.awardFollow(req.user.id, streamerId);
-        } catch { /* non-critical */ }
+            openvibeCoins.awardFollow(req.user.id, streamerId).catch(() => console.warn('[Streaming] follow award failed'));
+        } catch { console.warn('[Streaming] follow award failed'); /* non-critical */ }
         // Fire a PowerChat follow alert for the streamer (follows:write).
         try {
             const follower = await db.getUserById(req.user.id);
