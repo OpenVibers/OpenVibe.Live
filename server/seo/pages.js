@@ -333,6 +333,17 @@ async function _pageMeta(routePath, { page = 1, query = null, identity = null } 
 // server/web/page-status.js): anything else is never a channel.
 const CHANNEL_PATH_RE = /^\/@([A-Za-z0-9_]{3,24})$/;
 const CHANNEL_PAGE_SIZE = 12;
+// Printed Community paste counts are display metadata, not Live impressions. The cached page carries an inert
+// canonical ref; the browser links only the count place after checking its own GPC/DNT choice.
+function _printedPasteCount(row) {
+    const slug = String(row.slug ?? '');
+    const ref = row.visibility === 'public' && /^[\w-]{1,120}$/.test(slug) ? `community:paste:${slug}` : '';
+    const count = typeof row.views === 'number' ? row.views : typeof row.views === 'string' && /^\d+$/.test(row.views) ? Number(row.views) : null;
+    const known = Number.isSafeInteger(count) && count >= 0;
+    if (!ref && !known) return '';
+    const attrs = ref ? ` data-ov-paste-ref="${esc(ref)}"${known ? ` data-ov-views="${count}"` : ''}` : '';
+    return `<span${attrs}>${known ? `${count.toLocaleString('en-US')} view${count === 1 ? '' : 's'}` : ''}</span>`;
+}
 function _channelRailHtml(rows, kind) {
     if (!rows.length) return '<p class="muted">Nothing here yet.</p>';
     return rows.map((row) => {
@@ -341,7 +352,7 @@ function _channelRailHtml(rows, kind) {
         const image = kind === 'paste' ? row.screenshot_url : row.thumbnail_url;
         const when = isoDate(row.created_at);
         const thumb = image ? `<img src="${esc(abs(image))}" alt="" loading="lazy" width="320" height="180">` : '';
-        if (kind === 'paste') return `<a class="ch-paste-card" href="${esc(url)}"><div class="ch-paste-thumb">${thumb}</div><div class="ch-paste-info"><div class="ch-paste-title">${esc(title)}</div><time class="ch-paste-meta" datetime="${esc(when || '')}">${esc(_day(row.created_at) || '')}</time></div></a>`;
+        if (kind === 'paste') return `<a class="ch-paste-card" href="${esc(url)}"><div class="ch-paste-thumb">${thumb}</div><div class="ch-paste-info"><div class="ch-paste-title">${esc(title)}</div><div class="ch-paste-meta muted"><time datetime="${esc(when || '')}">${esc(_day(row.created_at) || '')}</time>${_printedPasteCount(row)}</div></div></a>`;
         return `<a class="stream-card" href="${esc(url)}"><div class="stream-card-thumb">${thumb}</div><div class="stream-card-info"><div class="stream-card-title">${esc(title)}</div><time class="stream-card-streamer muted" datetime="${esc(when || '')}">${esc(_day(row.created_at) || '')}</time></div></a>`;
     }).join('');
 }
@@ -432,8 +443,10 @@ const _exactDay = (iso) => new Date(iso).toLocaleDateString('en-GB', { day: 'num
 /** One card of a channel's section page: the picture (or a paste's first lines), its length, views and age. */
 function _sectionCard(row, section, item) {
     const n = Number(row.counts?.views ?? row.view_count ?? row.views);
-    const meta = [Number.isFinite(n) && n >= 0 ? `${n.toLocaleString('en-US')} view${n === 1 ? '' : 's'}` : null,
-        item.at ? `<time datetime="${esc(item.at)}" title="${esc(_exactDay(item.at))}">${esc(_ago(row.created_at))}</time>` : null].filter(Boolean).join(' · ');
+    const date = item.at ? `<time datetime="${esc(item.at)}" title="${esc(_exactDay(item.at))}">${esc(_ago(row.created_at))}</time>` : null;
+    const meta = section === 'pastes'
+        ? [_printedPasteCount(row), date].filter(Boolean).join(' ')
+        : [Number.isFinite(n) && n >= 0 ? `${n.toLocaleString('en-US')} view${n === 1 ? '' : 's'}` : null, date].filter(Boolean).join(' · ');
     let thumb, attrs = '';
     if (section !== 'pastes') {
         const len = _fmtDur(row.duration_seconds ?? row.duration);
