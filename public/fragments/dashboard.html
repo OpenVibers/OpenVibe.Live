@@ -692,11 +692,20 @@
                         <button id="dash-recordings-save" class="btn btn-primary btn-small" style="min-height:44px" onclick="saveRecordingVisibility()" disabled><i class="fa-solid fa-floppy-disk"></i> Save for every slot</button>
                     </div>
                     <span id="dash-recordings-status" class="muted" style="display:block;margin-top:8px;font-size:0.82rem" role="status"></span>
+                    <h4>Record VODs</h4>
+                    <p class="muted" style="font-size:0.85rem;margin:0 0 6px">Choose which of your stream slots keep recordings. Other slots keep their own recording settings in Go live.</p>
+                    <div id="dash-vod-recording-slots" role="group" aria-label="Record VODs"></div>
+                    <span id="dash-vod-recording-status" class="muted" style="font-size:0.82rem" role="status"></span>
                 </div>
 
                 <!-- AI Moments from my streams: the channel's AI derivation switch (roadmap 33.7) -->
                 <div class="dash-card dash-card-wide" id="dash-card-ai-derivation">
                     <h3><i class="fa-solid fa-sparkles"></i> AI Moments from my streams</h3>
+                    <label class="ovk-set-row ovk-set-switch">
+                        <span class="ovk-set-text"><b>AI summary in your About</b><small>The AI's write-up of your past streams, beside your own words</small></span>
+                        <input type="checkbox" class="ovk-switch" role="switch" id="dash-ai-about" disabled>
+                    </label>
+                    <span id="dash-ai-about-status" class="muted" style="font-size:0.82rem" role="status"></span>
                     <label class="staff-inline-toggle" style="margin-bottom:8px">
                         <input type="checkbox" id="dash-ai-derivation" checked onchange="saveAiDerivationSetting(this)">
                         <span>Let OpenVibe's AI make Moments from my streams</span>
