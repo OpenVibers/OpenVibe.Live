@@ -106,6 +106,50 @@ const SES = (n) => `ses_01J0000000000000000000R${String(n).padStart(3, '0')}`;
     } finally { client.getSession = realGet; }
     console.log('  ✓ reconcile confirms a rerun that plays and closes one OpenRestream no longer has');
 
+    // ── A slot Live takes in itself (ingest_authority 'live': the browser, OBS into Live). Its stream there exists only
+    // for restreams and Always on, so its one session Live shows is a rerun; any other session of it is ignored as before.
+    await d.prepare("INSERT INTO users (id, username, display_name, password_hash) OVERRIDING SYSTEM VALUE VALUES (812, 'browser', 'Browser', 'x')").run();
+    const own = Number((await db.createManagedStream({ user_id: 812, title: 'Phone', protocol: 'webrtc', streaming_method: 'browser', stream_key: 'b'.repeat(32) })).lastInsertRowid);
+    assert.strictEqual((await db.getManagedStreamById(own)).ingest_authority, 'live');
+    const ofOwn = (type, n, revision, extra = {}) => { const e = event(type, n, revision, extra); e.payload.external_refs = [{ service: 'live', type: 'managed_stream', id: String(own) }]; return e; };
+    const rowsOf812 = async () => (await d.prepare('SELECT count(*)::int AS n FROM streams WHERE user_id = 812').get()).n;
+    // Mail, push, the went-live post and XP all start from a streams row and its committed announcement (events queued
+    // in event_outbox); a rerun has neither.
+    const queued = async () => (await d.prepare('SELECT count(*)::int AS n FROM event_outbox').get()).n;
+    const queuedBefore = await queued();
+
+    const other = await apply(ofOwn('started', 20, 1));
+    assert.deepStrictEqual([other.outcome, other.after, await stateOf(20), await rowsOf812()], ['not_mirrored', undefined, null, 0],
+        'a session that is not a rerun (Live\'s own feed there, for the places) is ignored: nothing kept, no stream');
+    const loop = await apply(ofOwn('started', 21, 1, { rerun: true }));
+    assert.deepStrictEqual([loop.outcome, loop.after, await stateOf(21), await rowsOf812()], ['rerun', undefined, 'rerun', 0],
+        'its rerun is kept as a rerun: never a streams row, nothing run after the commit (no mail, no push, no post)');
+    assert.strictEqual(await queued(), queuedBefore, 'nothing queued to tell anybody (no went-live event: no mail, push or XP)');
+    const onChannel = await reruns.forChannel(812);
+    assert.deepStrictEqual([onChannel && onChannel.rerun, onChannel && onChannel.managed_stream_id], [true, own], 'the channel shows the rerun');
+    assert.strictEqual(await reruns.stillShown(SES(21)), true, 'and its player plays it');
+    assert.ok((await reruns.onALoop()).some((c) => c.username === 'browser' && c.rerun === true), 'the home\'s On a loop row has it, as a rerun');
+    assert.ok(!(await db.getLiveStreams()).some((x) => Number(x.user_id) === 812), 'never live');
+
+    // Going live in the browser (a Live stream, no OpenRestream session at all): the rerun is gone at once, everywhere.
+    const browserStream = Number((await db.createStream({ user_id: 812, managed_stream_id: own, title: 'Phone', protocol: 'webrtc' })).lastInsertRowid);
+    await db.run('UPDATE streams SET is_live = 1, ended_at = NULL WHERE id = ?', [browserStream]);
+    assert.strictEqual(await reruns.forChannel(812), null, 'a real stream wins at once');
+    assert.strictEqual(await reruns.stillShown(SES(21)), false, 'the player stops it within its next check (seconds)');
+    assert.ok(!(await reruns.onALoop()).some((c) => c.username === 'browser'), 'nor on a loop on the home');
+    // A rerun that starts while the real stream is on (or in its short gap: the studio or encoder gone, is_live kept for
+    // the resume grace) is kept but never shown; the rerun's start makes no stream and ends none.
+    assert.strictEqual((await apply(ofOwn('started', 22, 1, { rerun: true }))).outcome, 'rerun');
+    assert.strictEqual(await reruns.forChannel(812), null, 'no rerun starts while a real stream or its gap is on');
+    assert.strictEqual((await db.getStreamById(browserStream)).is_live, 1, 'the real stream goes on');
+    await db.endStream(browserStream, 'streamer');
+    const back = await reruns.forChannel(812);
+    assert.ok(back && back.rerun === true, 'the real stream over, the rerun OpenRestream still plays is shown again');
+    assert.strictEqual(await rowsOf812(), 1, 'only the real stream ever had a streams row');
+    const closed = await apply(ofOwn('ended', 22, 2, { rerun: true, end_reason: 'rerun_off', ended_at: new Date().toISOString() }));
+    assert.deepStrictEqual([closed.outcome, await stateOf(22)], ['recorded', 'ended']);
+    console.log('  ✓ a slot Live takes in: its rerun is shown as one (never live), a real stream wins at once both ways, anything else ignored');
+
     console.log('openre reruns: all checks passed');
     process.exit(0);
 })().catch((err) => { console.error(err); process.exit(1); });

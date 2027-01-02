@@ -14,7 +14,6 @@
  */
 const db = require('../db/database');
 const client = require('./openre-client');
-const { authorityOf } = require('./authority');
 
 // A rerun OpenRestream has not confirmed for this long is not shown (reconcile confirms every 30 s).
 const FRESH_MIN = 3;
@@ -31,8 +30,10 @@ const iso = (v) => { const d = v == null ? null : new Date(v); return d && !Numb
 /** A started event that says rerun: true (inside the inbox transaction). Never a `streams` row, never an announcement. */
 async function started({ sessionId, revision, slotId, payload }) {
     if (!on()) return { outcome: 'rerun_off' };
-    const slot = slotId == null ? null : await db.get('SELECT id, user_id, ingest_authority FROM managed_streams WHERE id = ?', [slotId]);
-    if (!slot || authorityOf(slot) !== 'openre' || !payload.mirror_to_live) return { outcome: 'not_mirrored' };
+    // Any slot, whoever takes its stream in: a slot Live takes in (ingest_authority 'live') gets its stream there made by
+    // the Always on card (always-on.js), and a rerun is the one session of such a slot Live shows (a real one is ignored).
+    const slot = slotId == null ? null : await db.get('SELECT id, user_id FROM managed_streams WHERE id = ?', [slotId]);
+    if (!slot || !payload.mirror_to_live) return { outcome: 'not_mirrored' };
     const user = await db.getUserById(slot.user_id);
     if (!user || user.is_banned) return { outcome: 'not_mirrored' };
     const saved = await db.run(`INSERT INTO openre_sessions (session_id, managed_stream_id, stream_id, state, revision, started_at, confirmed_at, updated_at)
@@ -58,8 +59,10 @@ function remember(sessionId, s) {
 const toldOf = (sessionId) => told.get(sessionId) || { recorded_at: null, thumbnail_url: null };
 
 // A rerun Live may show: confirmed lately, on a listed slot of a channel in good standing, while the streamer is not
-// live anywhere (a real stream always wins, also before OpenRestream's end of the rerun arrives).
-const SHOWN = `o.state = 'rerun' AND o.stream_id IS NULL AND ms.ingest_authority = 'openre'
+// live anywhere (a real stream always wins, also before OpenRestream's end of the rerun arrives). Any slot: one Live takes
+// in itself too, whose real streams OpenRestream never sees; a Live stream in its resume grace (the broadcaster's or
+// the encoder's short gap) is still is_live, so no rerun shows in the gap either.
+const SHOWN = `o.state = 'rerun' AND o.stream_id IS NULL
           AND NOT ${db.hiddenSlotSql('ms')} AND u.is_banned = 0 AND u.deleted_at IS NULL
           AND o.confirmed_at > datetime('now', '-${FRESH_MIN} minutes')
           AND NOT EXISTS (SELECT 1 FROM streams s WHERE s.user_id = ms.user_id AND s.is_live = 1 AND s.ended_at IS NULL)`;
