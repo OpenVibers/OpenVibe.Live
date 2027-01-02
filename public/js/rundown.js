@@ -469,6 +469,101 @@ async function _rdTopic(root, slug) {
 // Every route teardown (stopRundownPage) starts a new visit: an answer asked for in an earlier one is not drawn, so a
 // page left while it loaded never mounts its open marker on a hidden Rundown, nor over the page drawn on coming back.
 let _rdVisit = 0;
+let _rdEpisodeWidthStop = null;
+// Move the actual cards, not copies: the phone's order, its links and the existing view/reaction places stay intact.
+// A viewport change only lays out the answer already on this page; it never asks for another one.
+function _rdEpisodeWidth(root, segments) {
+    if (_rdEpisodeWidthStop) _rdEpisodeWidthStop();
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const article = root.querySelector('.rd-ep-page');
+    if (!article) return;
+    const side = article.querySelector('.rd-ep-side');
+    const takes = article.querySelector('.rd-ep-takes');
+    const best = side.querySelector('.rd-ep-best');
+    const actions = article.querySelector('.rd-actions');
+    const more = article.querySelector('.rd-ep-more');
+    const query = window.matchMedia('(min-width: 1080px)');
+    const chosen = segments.map((s, i) => ({ s, i })).sort((a, b) => (Number(b.s.score) || 0) - (Number(a.s.score) || 0) || a.i - b.i).slice(0, 3);
+    const cards = new Map([...takes.querySelectorAll('.rd-take')].map(card => [card.id, card]));
+    const moves = [];
+    const move = (node, to) => {
+        if (!node) return;
+        const anchor = document.createComment('episode position');
+        node.before(anchor);
+        moves.push({ node, anchor, to });
+    };
+    move(actions, side.querySelector('.rd-ep-actions-slot'));
+    for (const { s } of chosen) {
+        const card = cards.get('rd-take-' + s.id);
+        if (!card) continue;
+        const minute = document.createElement('span');
+        minute.className = 'rd-ep-minute rd-stamp';
+        minute.hidden = true;
+        if (s.sec != null && Number.isFinite(Number(s.sec))) minute.textContent = _rdStamp(s.sec);
+        card.querySelector('.rd-card-top')?.prepend(minute);
+        move(card, best);
+    }
+    move(more, side);
+    let observedBar = null;
+    const sticky = () => {
+        if (!article.classList.contains('rd-ep-wide')) return;
+        const bar = root.querySelector('.rd-bar');
+        if (bar && bar !== observedBar) {
+            if (observedBar) observer?.unobserve(observedBar);
+            observedBar = bar;
+            observer?.observe(bar);
+        }
+        // Leave the sticky search bar (which arrives after the episode) visible as well as the navbar.
+        if (bar) side.style.setProperty('--rd-ep-stick-top', `${(parseFloat(getComputedStyle(bar).top) || 0) + bar.getBoundingClientRect().height + 16}px`);
+        else side.style.removeProperty('--rd-ep-stick-top');
+        const top = parseFloat(getComputedStyle(side).top) || 0;
+        side.classList.toggle('rd-ep-side-sticky', side.getBoundingClientRect().height <= window.innerHeight - top - 16);
+    };
+    // Each width hides one copy of a topic link (a take's chip when wide, the side's list when compact). Focus on the
+    // copy now hidden goes to the same link still shown; crossing back returns it to the link it came from.
+    const shown = el => el.getClientRects().length > 0;
+    let handed = null;
+    const keepFocus = (focus) => {
+        if (shown(focus)) {
+            if (focus !== document.activeElement) focus.focus({ preventScroll: true });
+            return;
+        }
+        const href = focus.getAttribute('href');
+        const same = href ? [...article.querySelectorAll('a[href]')].filter(a => a !== focus && a.getAttribute('href') === href && shown(a)) : [];
+        const to = handed && handed.to === focus && same.includes(handed.from) ? handed.from : same[0];
+        handed = null;
+        if (!to) return;
+        to.focus({ preventScroll: true });
+        handed = { from: focus, to };
+    };
+    const layout = () => {
+        const wide = query.matches && (actions?.children.length || chosen.length || more || side.querySelector('.rd-ep-topics'));
+        const was = article.classList.contains('rd-ep-wide');
+        if (!!wide !== was) {
+            const focus = document.activeElement;
+            article.classList.toggle('rd-ep-wide', !!wide);
+            side.hidden = !wide;
+            for (const { node, anchor, to } of moves) {
+                if (wide) to.append(node); else anchor.after(node);
+                const minute = node.querySelector('.rd-ep-minute');
+                if (minute) minute.hidden = !wide || !minute.textContent;
+            }
+            best.hidden = !wide || !chosen.length;
+            takes.hidden = !!wide && chosen.length > 0 && !takes.querySelector('.rd-take');
+            if (focus && article.contains(focus)) keepFocus(focus);
+        }
+        sticky();
+    };
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(sticky) : null;
+    layout();
+    window.addEventListener('resize', layout);
+    observer?.observe(side);
+    _rdEpisodeWidthStop = () => {
+        window.removeEventListener('resize', layout);
+        observer?.disconnect();
+        _rdEpisodeWidthStop = null;
+    };
+}
 async function _rdEpisode(root, id) {
     const visit = _rdVisit;
     const d = await api(`/rundown/e/${encodeURIComponent(id)}`);
@@ -484,8 +579,11 @@ async function _rdEpisode(root, id) {
     const ask = e && e.audience === 'public' && typeof title === 'string' && title.trim() && K && typeof K.askAgent === 'function'
         ? K.askAgent({ text: `About the Rundown episode “${title}” on OpenVibe.Live (${location.origin}/rundown/e/${encodeURIComponent(s.id)}): `, small: false })
         : '';
-    root.innerHTML = `<article class="rd-page"${_rdViewAttr('episode', e, 'data-ov-view-open')}>
+    const segments = d.segments || [];
+    const topics = [...new Map([...(e?.topics || []), ...segments.map(x => x.topic)].filter(t => t && t.slug).map(t => [t.slug, t])).values()];
+    root.innerHTML = `<article class="rd-page rd-ep-page"${_rdViewAttr('episode', e, 'data-ov-view-open')}>
         <p class="rd-crumbs">${_rdA('/rundown', 'The Rundown')} / ${u ? _rdA(_rdUserHref(u), _rdEsc(_rdName(u))) : ''}</p>
+        <div class="rd-ep-layout"><div class="rd-ep-main">
         <header class="rd-page-head rd-ep-head">
             <div class="rd-ep-who">${_rdAv(u, 56)}<div><span class="rd-kicker">${s.is_live ? '<span class="rd-dot" aria-hidden="true"></span> On air now' : 'Episode'}</span>${e && !d.mine ? _rdAudChip(e) : ''}<p class="rd-by">${_rdUser(u)} · ${_rdWhen(`${_rdEsc(_rdDay(s.started_at))}${e && e.minutes ? ` · ${_rdLength(e.minutes)}` : ''}`, 'episode', e)}</p></div></div>
             <h1 class="rd-h1">${_rdEsc(title)}</h1>
@@ -497,10 +595,16 @@ async function _rdEpisode(root, id) {
         ${e && e.recap ? `<div class="rd-recap">${_rdParas(e.recap)}</div>` : (s.is_live ? '<p class="rd-quiet">The episode is written when the stream ends. Here is what the desk has heard so far.</p>' : '')}
         ${e && e.chapters.length ? `<section aria-labelledby="rd-ch-h"><h2 id="rd-ch-h" class="rd-h2">Chapters</h2><ol class="rd-chapters rd-chapters-big">${e.chapters.map((c) => `<li>${e.vod_id ? _rdA(videoHref('vod', e.vod_id, c.sec), `<span class="rd-stamp">${_rdStamp(c.sec)}</span>`) : `<span class="rd-stamp">${_rdStamp(c.sec)}</span>`} ${c.segment_id ? `<a href="#rd-take-${c.segment_id}">${_rdEsc(c.title)}</a>` : _rdEsc(c.title)}</li>`).join('')}</ol></section>` : ''}
         ${e ? `<div class="rd-card-foot rd-ep-react">${_rdReactions('episode', e.stream_id, e.reactions, e.my_reaction)}</div>` : ''}
-        <h2 class="rd-h2">What they talked about</h2>
-        ${(d.segments || []).map((x) => _rdTake(x, { user: false })).join('') || _rdEmpty('fa-microphone-lines', 'Nothing written up from this stream.')}
-        ${(d.more || []).length ? `<h2 class="rd-h2">More from ${_rdEsc(_rdName(u))}</h2>${d.more.map((x) => _rdEpisodeCard(x, { user: false })).join('')}` : ''}
+        <section class="rd-ep-takes"><h2 class="rd-h2">What they talked about</h2>
+        ${segments.map((x) => _rdTake(x, { user: false })).join('') || _rdEmpty('fa-microphone-lines', 'Nothing written up from this stream.')}</section>
+        ${(d.more || []).length ? `<section class="rd-ep-more"><h2 class="rd-h2">More from ${_rdEsc(_rdName(u))}</h2>${d.more.map((x) => _rdEpisodeCard(x, { user: false })).join('')}</section>` : ''}
+        </div><aside class="rd-ep-side" aria-label="Episode details" hidden>
+            <div class="rd-ep-actions-slot"></div>
+            ${topics.length ? `<section class="rd-ep-topics"><h2 class="rd-h2">Topics</h2><div class="rd-chips">${topics.map(t => _rdTopicChip(t)).join('')}</div></section>` : ''}
+            <section class="rd-ep-best" hidden><h2 class="rd-h2">Best takes</h2></section>
+        </aside></div>
     </article>`;
+    _rdEpisodeWidth(root, segments);
     _rdViewsOn(root);
     if (root.querySelector && root.querySelector('.rd-page[data-ov-view-open]')) _rdRecheckSoon();   // asked again while it is open
     document.title = `${title} · The Rundown · OpenVibe.Live`;
@@ -1394,6 +1498,7 @@ function _rdAddBar(root) {
  * no new open. With it gone, ov-views.js stops that page's clock now, and coming back draws the page again: the next open.
  */
 function stopRundownPage() {
+    if (_rdEpisodeWidthStop) _rdEpisodeWidthStop();
     _rdVisit += 1;   // an episode still loading is not drawn when its answer comes (_rdEpisode)
     const root = document.getElementById('rundown-root');
     if (root) for (const el of root.querySelectorAll('[data-ov-view-open]')) el.removeAttribute('data-ov-view-open');
