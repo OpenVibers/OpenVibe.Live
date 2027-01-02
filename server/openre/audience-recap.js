@@ -13,10 +13,12 @@
  *                                Live mirrored into a stream, whose slot is served by the event's OpenRestream stream
  *   forStream(userId, streamId)  the card for the streamer's own stream (or their newest one with a card): null for
  *                                another person's stream; { recap: null } when off, when there is none, or when only
- *                                one place was on (there is nothing to compare)
+ *                                one place was on (there is nothing to compare). A broadcast that was resumed has one
+ *                                session per stream part (streams.broadcast_id): the card adds all its parts up, one
+ *                                line per place for the whole broadcast (addUp).
  *
- * Shown on Go live's end screen and the dashboard's Where from tab (public/js/audience-recap.js), with a link to
- * OpenRestream's own page for the last 30 days. Counts only: no name, no text.
+ * Shown on Go live's end screen and the dashboard's Where from tab (public/js/audience-recap.js). Nobody is sent to
+ * openre.stream: the last 30 days are in the same tab (server/openre/audience-days.js). Counts only: no name, no text.
  */
 const db = require('../db/database');
 
@@ -24,6 +26,7 @@ const SESSION_RE = /^ses_[0-9A-HJKMNP-TV-Z]{26}$/;
 const STREAM_RE = /^std_[0-9A-HJKMNP-TV-Z]{26}$/;
 const PLACE_RE = /^[a-z0-9_-]{1,32}$/;
 const MAX_PLACES = 24;
+const MAX_PARTS = 48;
 const KEEP_DAYS = 180;
 
 const enabled = () => process.env.LIVE_AUDIENCE_RECAP === '1';
@@ -40,15 +43,54 @@ function placeOf(p) {
     const chat = c && count(c.lines) != null && count(c.people) != null
         // Absent stays null (paid is left out when there were none): said only when there is a number above 0.
         ? { lines: c.lines, people: c.people, wrote_before: count(c.wrote_before), paid: count(c.paid) } : null;
+    const w = p.minutes_watched && typeof p.minutes_watched === 'object' ? p.minutes_watched : null;
     return {
         place: p.place,
         name: String(p.name || p.place).replace(/[\u0000-\u001f]/g, '').slice(0, 40) || p.place,
         average: count(p.average),
         peak: count(p.peak),
-        // { value, estimate: true } in the event; Live keeps the value (the card says it is an estimate).
-        minutes_watched: p.minutes_watched && typeof p.minutes_watched === 'object' ? count(p.minutes_watched.value) : count(p.minutes_watched),
+        // { value, estimate: true, sampled_minutes } in the event; Live keeps the value (the card says it is an
+        // estimate) and the minutes it was counted in, which weigh the parts of a resumed broadcast (addUp).
+        minutes_watched: w ? count(w.value) : count(p.minutes_watched),
+        sampled: w ? count(w.sampled_minutes) : count(p.sampled),
         chat,
     };
+}
+
+const sum = (list, f) => list.reduce((n, x) => n + f(x), 0);
+const most = (list) => (list.length ? Math.max(...list) : null);
+
+/** The parts of one broadcast (each a list of places) → one line per place for the whole broadcast. Viewers on
+ *  average are the minutes watched over the minutes counted when every part gave both, else the parts' averages
+ *  side by side; at most is the highest part. Chat lines and paid messages add up; people can have written in more
+ *  than one part, so the card says "at least" the most of one part, never a sum that counts someone twice. */
+function addUp(parts) {
+    if (parts.length === 1) return parts[0];
+    const by = new Map();
+    for (const places of parts) {
+        for (const p of places) (by.get(p.place) || by.set(p.place, []).get(p.place)).push(p);
+    }
+    return [...by.values()].map((ps) => {
+        const given = ps.filter((p) => p.average != null);
+        const weighed = given.every((p) => p.minutes_watched != null && p.sampled);
+        const watched = ps.filter((p) => p.minutes_watched != null);
+        const chats = ps.map((p) => p.chat).filter(Boolean);
+        const known = (k) => chats.filter((c) => c[k] != null).map((c) => c[k]);
+        return {
+            place: ps[0].place,
+            name: ps[ps.length - 1].name,
+            average: !given.length ? null : weighed
+                ? Math.round(sum(given, (p) => p.minutes_watched) / sum(given, (p) => p.sampled))
+                : Math.round(sum(given, (p) => p.average) / given.length),
+            peak: most(ps.filter((p) => p.peak != null).map((p) => p.peak)),
+            minutes_watched: watched.length ? sum(watched, (p) => p.minutes_watched) : null,
+            sampled: sum(ps, (p) => p.sampled || 0) || null,
+            chat: !chats.length ? null : {
+                lines: sum(chats, (c) => c.lines), people: most(chats.map((c) => c.people)), wrote_before: most(known('wrote_before')),
+                paid: known('paid').length ? sum(known('paid'), (n) => n) : null, at_least: chats.length > 1,
+            },
+        };
+    });
 }
 
 /** Apply one openre.session.audience event (inside the mirror's inbox transaction). */
@@ -73,16 +115,18 @@ async function record(event) {
     return { outcome: 'recorded' };
 }
 
-/** A place's numbers in plain words, and what it did not give ("viewers", "chat"), named, never guessed. */
-function said(p) {
+/** A place's numbers in plain words, and what it did not give ("viewers", "chat"), named, never guessed. `before` is
+ *  how the card says who wrote before (the 30 days before a stream, or before in the days view). */
+function said(p, { before = 'wrote here in the 30 days before' } = {}) {
     const seen = [];
     if (p.average != null) seen.push(`${fmt(p.average)} watching on average`);
     if (p.peak != null) seen.push(`${fmt(p.peak)} at most`);
     if (p.minutes_watched != null) seen.push(`about ${plural(p.minutes_watched, 'minute', 'minutes')} watched`);
     let chat = '';
     if (p.chat) {
-        chat = `${plural(p.chat.lines, 'chat line', 'chat lines')} from ${plural(p.chat.people, 'person', 'people')}`;
-        if (p.chat.wrote_before) chat += `, ${fmt(p.chat.wrote_before)} of them wrote here in the 30 days before`;
+        const least = p.chat.at_least ? 'at least ' : '';
+        chat = `${plural(p.chat.lines, 'chat line', 'chat lines')} from ${least}${plural(p.chat.people, 'person', 'people')}`;
+        if (p.chat.wrote_before) chat += `, ${least}${fmt(p.chat.wrote_before)} of them ${before}`;
         if (p.chat.paid) chat += `, ${plural(p.chat.paid, 'paid message', 'paid messages')}`;
     }
     const missing = [];
@@ -101,28 +145,32 @@ function top(places) {
 }
 
 async function forStream(userId, streamId = null) {
-    if (streamId != null && !await db.get('SELECT 1 FROM streams WHERE id = ? AND user_id = ?', [streamId, userId])) return null;
+    const asked = streamId != null ? await db.get('SELECT id, COALESCE(broadcast_id, id) AS broadcast FROM streams WHERE id = ? AND user_id = ?', [streamId, userId]) : null;
+    if (streamId != null && !asked) return null;
     if (!enabled()) return { recap: null };
-    const row = await db.get(`SELECT a.session_id, a.stream_id, a.openre_stream_id, a.minutes, a.places, s.title
-        FROM openre_session_audience a JOIN streams s ON s.id = a.stream_id
-        WHERE s.user_id = ?${streamId != null ? ' AND a.stream_id = ?' : ''}
-        ORDER BY a.received_at DESC, a.session_id DESC LIMIT 1`, streamId != null ? [userId, streamId] : [userId]);
-    const places = row ? parse(row.places).map(placeOf).filter(Boolean) : [];
+    // The broadcast the stream is a part of (a resumed broadcast has one session per part), else the newest with a card.
+    const newest = asked || await db.get(`SELECT s.id, COALESCE(s.broadcast_id, s.id) AS broadcast
+        FROM openre_session_audience a JOIN streams s ON s.id = a.stream_id WHERE s.user_id = ?
+        ORDER BY a.received_at DESC, a.session_id DESC LIMIT 1`, [userId]);
+    const rows = newest ? await db.all(`SELECT a.minutes, a.places, s.title FROM openre_session_audience a
+        JOIN streams s ON s.id = a.stream_id WHERE s.user_id = ? AND COALESCE(s.broadcast_id, s.id) = ?
+        ORDER BY s.id, a.received_at, a.session_id LIMIT ${MAX_PARTS}`, [userId, newest.broadcast]) : [];
+    const parts = rows.map((r) => parse(r.places).map(placeOf).filter(Boolean)).filter((ps) => ps.length);
+    const places = parts.length ? addUp(parts) : [];
     // One place alone is already in the stream's own numbers: the card is for comparing.
     if (places.length < 2) return { recap: null };
     places.sort((a, b) => (b.average ?? -1) - (a.average ?? -1));
-    const most = Math.max(1, ...places.map((p) => p.average || 0));
-    const publicUrl = String(process.env.OPENRE_PUBLIC_URL || 'https://openre.stream').replace(/\/+$/, '');
+    const high = Math.max(1, ...places.map((p) => p.average || 0));
     return {
         recap: {
-            stream_id: Number(row.stream_id),
-            title: row.title || null,
-            minutes: Number(row.minutes) || 0,
+            stream_id: Number(newest.id),
+            title: rows[0].title || null,
+            minutes: sum(rows, (r) => Number(r.minutes) || 0),
+            parts: parts.length,
             top: top(places),
-            places: places.map((p) => ({ ...p, share: p.average == null ? null : Math.round((p.average / most) * 100), ...said(p) })),
-            days_url: `${publicUrl}/streams/${encodeURIComponent(row.openre_stream_id)}/audience`,
+            places: places.map(({ sampled, ...p }) => ({ ...p, share: p.average == null ? null : Math.round((p.average / high) * 100), ...said(p) })),
         },
     };
 }
 
-module.exports = { enabled, record, forStream, placeOf, said };
+module.exports = { enabled, record, forStream, placeOf, addUp, said, count };

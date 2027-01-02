@@ -3,19 +3,19 @@
 //   - off, OpenRestream's openre.session.audience event is acknowledged and nothing is kept, and the card answers null;
 //   - on, it is kept only for a session Live mirrored whose slot is served by the event's OpenRestream stream;
 //   - the card: each place from the one that brought the most, its numbers in plain words, what it did not give said by
-//     its name (never a 0), one sentence on top, and the link to OpenRestream's page for the days;
+//     its name (never a 0), one sentence on top, and no link to openre.stream (nobody is sent there);
+//   - a resumed broadcast (one session per stream part) is one card: one line per place for the whole broadcast;
 //   - one place alone gives no card; another streamer's stream answers 404; the rows go with the stream.
 //   node test/audience-recap.test.js
 const assert = require('assert');
 const http = require('http');
 process.env.NODE_ENV = 'test';
 delete process.env.LIVE_AUDIENCE_RECAP;
-process.env.OPENRE_PUBLIC_URL = 'https://openre.example/';
 console.log = () => {};
 console.warn = () => {};
 
 const ULID = (c) => c.repeat(26);
-const SES = `ses_${ULID('A')}`, SES2 = `ses_${ULID('B')}`, SES3 = `ses_${ULID('C')}`;
+const SES = `ses_${ULID('A')}`, SES2 = `ses_${ULID('B')}`, SES3 = `ses_${ULID('C')}`, SES4 = `ses_${ULID('G')}`, SES5 = `ses_${ULID('H')}`;
 const STD = `std_${ULID('D')}`, OTHER_STD = `std_${ULID('E')}`;
 
 // The event as OpenRestream #729 sends it (schema openre.session.audience.v1.json there).
@@ -56,8 +56,8 @@ const event = (session, places, stream) => ({
     await db.createManagedStream({ user_id: UID, channel_id: channel.id, title: 'Speedrun', protocol: 'rtmp', stream_key: 'r'.repeat(32) });
     const slot = (await db.get('SELECT id FROM managed_streams WHERE user_id = ?', [UID])).id;
     await db.run('UPDATE managed_streams SET openre_stream_id = ? WHERE id = ?', [STD, slot]);
-    const newStream = async (title) => (await db.get(`INSERT INTO streams (user_id, channel_id, managed_stream_id, title, is_live, started_at, ended_at)
-        VALUES (?, ?, ?, ?, 0, ov_now(), ov_now()) RETURNING id`, [UID, channel.id, slot, title])).id;
+    const newStream = async (title, broadcast = null) => (await db.get(`INSERT INTO streams (user_id, channel_id, managed_stream_id, title, is_live, started_at, ended_at, broadcast_id)
+        VALUES (?, ?, ?, ?, 0, ov_now(), ov_now(), ?) RETURNING id`, [UID, channel.id, slot, title, broadcast])).id;
     const stream = await newStream('Speedrun night');
     const solo = await newStream('Only here');
     for (const [ses, sid] of [[SES, stream], [SES2, solo]]) {
@@ -105,7 +105,8 @@ const event = (session, places, stream) => ({
         const card = r.body.recap;
         assert.strictEqual(card.stream_id, Number(stream));
         assert.strictEqual(card.title, 'Speedrun night');
-        assert.strictEqual(card.days_url, `https://openre.example/streams/${STD}/audience`, 'the link to OpenRestream\'s page for the days');
+        assert.ok(!('days_url' in card) && !/openre/.test(JSON.stringify(card)), 'nobody is sent to openre.stream');
+        assert.strictEqual(card.parts, 1);
         assert.strictEqual(card.top, 'Kick brought the most people: 16 watching on average.');
         assert.deepStrictEqual(card.places.map((p) => p.place), ['kick', 'openvibe', 'twitch', 'youtube'], 'the one that brought the most first, no number last');
         const by = Object.fromEntries(card.places.map((p) => [p.place, p]));
@@ -126,6 +127,55 @@ const event = (session, places, stream) => ({
         assert.strictEqual((await get('/analytics/audience-recap', UID)).body.recap.stream_id, Number(stream));
         assert.strictEqual((await mirror.apply(event(SES2, [PLACES[0]]))).outcome, 'recorded');
         assert.deepStrictEqual((await get(`/analytics/audience-recap?stream=${solo}`, UID)).body, { recap: null }, 'one place: nothing to compare');
+
+        // A resumed broadcast: the first part, then two more parts (a reconnect inside the grace), each its own session.
+        const first = await newStream('Long night');
+        await db.run('UPDATE streams SET broadcast_id = id WHERE id = ?', [first]);
+        const second = await newStream('Long night (resumed)', first);
+        const third = await newStream('Long night (resumed)', first);
+        for (const [ses, sid] of [[SES3, first], [SES4, second], [SES5, third]]) {
+            await db.run(`INSERT INTO openre_sessions (session_id, managed_stream_id, stream_id, state, revision) VALUES (?, ?, ?, 'ended', 3)`, [ses, slot, sid]);
+        }
+        const w = (value, sampled) => ({ value, estimate: true, sampled_minutes: sampled });
+        assert.strictEqual((await mirror.apply(event(SES3, [
+            { place: 'openvibe', name: 'OpenVibe', average: 10, peak: 12, minutes_watched: w(600, 60), chat: null },
+            { place: 'kick', name: 'Kick', average: 20, peak: 30, minutes_watched: w(1200, 60), chat: { lines: 10, people: 4, wrote_before: 1, paid: 1 } },
+        ]))).outcome, 'recorded');
+        assert.strictEqual((await mirror.apply(event(SES4, [
+            { place: 'openvibe', name: 'OpenVibe', average: 4, peak: 7, minutes_watched: w(120, 30), chat: null },
+            { place: 'kick', name: 'Kick', average: 50, peak: 60, minutes_watched: w(1500, 30), chat: { lines: 25, people: 9, wrote_before: 3 } },
+            // Twitch joined late: only in the second part, and gave no viewers there.
+            { place: 'twitch', name: 'Twitch', average: null, peak: null, minutes_watched: null, chat: { lines: 2, people: 2, wrote_before: 0 } },
+        ]))).outcome, 'recorded');
+        // The third part: OpenVibe alone; a part with one place still counts towards the broadcast.
+        assert.strictEqual((await mirror.apply(event(SES5, [
+            { place: 'openvibe', name: 'OpenVibe', average: 6, peak: 9, minutes_watched: w(60, 10), chat: null },
+        ]))).outcome, 'recorded');
+        for (const part of [first, second, third]) {
+            const whole = (await get(`/analytics/audience-recap?stream=${part}`, UID)).body.recap;
+            assert.ok(whole, `part ${part}: the card of the whole broadcast`);
+            assert.strictEqual(whole.parts, 3, 'three parts added up');
+            assert.strictEqual(whole.minutes, 270, 'each part\'s minutes added up');
+            assert.strictEqual(whole.title, 'Long night', 'the broadcast is named by its first part');
+            const all = Object.fromEntries(whole.places.map((p) => [p.place, p]));
+            assert.deepStrictEqual(whole.places.map((p) => p.place), ['kick', 'openvibe', 'twitch'], 'one line per place');
+            // Kick: 2,700 minutes watched over 90 counted minutes is 30 on average, not (20 + 50) / 2.
+            assert.deepStrictEqual([all.kick.average, all.kick.peak, all.kick.minutes_watched], [30, 60, 2700]);
+            assert.deepStrictEqual(all.kick.chat, { lines: 35, people: 9, wrote_before: 3, paid: 1, at_least: true });
+            assert.strictEqual(all.kick.text, '30 watching on average, 60 at most, about 2,700 minutes watched. 35 chat lines from at least 9 people, at least 3 of them wrote here in the 30 days before, 1 paid message.');
+            assert.deepStrictEqual([all.openvibe.average, all.openvibe.peak, all.openvibe.minutes_watched], [8, 12, 780], '780 over 100 counted minutes');
+            assert.deepStrictEqual([all.twitch.average, all.twitch.missing], [null, ['viewers']], 'a part without viewers is said, not made a 0');
+            assert.strictEqual(all.twitch.text, '2 chat lines from 2 people.', 'chat from one part only: no "at least"');
+            assert.strictEqual(whole.top, 'Kick brought the most people: 30 watching on average.');
+            assert.ok(!('sampled' in all.kick), 'the counted minutes are kept, not answered');
+        }
+        // Parts of another broadcast, or a stream that was never resumed, stay their own card.
+        assert.strictEqual((await get(`/analytics/audience-recap?stream=${stream}`, UID)).body.recap.parts, 1);
+        // An average without its counted minutes (an older answer): the parts' averages side by side, never a guess.
+        const { addUp } = require('../server/openre/audience-recap');
+        const [only] = addUp([[{ place: 'kick', name: 'Kick', average: 20, peak: 20, minutes_watched: null, sampled: null, chat: null }],
+            [{ place: 'kick', name: 'Kick', average: 40, peak: 41, minutes_watched: 800, sampled: 20, chat: null }]]);
+        assert.deepStrictEqual([only.average, only.peak, only.minutes_watched], [30, 41, 800]);
 
         // Switched off again, the kept card is not shown.
         delete process.env.LIVE_AUDIENCE_RECAP;

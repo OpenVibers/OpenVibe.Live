@@ -10,6 +10,7 @@
  * GET /api/analytics/channel/:username/dashboard - Detailed dashboard (owner only)
  * GET /api/analytics/where-from?stream=&tzo=     - Who came from where: the signed-in streamer's own streams only
  * GET /api/analytics/audience-recap?stream=      - Each place's totals after a stream (OpenRestream, LIVE_AUDIENCE_RECAP)
+ * GET /api/analytics/audience-days?stream=&tz=  - The last 30 days of the stream's slot, asked of OpenRestream (same switch)
  */
 'use strict';
 
@@ -147,6 +148,26 @@ router.get('/audience-recap', requireAuth, async (req, res) => {
     } catch (err) {
         console.error('[Analytics] audience-recap error:', err.message);
         res.status(500).json({ error: 'Failed to load who came from where' });
+    }
+});
+
+// ── Streamer-only: the last 30 days of the stream's slot, from OpenRestream (server/openre/audience-days.js) ──
+// In the Where from tab itself: nobody is sent to openre.stream. tz is the browser's time zone by name, checked here.
+// Nothing to show: { days: null } and the box stays hidden. Another streamer's stream answers 404.
+router.get('/audience-days', requireAuth, async (req, res) => {
+    try {
+        const days = require('../openre/audience-days');
+        const stream = req.query.stream != null && req.query.stream !== '' ? parseInt(req.query.stream, 10) : null;
+        if (stream != null && !(stream > 0)) return res.status(400).json({ error: 'Invalid stream' });
+        const tz = days.zoneOf(req.query.tz);
+        if (!tz) return res.status(400).json({ error: 'Invalid time zone' });
+        const data = await days.forStream(req.user.id, stream, tz);
+        if (!data) return res.status(404).json({ error: 'Stream not found' });
+        res.set('Cache-Control', 'private, no-store');
+        res.json(data);
+    } catch (err) {
+        console.error('[Analytics] audience-days error:', err.message);
+        res.status(500).json({ error: 'Failed to load the last 30 days' });
     }
 });
 

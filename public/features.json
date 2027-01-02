@@ -184,7 +184,8 @@
         "/css/features/audience-recap.css"
       ],
       "js": [
-        "/js/audience-recap.js"
+        "/js/audience-recap.js",
+        "/js/audience-days.js"
       ]
     },
     "channel": {
